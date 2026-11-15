@@ -22,9 +22,10 @@ class GaudiRTPagedAttnBackend(AttentionBackend):
         self._model_runner_ref = weakref.ref(model_runner)
         self.req_to_token_pool = model_runner.req_to_token_pool
         self.token_to_kv_pool = model_runner.token_to_kv_pool
-        pool = self.token_to_kv_pool
+        pool = getattr(self.token_to_kv_pool, "full_kv_pool", self.token_to_kv_pool)
         if not isinstance(pool, GaudiRTMHATokenToKVPool):
             raise ValueError("GaudiRT attention requires its head-major MHA KV pool")
+        self.kv_backing_pool = pool
         if pool.dtype != torch.bfloat16 or pool.v_head_dim != pool.head_dim:
             raise ValueError("GaudiRT attention requires matching BF16 K/V heads")
         tp_size = model_runner.ps.tp_size
@@ -98,7 +99,7 @@ class GaudiRTPagedAttnBackend(AttentionBackend):
             raise ValueError(
                 f"GaudiRT attention does not support forward mode {forward_batch.forward_mode}"
             )
-        pool = self.token_to_kv_pool
+        pool = self.kv_backing_pool
         has_tokens = forward_batch.input_ids is not None
         token_arg = forward_batch.input_ids if has_tokens else None
         vocab_arg = self.vocabulary if has_tokens else 0
@@ -174,7 +175,7 @@ class GaudiRTPagedAttnBackend(AttentionBackend):
                 plan = self.swa_attention_plan
             elif hasattr(self.metadata, "attention_plan_for"):
                 plan = self.metadata.attention_plan_for(
-                    self.query_heads, self.token_to_kv_pool.head_num, layer.qk_head_dim, sliding_window
+                    self.query_heads, self.kv_backing_pool.head_num, layer.qk_head_dim, sliding_window
                 )
         rows = q.shape[0]
         return torch.ops.gaudirt._paged_attn_validated.default(

@@ -1,0 +1,618 @@
+"""GaudiRT MoE routing, grouped GEMM, and OOT FP8 / MXFP4 / Quark quantization configs for SGLang."""
+
+import sys
+
+import gaudirt
+import torch
+from torch.nn import Parameter
+
+from gaudi_kernels.fp8_codec import reencode_e4m3fn_half
+
+from sglang.srt.layers.quantization.fp8 import Fp8Config, Fp8MoEMethod
+from sglang.srt.layers.quantization.mxfp4 import Mxfp4Config
+from sglang.srt.layers.quantization.quark.quark import QuarkConfig
+from sglang.srt.layers.quantization.quark.schemes.quark_w4a4_mxfp4 import QuarkW4A4MXFP4
+from sglang.srt.layers.quantization.quark.schemes.quark_w4a4_mxfp4_moe import QuarkW4A4MXFp4MoE
+
+_EARLY_QUANT_REGISTERED = False
+_MOE_QUANT_REGISTERED = False
+
+_ACTIVATION_MODES = {
+    "silu": 0,
+    "gelu": 1,
+    "gelu_pytorch_tanh": 2,
+    "gelu_tanh": 2,
+}
+
+
+def _load_linear_method_base():
+    from sglang.srt.layers.quantization.base_config import LinearMethodBase
+
+    return LinearMethodBase
+
+
+def _load_fused_moe_method_base():
+    from sglang.srt.layers.quantization.base_config import FusedMoEMethodBase
+
+    return FusedMoEMethodBase
+
+
+def _run_gaudirt_fused_moe(
+    moe_runner_config,
+    layer: torch.nn.Module,
+    dispatch_output,
+    w13_w: torch.Tensor,
+    w2_w: torch.Tensor,
+    w13_s: torch.Tensor | None,
+    w2_s: torch.Tensor | None,
+    quant_mode: int,
+):
+    from sglang.srt.layers.moe.token_dispatcher import StandardCombineInput
+
+    if getattr(layer, "w13_weight_bias", None) is not None or getattr(layer, "w2_weight_bias", None) is not None:
+        raise ValueError("GaudiRT FusedMoE does not support expert weight biases")
+    cfg = moe_runner_config
+    if not cfg.is_gated:
+        raise ValueError("GaudiRT FusedMoE requires gated MLP experts (is_gated=True)")
+    if cfg.apply_router_weight_on_input:
+        raise ValueError("GaudiRT FusedMoE does not support apply_router_weight_on_input")
+    if cfg.gemm1_alpha is not None or cfg.gemm1_clamp_limit is not None or cfg.swiglu_limit is not None:
+        raise ValueError("GaudiRT FusedMoE does not support clamped/alpha SwiGLU limits")
+    act_mode = _ACTIVATION_MODES.get(cfg.activation)
+    if act_mode is None:
+        raise ValueError(f"GaudiRT FusedMoE does not support activation={cfg.activation!r}")
+
+    topk_output = dispatch_output.topk_output
+    out = torch.ops.gaudirt._fused_moe_validated(
+        dispatch_output.hidden_states,
+        w13_w,
+        w2_w,
+        topk_output.topk_weights,
+        topk_output.topk_ids,
+        w13_s,
+        w2_s,
+        int(quant_mode),
+        int(act_mode),
+        int(layer.moe_ep_rank),
+        int(layer.moe_ep_size),
+    )
+    if cfg.routed_scaling_factor not in (None, 1.0):
+        out = out * float(cfg.routed_scaling_factor)
+    return StandardCombineInput(hidden_states=out)
+
+
+class GaudiRTFp8MoEMethod(Fp8MoEMethod):
+    """Block-FP8 (128x128) MoE method on GaudiRT with offline half-range weight re-encoding."""
+
+    def create_moe_runner(self, layer: torch.nn.Module, moe_runner_config) -> None:
+        del layer
+        self.moe_runner_config = moe_runner_config
+
+    def process_weights_after_loading(self, layer: torch.nn.Module) -> None:
+        if not self.block_quant or self.quant_config.weight_block_size is None:
+            raise ValueError("GaudiRT FP8 MoE requires block quantization")
+        if tuple(self.quant_config.weight_block_size) != (128, 128):
+            raise ValueError(
+                f"GaudiRT FP8 MoE requires 128x128 blocks, got {self.quant_config.weight_block_size}"
+            )
+        if getattr(self, "use_mxfp8", False):
+            raise ValueError("GaudiRT FP8 MoE does not support use_mxfp8")
+        if getattr(self, "with_bias", False):
+            raise ValueError("GaudiRT FP8 MoE does not support expert biases")
+        if getattr(layer, "w13_input_scale", None) is not None or getattr(layer, "w2_input_scale", None) is not None:
+            raise ValueError("GaudiRT FP8 MoE does not support static activation input scales")
+
+        for w_name, s_name in (
+            ("w13_weight", "w13_weight_scale_inv"),
+            ("w2_weight", "w2_weight_scale_inv"),
+        ):
+            w = getattr(layer, w_name)
+            s = getattr(layer, s_name)
+            if w.dtype != torch.float8_e4m3fn or w.ndim != 3 or s.dtype != torch.float32 or s.ndim != 3:
+                raise ValueError(f"GaudiRT FP8 MoE expected 3D OCP FP8 weight and FP32 scales for {w_name}")
+            device = w.device
+            raw_w = w.detach().cpu().contiguous()
+            raw_s = s.detach().cpu().contiguous()
+            enc_w, adj_s, _ = reencode_e4m3fn_half(raw_w, raw_s)
+            del w, s
+            setattr(layer, w_name, None)
+            setattr(layer, s_name, None)
+            setattr(layer, w_name, Parameter(enc_w.to(device), requires_grad=False))
+            setattr(layer, s_name, Parameter(adj_s.to(device), requires_grad=False))
+        layer.w13_input_scale = None
+        layer.w2_input_scale = None
+
+    def apply(self, layer: torch.nn.Module, dispatch_output):
+        return _run_gaudirt_fused_moe(
+            self.moe_runner_config,
+            layer,
+            dispatch_output,
+            layer.w13_weight,
+            layer.w2_weight,
+            layer.w13_weight_scale_inv,
+            layer.w2_weight_scale_inv,
+            quant_mode=1,
+        )
+
+
+class GaudiRTFp8Config(Fp8Config):
+    """OOT Fp8Config dispatching FusedMoE layers to GaudiRTFp8MoEMethod without mutating Fp8MoEMethod."""
+
+    def get_quant_method(self, layer: torch.nn.Module, prefix: str):
+        from sglang.srt.layers.moe.fused_moe_triton import FusedMoE
+        from sglang.srt.layers.quantization.unquant import UnquantizedFusedMoEMethod
+        from sglang.srt.layers.quantization.utils import is_layer_skipped
+        from sglang.srt.layers.radix_attention import RadixAttention
+
+        if isinstance(layer, RadixAttention):
+            return None
+        if isinstance(layer, FusedMoE):
+            if is_layer_skipped(prefix, self.ignored_layers, fused_mapping=self.packed_modules_mapping):
+                return UnquantizedFusedMoEMethod(
+                    layer.use_triton_kernels, layer.use_flashinfer_trtllm_moe
+                )
+            if getattr(self, "is_fp4_experts", False):
+                raise ValueError("GaudiRT FP8 MoE does not support FP4 experts")
+            return GaudiRTFp8MoEMethod(self)
+        return super().get_quant_method(layer, prefix)
+
+
+class GaudiRTMxfp4LinearMethod(_load_linear_method_base()):
+    """Dense MXFP4 (W4A16 E2M1 + E8M0 group-32) linear method on GaudiRT."""
+
+    def create_weights(
+        self,
+        layer: torch.nn.Module,
+        input_size_per_partition: int,
+        output_partition_sizes: list[int],
+        input_size: int,
+        output_size: int,
+        params_dtype: torch.dtype,
+        **extra_weight_attrs,
+    ):
+        from sglang.srt.layers.parameter import GroupQuantScaleParameter, PackedvLLMParameter
+
+        del input_size, output_size, params_dtype
+        if input_size_per_partition <= 0 or input_size_per_partition % 32 != 0:
+            raise ValueError(
+                f"GaudiRT MXFP4 linear requires positive K divisible by 32, got {input_size_per_partition}"
+            )
+        output_size_per_partition = sum(output_partition_sizes)
+        weight_loader = extra_weight_attrs.pop("weight_loader")
+        weight = PackedvLLMParameter(
+            data=torch.empty(output_size_per_partition, input_size_per_partition // 2, dtype=torch.uint8),
+            input_dim=1,
+            output_dim=0,
+            packed_dim=1,
+            packed_factor=2,
+            weight_loader=weight_loader,
+        )
+        weight_scale = GroupQuantScaleParameter(
+            data=torch.empty(output_size_per_partition, input_size_per_partition // 32, dtype=torch.uint8),
+            input_dim=1,
+            output_dim=0,
+            weight_loader=weight_loader,
+        )
+        layer.register_parameter("weight", weight)
+        layer.register_parameter("weight_scale", weight_scale)
+
+    def process_weights_after_loading(self, layer: torch.nn.Module) -> None:
+        if layer.weight.dtype != torch.uint8 or layer.weight_scale.dtype != torch.uint8:
+            raise ValueError("GaudiRT MXFP4 linear expects uint8 weight and weight_scale")
+
+    def apply(
+        self,
+        layer: torch.nn.Module,
+        x: torch.Tensor,
+        bias: torch.Tensor | None = None,
+    ) -> torch.Tensor:
+        return torch.ops.gaudirt.mxfp4_linear(x, layer.weight, layer.weight_scale, bias)
+
+
+class GaudiRTMxfp4MoEMethod(_load_fused_moe_method_base()):
+    """MXFP4 (W4A16 E2M1 + E8M0 group-32) MoE method on GaudiRT."""
+
+    def __init__(self, prefix: str = ""):
+        super().__init__()
+        self.prefix = prefix
+        self.with_bias = False
+
+    def create_weights(
+        self,
+        layer: torch.nn.Module,
+        num_experts: int,
+        hidden_size: int,
+        intermediate_size_per_partition: int,
+        params_dtype: torch.dtype,
+        with_bias: bool = False,
+        **extra_weight_attrs,
+    ):
+        from sglang.srt.utils import set_weight_attrs
+
+        del params_dtype
+        if with_bias:
+            raise ValueError("GaudiRT MXFP4 MoE does not support expert biases")
+        if hidden_size % 32 != 0 or intermediate_size_per_partition % 32 != 0:
+            raise ValueError(
+                f"GaudiRT MXFP4 MoE requires hidden_size={hidden_size} and "
+                f"intermediate_size_per_partition={intermediate_size_per_partition} divisible by 32"
+            )
+        if not layer.moe_runner_config.is_gated:
+            raise ValueError("GaudiRT MXFP4 MoE requires gated experts")
+
+        self.num_experts = num_experts
+        self.intermediate_size_per_partition = intermediate_size_per_partition
+        self.hidden_size = hidden_size
+        self.with_bias = False
+        num_local = int(layer.num_local_experts)
+        w13_rows = 2 * intermediate_size_per_partition
+        w13_weight = Parameter(
+            torch.zeros(num_local, w13_rows, hidden_size // 2, dtype=torch.uint8),
+            requires_grad=False,
+        )
+        layer.register_parameter("w13_weight", w13_weight)
+        set_weight_attrs(w13_weight, extra_weight_attrs)
+
+        w13_weight_scale = Parameter(
+            torch.zeros(num_local, w13_rows, hidden_size // 32, dtype=torch.uint8),
+            requires_grad=False,
+        )
+        layer.register_parameter("w13_weight_scale", w13_weight_scale)
+        set_weight_attrs(w13_weight_scale, extra_weight_attrs)
+        w13_weight_scale.quant_method = "group"
+
+        w2_weight = Parameter(
+            torch.zeros(num_local, hidden_size, intermediate_size_per_partition // 2, dtype=torch.uint8),
+            requires_grad=False,
+        )
+        layer.register_parameter("w2_weight", w2_weight)
+        set_weight_attrs(w2_weight, extra_weight_attrs)
+
+        w2_weight_scale = Parameter(
+            torch.zeros(num_local, hidden_size, intermediate_size_per_partition // 32, dtype=torch.uint8),
+            requires_grad=False,
+        )
+        layer.register_parameter("w2_weight_scale", w2_weight_scale)
+        set_weight_attrs(w2_weight_scale, extra_weight_attrs)
+        w2_weight_scale.quant_method = "group"
+
+    def process_weights_after_loading(self, layer: torch.nn.Module) -> None:
+        for name in ("w13_weight", "w2_weight", "w13_weight_scale", "w2_weight_scale"):
+            tensor = getattr(layer, name)
+            if tensor.dtype != torch.uint8:
+                raise ValueError(f"GaudiRT MXFP4 MoE expected uint8 {name}, got {tensor.dtype}")
+
+    def create_moe_runner(self, layer: torch.nn.Module, moe_runner_config) -> None:
+        del layer
+        self.moe_runner_config = moe_runner_config
+
+    def apply(self, layer: torch.nn.Module, dispatch_output):
+        return _run_gaudirt_fused_moe(
+            self.moe_runner_config,
+            layer,
+            dispatch_output,
+            layer.w13_weight,
+            layer.w2_weight,
+            layer.w13_weight_scale,
+            layer.w2_weight_scale,
+            quant_mode=2,
+        )
+
+
+class GaudiRTMxfp4Config(Mxfp4Config):
+    """OOT Mxfp4Config enabled for both LinearBase and FusedMoE layers on GaudiRT."""
+
+    def __init__(self, ignored_layers=None, is_checkpoint_mxfp4_serialized=False, packed_modules_mapping=None):
+        super().__init__(
+            ignored_layers=ignored_layers,
+            is_checkpoint_mxfp4_serialized=is_checkpoint_mxfp4_serialized,
+        )
+        self.packed_modules_mapping = packed_modules_mapping or {}
+
+    @classmethod
+    def from_config(cls, config):
+        quant_method = cls.get_from_keys(config, ["quant_method"])
+        is_serialized = "mxfp4" in quant_method
+        packed_modules_mapping = cls.get_from_keys_or(config, ["packed_modules_mapping"], {}) or {}
+        ignored = cls.get_from_keys_or(config, ["ignored_layers", "modules_to_not_convert"], None)
+        if ignored:
+            normalized = []
+            for layer_name in ignored:
+                base = layer_name.removeprefix("model.")
+                normalized.append(base)
+                normalized.append(f"model.{base}")
+            ignored = normalized
+        return cls(
+            ignored_layers=ignored,
+            is_checkpoint_mxfp4_serialized=is_serialized,
+            packed_modules_mapping=packed_modules_mapping,
+        )
+
+    def get_quant_method(self, layer: torch.nn.Module, prefix: str):
+        from sglang.srt.layers.linear import LinearBase
+        from sglang.srt.layers.moe.fused_moe_triton import FusedMoE
+        from sglang.srt.layers.quantization.unquant import UnquantizedLinearMethod
+        from sglang.srt.layers.quantization.utils import is_layer_skipped
+
+        if not self.is_checkpoint_mxfp4_serialized:
+            raise ValueError("GaudiRT MXFP4 requires pre-quantized MXFP4 checkpoints (E2M1 + E8M0 group-32)")
+
+        if isinstance(layer, LinearBase):
+            if self.ignored_layers and is_layer_skipped(
+                prefix=prefix,
+                ignored_layers=self.ignored_layers,
+                fused_mapping=self.packed_modules_mapping,
+            ):
+                return UnquantizedLinearMethod()
+            return GaudiRTMxfp4LinearMethod()
+        if isinstance(layer, FusedMoE):
+            return GaudiRTMxfp4MoEMethod(prefix=prefix)
+        return None
+
+
+class GaudiRTQuarkW4A4MXFP4(QuarkW4A4MXFP4):
+    """OOT Quark MXFP4 dense linear scheme subclass for GaudiRT."""
+
+    @classmethod
+    def get_min_capability(cls) -> int:
+        return -1
+
+    def process_weights_after_loading(self, layer: torch.nn.Module) -> None:
+        if getattr(self, "dequantization_config", None) is not None or not self.is_checkpoint_mxfp4_serialized:
+            raise ValueError("GaudiRT Quark MXFP4 requires pre-quantized MXFP4 weights")
+        if layer.weight.dtype != torch.uint8 or layer.weight_scale.dtype != torch.uint8:
+            raise ValueError("GaudiRT Quark MXFP4 linear expects uint8 weight and weight_scale")
+
+    def apply_weights(self, layer: torch.nn.Module, x: torch.Tensor, bias: torch.Tensor | None = None):
+        return torch.ops.gaudirt.mxfp4_linear(x, layer.weight, layer.weight_scale, bias)
+
+
+class GaudiRTQuarkW4A4MXFp4MoE(QuarkW4A4MXFp4MoE):
+    """OOT Quark MXFP4 MoE scheme subclass for GaudiRT."""
+
+    @classmethod
+    def get_min_capability(cls) -> int:
+        return -1
+
+    def process_weights_after_loading(self, layer: torch.nn.Module) -> None:
+        if getattr(self, "dequantization_config", None) is not None or not self.is_checkpoint_mxfp4_serialized:
+            raise ValueError("GaudiRT Quark MXFP4 MoE requires pre-quantized MXFP4 weights")
+        if getattr(self, "with_bias", False):
+            raise ValueError("GaudiRT Quark MXFP4 MoE does not support expert biases")
+
+    def create_moe_runner(self, layer: torch.nn.Module, moe_runner_config) -> None:
+        del layer
+        self.moe_runner_config = moe_runner_config
+
+    def apply_weights(self, layer: torch.nn.Module, dispatch_output):
+        return _run_gaudirt_fused_moe(
+            self.moe_runner_config,
+            layer,
+            dispatch_output,
+            layer.w13_weight,
+            layer.w2_weight,
+            layer.w13_weight_scale,
+            layer.w2_weight_scale,
+            quant_mode=2,
+        )
+
+
+class GaudiRTQuarkConfig(QuarkConfig):
+    """OOT QuarkConfig returning GaudiRT MXFP4 scheme subclasses without mutating upstream classes."""
+
+    def _check_scheme_supported(self, min_capability: int, error: bool = True) -> bool:
+        if min_capability <= 0:
+            return True
+        return super()._check_scheme_supported(min_capability, error=error)
+
+    def get_quant_method(self, layer: torch.nn.Module, prefix: str):
+        from sglang.srt.layers.radix_attention import RadixAttention
+
+        if isinstance(layer, RadixAttention):
+            if getattr(self, "kv_cache_config", None) is not None:
+                raise ValueError("GaudiRT Quark does not support quantized KV caches")
+            return None
+        return super().get_quant_method(layer, prefix)
+
+    def _get_scheme_from_config(self, config):
+        weight_config = config.get("weight")
+        input_config = config.get("input_tensors")
+        if self._is_mx_fp4(weight_config, input_config):
+            return GaudiRTQuarkW4A4MXFP4(
+                weight_config,
+                input_config,
+                is_checkpoint_mxfp4_serialized=self.is_prequantized,
+                dequantization_config=self.dequantization_config,
+            )
+        return super()._get_scheme_from_config(config)
+
+    def get_moe_scheme(self, module: torch.nn.Module, layer_name: str):
+        layer_quant_config = self._find_matched_config(layer_name, module)
+        if layer_quant_config.get("output_tensors") or layer_quant_config.get("bias"):
+            raise NotImplementedError("Quark quantized output_tensors/bias are unsupported")
+        weight_config = layer_quant_config.get("weight")
+        input_config = layer_quant_config.get("input_tensors")
+        if self._is_mx_fp4(weight_config, input_config):
+            return GaudiRTQuarkW4A4MXFp4MoE(
+                weight_config,
+                input_config,
+                is_checkpoint_mxfp4_serialized=self.is_prequantized,
+                dequantization_config=self.dequantization_config,
+            )
+        return super().get_moe_scheme(module, layer_name)
+
+
+def _gaudirt_topk_forward(
+    self,
+    hidden_states: torch.Tensor,
+    router_logits: torch.Tensor,
+    *,
+    num_token_non_padded: torch.Tensor | None = None,
+    expert_location_dispatch_info=None,
+):
+    from sglang.srt.layers.moe.topk import StandardTopKOutput
+
+    del hidden_states
+    cfg = self.topk_config
+    if getattr(self, "enable_waterfill", False):
+        raise ValueError("GaudiRT TopK does not support waterfill balancing")
+    if cfg.custom_routing_function is not None:
+        raise ValueError("GaudiRT TopK does not support custom_routing_function")
+    if cfg.num_fused_shared_experts != 0:
+        raise ValueError("GaudiRT TopK requires num_fused_shared_experts == 0")
+    if num_token_non_padded is not None:
+        raise ValueError("GaudiRT TopK does not support num_token_non_padded")
+    if expert_location_dispatch_info is not None:
+        raise ValueError("GaudiRT TopK does not support expert_location_dispatch_info")
+    if cfg.use_grouped_topk and not (
+        cfg.num_expert_group in (None, 1) and cfg.topk_group in (None, 1)
+    ):
+        raise ValueError(
+            f"GaudiRT TopK only supports single-group grouped_topk, got groups={cfg.num_expert_group}, topk_group={cfg.topk_group}"
+        )
+
+    if cfg.scoring_func == "softmax":
+        scoring_mode = 0
+    elif cfg.scoring_func == "sigmoid":
+        scoring_mode = 1
+    else:
+        raise ValueError(f"GaudiRT TopK does not support scoring_func={cfg.scoring_func!r}")
+
+    routed_scale = (
+        float(cfg.routed_scaling_factor)
+        if (cfg.apply_routed_scaling_factor_on_output and cfg.routed_scaling_factor is not None)
+        else 1.0
+    )
+
+    logits_2d = router_logits if router_logits.ndim == 2 else router_logits.reshape(-1, router_logits.shape[-1])
+
+    cb_f32 = getattr(self, "_gaudirt_cb_f32", None)
+    if cb_f32 is None and cfg.correction_bias is not None:
+        cb = cfg.correction_bias
+        cb_f32 = cb if cb.dtype == torch.float32 else cb.to(dtype=torch.float32)
+
+    topk_weights, topk_ids = torch.ops.gaudirt._moe_router_topk_validated(
+        logits_2d,
+        cb_f32,
+        int(cfg.top_k),
+        int(scoring_mode),
+        bool(cfg.renormalize),
+        float(routed_scale),
+    )
+    return StandardTopKOutput(topk_weights=topk_weights, topk_ids=topk_ids, router_logits=logits_2d)
+
+
+def _gaudirt_unquant_moe_forward(self, layer: torch.nn.Module, dispatch_output):
+    if getattr(self, "with_bias", False):
+        raise ValueError("GaudiRT unquantized FusedMoE does not support expert biases")
+    return _run_gaudirt_fused_moe(
+        self.moe_runner_config,
+        layer,
+        dispatch_output,
+        layer.w13_weight,
+        layer.w2_weight,
+        None,
+        None,
+        quant_mode=0,
+    )
+
+
+def _gaudirt_fused_gate_sigmoid_mul_add(
+    hidden_states: torch.Tensor,
+    gate_weight: torch.Tensor,
+    shared_output: torch.Tensor,
+    final_hidden_states: torch.Tensor,
+) -> None:
+    w = gate_weight.reshape(1, -1)
+    x = hidden_states.to(w.dtype) if hidden_states.dtype != w.dtype else hidden_states
+    gate = torch.nn.functional.linear(x, w)
+    scaled = (torch.sigmoid(gate.float()) * shared_output.float()).to(final_hidden_states.dtype)
+    final_hidden_states.add_(scaled)
+
+
+def prepare_model_moe_static_bindings(model: torch.nn.Module) -> None:
+    """Eagerly stage static FP32 router correction biases before FX capture."""
+    from sglang.srt.layers.moe.topk import TopK
+
+    for module in model.modules():
+        if isinstance(module, TopK) and module.topk_config.correction_bias is not None:
+            cb = module.topk_config.correction_bias
+            module._gaudirt_cb_f32 = gaudirt.mark_static(
+                cb.detach().to(dtype=torch.float32).contiguous()
+            )
+
+
+def register_early_quant():
+    """Register MXFP4 key in SGLang's quantization table on OOT platforms before config resolution."""
+    global _EARLY_QUANT_REGISTERED
+    if _EARLY_QUANT_REGISTERED:
+        return
+
+    if not torch.cuda.is_available():
+        torch.cuda.synchronize = lambda *args, **kwargs: None
+        torch.cuda.empty_cache = lambda *args, **kwargs: None
+
+    import sglang.srt.layers.quantization as quant_pkg
+
+    quant_pkg.BASE_QUANTIZATION_METHODS["mxfp4"] = GaudiRTMxfp4Config
+    quant_pkg.QUANTIZATION_METHODS["mxfp4"] = GaudiRTMxfp4Config
+    _EARLY_QUANT_REGISTERED = True
+
+
+_OOT_QUANT_CONFIGS = {
+    "fp8": GaudiRTFp8Config,
+    "mxfp8": GaudiRTFp8Config,
+    "mxfp4": GaudiRTMxfp4Config,
+    "quark": GaudiRTQuarkConfig,
+    "quark_mxfp4": GaudiRTQuarkConfig,
+}
+
+
+def get_quantization_config(quantization: str):
+    register_early_quant()
+    return _OOT_QUANT_CONFIGS.get(quantization)
+
+
+def register_moe_and_quant():
+    """Register MultiPlatformOp OOT forwards for TopK/FusedMoE and early leaf MoE hooks."""
+    global _MOE_QUANT_REGISTERED
+    if _MOE_QUANT_REGISTERED:
+        return
+
+    register_early_quant()
+
+    if "sglang.srt.models.qwen2_moe" in sys.modules:
+        raise RuntimeError(
+            "GaudiRT platform must initialize before importing sglang.srt.models.qwen2_moe"
+        )
+
+    import sglang.kernels.ops.elementwise.elementwise as elem_mod
+    from sglang.srt.layers.moe.token_dispatcher.standard import StandardDispatcher
+    from sglang.srt.layers.moe.topk import TopK
+    from sglang.srt.layers.quantization.unquant import UnquantizedFusedMoEMethod
+    from sglang.srt.layers.utils.multi_platform import MultiPlatformOp
+
+    orig_gate_op = elem_mod.fused_gate_sigmoid_mul_add
+    if not getattr(orig_gate_op, "_gaudirt_oot", False):
+        def _dispatch_gate_sigmoid_mul_add(hidden_states, gate_weight, shared_output, final_hidden_states):
+            if hidden_states.device.type == "gaudirt":
+                return _gaudirt_fused_gate_sigmoid_mul_add(
+                    hidden_states, gate_weight, shared_output, final_hidden_states
+                )
+            return orig_gate_op(hidden_states, gate_weight, shared_output, final_hidden_states)
+
+        _dispatch_gate_sigmoid_mul_add._gaudirt_oot = True
+        elem_mod.fused_gate_sigmoid_mul_add = _dispatch_gate_sigmoid_mul_add
+
+    orig_dispatcher_init = StandardDispatcher.__init__
+    if not getattr(orig_dispatcher_init, "_gaudirt_oot", False):
+        def _gaudirt_dispatcher_init(self, moe_runner_config):
+            orig_dispatcher_init(self, moe_runner_config)
+            self.skip_local_expert_mapping = True
+
+        _gaudirt_dispatcher_init._gaudirt_oot = True
+        StandardDispatcher.__init__ = _gaudirt_dispatcher_init
+
+    MultiPlatformOp.register_oot_forward(TopK, _gaudirt_topk_forward, "gaudirt")
+    MultiPlatformOp.register_oot_forward(UnquantizedFusedMoEMethod, _gaudirt_unquant_moe_forward, "gaudirt")
+    _MOE_QUANT_REGISTERED = True

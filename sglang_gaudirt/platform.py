@@ -1,5 +1,6 @@
 """Multi-device SGLang platform backed by GaudiRT."""
 
+import json
 import os
 from contextlib import contextmanager
 
@@ -23,6 +24,9 @@ class GaudiRTSRTPlatform(SRTPlatform):
 
     def __init__(self):
         self._registered = False
+        if not torch.cuda.is_available():
+            torch.cuda.synchronize = lambda *args, **kwargs: None
+            torch.cuda.empty_cache = lambda *args, **kwargs: None
 
     def get_dispatch_key_name(self):
         return "gaudirt"
@@ -74,6 +78,11 @@ class GaudiRTSRTPlatform(SRTPlatform):
 
         return fp8_linear
 
+    def get_quantization_config(self, quantization: str):
+        from .moe import get_quantization_config
+
+        return get_quantization_config(quantization)
+
     def get_default_attention_backend(self):
         return "gaudirt"
 
@@ -91,16 +100,28 @@ class GaudiRTSRTPlatform(SRTPlatform):
         from sglang.srt.model_executor.forward_context import get_attn_backend
 
         backend = get_attn_backend()
+        backend = getattr(backend, "full_attn_backend", backend)
         if backend.last_token_indices is None:
             raise RuntimeError("GaudiRT attention metadata has no last-token indices")
         return backend.last_token_indices
 
     def apply_server_args_defaults(self, server_args):
+        from .hybrid_attn import register_hybrid_attn
+        from .moe import register_early_quant, register_moe_and_quant
+
+        register_early_quant()
+        register_moe_and_quant()
+        register_hybrid_attn()
         if server_args.tp_size not in (1, 2, 4, 8):
             raise ValueError("GaudiRT supports tensor parallel sizes 1, 2, 4, and 8")
         if server_args.tp_size > gaudirt.device_count():
             raise ValueError(
                 f"GaudiRT tp_size={server_args.tp_size} exceeds visible devices ({gaudirt.device_count()})"
+            )
+        ep_size = getattr(server_args, "ep_size", 1)
+        if ep_size not in (1, 2, 4, 8) or ep_size > server_args.tp_size or server_args.tp_size % ep_size != 0:
+            raise ValueError(
+                f"GaudiRT requires ep_size in {{1,2,4,8}} dividing tp_size ({server_args.tp_size}), got {ep_size}"
             )
         if any(getattr(server_args, name) != 1 for name in (
             "pp_size", "dp_size", "nnodes",
@@ -115,8 +136,17 @@ class GaudiRTSRTPlatform(SRTPlatform):
             server_args.sampling_backend = "gaudirt"
         server_args.disable_cuda_graph = True
         server_args.disable_custom_all_reduce = True
+        server_args.disable_overlap_schedule = True
         if hasattr(server_args, "pre_warm_nccl"):
             server_args.pre_warm_nccl = False
+        model_path = getattr(server_args, "model_path", None)
+        if isinstance(model_path, str):
+            cfg_path = os.path.join(model_path, "config.json")
+            if os.path.isfile(cfg_path):
+                with open(cfg_path, encoding="utf-8") as cfg_file:
+                    cfg = json.load(cfg_file)
+                if "linear_conv_kernel_dim" in cfg or "linear_attention" in (cfg.get("layer_types") or ()):
+                    server_args.disable_radix_cache = True
 
     @contextmanager
     def rope_cache_initialization_context(self):
@@ -144,9 +174,22 @@ class GaudiRTSRTPlatform(SRTPlatform):
             self.init_backend()
         from gaudirt.compiler import compile
         from sglang.srt.model_executor.forward_context import get_attn_backend
+        from .hybrid_attn import prepare_model_hybrid_static_bindings
+        from .moe import prepare_model_moe_static_bindings
 
-        return compile(forward, dynamic_arg_indices=(0, 1),
-                       prepare_capture=lambda: get_attn_backend().mark_capture_inputs())
+        bound_model = getattr(forward, "__self__", None)
+        if isinstance(bound_model, torch.nn.Module):
+            prepare_model_moe_static_bindings(bound_model)
+            prepare_model_hybrid_static_bindings(bound_model)
+
+        def _prepare_capture():
+            be = get_attn_backend()
+            for sub in getattr(be, "attn_backend_list", (be,)):
+                mark_fn = getattr(sub, "mark_capture_inputs", None)
+                if mark_fn is not None:
+                    mark_fn()
+
+        return compile(forward, dynamic_arg_indices=(0, 1), prepare_capture=_prepare_capture)
 
     def requires_graceful_worker_shutdown(self):
         return True
@@ -246,12 +289,20 @@ class GaudiRTSRTPlatform(SRTPlatform):
         from sglang.srt.layers.sampler import register_sampler_backend
         from sglang.srt.server_args import add_attention_backend_choices
         from .attention import GaudiRTPagedAttnBackend
+        from .hybrid_attn import install_gdn_backend, register_hybrid_attn
+        from .moe import register_moe_and_quant
         from .ops import register_ops
         from .sampler import GaudiRTSampler, install_sampling_batch_hooks
 
-        register_attention_backend("gaudirt")(GaudiRTPagedAttnBackend)
+        @register_attention_backend("gaudirt")
+        def _create_gaudirt_attn_backend(runner):
+            install_gdn_backend()
+            return GaudiRTPagedAttnBackend(runner)
+
         add_attention_backend_choices(["gaudirt"])
         register_sampler_backend("gaudirt", GaudiRTSampler)
         install_sampling_batch_hooks()
         register_ops()
+        register_moe_and_quant()
+        register_hybrid_attn()
         self._registered = True

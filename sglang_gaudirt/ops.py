@@ -44,6 +44,7 @@ def rotary_embedding(self, positions, query, key, offsets=None, fused_set_kv_buf
 
     try:
         backend = get_attn_backend()
+        backend = getattr(backend, "full_attn_backend", backend)
     except Exception:
         backend = None
     self._match_cos_sin_cache_dtype(query)
