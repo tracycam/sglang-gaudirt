@@ -305,29 +305,34 @@ def install_gdn_backend():
             super().__init__(model_runner)
             self._model_runner = model_runner
             self._layers_prepared = False
-            self._cache_indices = None
-            self._query_start_loc = None
-            self._has_initial_state = None
-            self._decode_buf_cap = 0
-            self._decode_iota = None
-            self._decode_ones = None
-            self._decode_pads = None
-            self._ensure_decode_buffers(max(4096, int(self.req_to_token_pool.size) + 2))
+            self._dec_cap = 8192
+            self._ext_cap = max(1024, 1 << (max(1, int(self.req_to_token_pool.size) + 2) - 1).bit_length())
+            pad_id = int(self.pad_slot_id)
+            self._dec_pads = torch.full((max(self._dec_cap, self._ext_cap),), pad_id, dtype=torch.int32, device="cpu").to(
+                self.device
+            )
+            self._dec_qsl = gaudirt.mark_static(
+                torch.arange(0, self._dec_cap + 1, dtype=torch.int32, device="cpu").to(self.device)
+            )
+            self._dec_hinit = gaudirt.mark_static(
+                torch.ones((self._dec_cap,), dtype=torch.int32, device="cpu").to(self.device)
+            )
+            self._dec_cidx = gaudirt.mark_static(
+                torch.full((self._dec_cap,), pad_id, dtype=torch.int32, device="cpu").to(self.device)
+            )
+            self._ext_qsl = gaudirt.mark_static(
+                torch.full((self._ext_cap + 1,), -1, dtype=torch.int32, device="cpu").to(self.device)
+            )
+            self._ext_hinit = gaudirt.mark_static(
+                torch.zeros((self._ext_cap,), dtype=torch.int32, device="cpu").to(self.device)
+            )
+            self._ext_cidx = gaudirt.mark_static(
+                torch.full((self._ext_cap,), pad_id, dtype=torch.int32, device="cpu").to(self.device)
+            )
             for layer_id in self.req_to_token_pool.mamba_map:
                 layer_cache = self.req_to_token_pool.mamba2_layer_cache(layer_id)
                 gaudirt.mark_static(layer_cache.conv[0])
                 gaudirt.mark_static(layer_cache.temporal)
-
-        def _ensure_decode_buffers(self, min_bs: int):
-            if self._decode_buf_cap >= min_bs:
-                return
-            cap = max(4096, min_bs)
-            self._decode_iota = torch.arange(0, cap + 1, dtype=torch.int32, device="cpu").to(self.device)
-            self._decode_ones = torch.ones((cap,), dtype=torch.int32, device="cpu").to(self.device)
-            self._decode_pads = torch.full((cap,), int(self.pad_slot_id), dtype=torch.int32, device="cpu").to(
-                self.device
-            )
-            self._decode_buf_cap = cap
 
         def _prepare_model_layers_once(self):
             if self._layers_prepared:
@@ -362,23 +367,20 @@ def install_gdn_backend():
             if not idx_i32.is_contiguous():
                 idx_i32 = idx_i32.contiguous()
 
-            n_idx = idx_i32.shape[0]
+            n_idx = int(idx_i32.shape[0])
             real_bs = getattr(forward_batch, "_original_batch_size", None)
-            if real_bs is not None and int(real_bs) < n_idx:
-                rbs = max(0, int(real_bs))
-                self._ensure_decode_buffers(n_idx)
-                padded = torch.empty((n_idx,), dtype=torch.int32, device=self.device)
-                if rbs > 0:
-                    padded[:rbs].copy_(idx_i32[:rbs], non_blocking=True)
-                padded[rbs:n_idx].copy_(self._decode_pads[: n_idx - rbs], non_blocking=True)
-                self._cache_indices = padded
-            else:
-                self._cache_indices = idx_i32
+            rbs = n_idx if real_bs is None else max(0, min(n_idx, int(real_bs)))
 
             if forward_batch.forward_mode.is_decode_or_idle():
-                self._ensure_decode_buffers(bs)
-                self._query_start_loc = self._decode_iota[: bs + 1]
-                self._has_initial_state = self._decode_ones[:bs]
+                if max(bs, n_idx) > self._dec_cap:
+                    raise RuntimeError(
+                        f"GaudiRT GDN: decode batch_size {max(bs, n_idx)} exceeds static capacity {self._dec_cap}"
+                    )
+                if rbs > 0:
+                    self._dec_cidx[:rbs].copy_(idx_i32[:rbs], non_blocking=True)
+                pad_end = min(self._dec_cap, max(n_idx, 1 << (max(1, bs) - 1).bit_length()))
+                if pad_end > rbs:
+                    self._dec_cidx[rbs:pad_end].copy_(self._dec_pads[: pad_end - rbs], non_blocking=True)
             else:
                 seq_lens = getattr(forward_batch, "extend_seq_lens_cpu", None)
                 seq_lens_t = (
@@ -386,9 +388,23 @@ def install_gdn_backend():
                     if seq_lens is not None
                     else forward_batch.extend_seq_lens.detach().to(device="cpu", dtype=torch.int32)
                 )
-                qsl_cpu = torch.zeros((seq_lens_t.numel() + 1,), dtype=torch.int32, device="cpu")
-                torch.cumsum(seq_lens_t, dim=0, out=qsl_cpu[1:])
-                self._query_start_loc = qsl_cpu.to(self.device)
+                n_ext = int(seq_lens_t.numel())
+                if max(n_ext, n_idx) > self._ext_cap:
+                    raise RuntimeError(
+                        f"GaudiRT GDN: extend batch_size {max(n_ext, n_idx)} exceeds static capacity {self._ext_cap}"
+                    )
+                if rbs > 0:
+                    self._ext_cidx[:rbs].copy_(idx_i32[:rbs], non_blocking=True)
+                if rbs < self._ext_cap:
+                    self._ext_cidx[rbs : self._ext_cap].copy_(
+                        self._dec_pads[: self._ext_cap - rbs], non_blocking=True
+                    )
+
+                qsl_cpu = torch.full((self._ext_cap + 1,), -1, dtype=torch.int32)
+                qsl_cpu[0] = 0
+                if n_ext > 0:
+                    torch.cumsum(seq_lens_t, dim=0, out=qsl_cpu[1 : n_ext + 1])
+                self._ext_qsl.copy_(qsl_cpu)
 
                 prefix_lens = getattr(forward_batch, "extend_prefix_lens_cpu", None)
                 prefix_t = (
@@ -396,14 +412,14 @@ def install_gdn_backend():
                     if prefix_lens is not None
                     else forward_batch.extend_prefix_lens.detach().to(device="cpu", dtype=torch.int32)
                 )
-                self._has_initial_state = (prefix_t > 0).to(dtype=torch.int32).to(self.device)
+                hinit_cpu = torch.zeros((self._ext_cap,), dtype=torch.int32)
+                n_pref = min(n_ext, int(prefix_t.numel()))
+                if n_pref > 0:
+                    hinit_cpu[:n_pref] = (prefix_t[:n_pref] > 0).to(dtype=torch.int32)
+                self._ext_hinit.copy_(hinit_cpu)
 
         def mark_capture_inputs(self):
-            import torch._dynamo
-
-            for tensor in (self._cache_indices, self._query_start_loc, self._has_initial_state):
-                if tensor is not None:
-                    torch._dynamo.mark_dynamic(tensor, 0)
+            return
 
         def _forward_gdn(self, layer, mixed_qkv: torch.Tensor, a: torch.Tensor, b: torch.Tensor, is_decode: bool):
             layer_cache = self.req_to_token_pool.mamba2_layer_cache(layer.layer_id)
@@ -417,6 +433,9 @@ def install_gdn_backend():
             a_log_f32 = getattr(layer, "_gaudirt_a_log_f32", layer.A_log)
             dt_bias_f32 = getattr(layer, "_gaudirt_dt_bias_f32", layer.dt_bias)
             apply_silu = layer.activation in ("silu", "swish")
+            qsl = self._dec_qsl if is_decode else self._ext_qsl
+            cidx = self._dec_cidx if is_decode else self._ext_cidx
+            hinit = self._dec_hinit if is_decode else self._ext_hinit
 
             return torch.ops.gaudirt._gdn_attn_validated(
                 mixed_qkv,
@@ -427,9 +446,9 @@ def install_gdn_backend():
                 b,
                 a_log_f32,
                 dt_bias_f32,
-                self._query_start_loc,
-                self._cache_indices,
-                self._has_initial_state,
+                qsl,
+                cidx,
+                hinit,
                 ssm_states,
                 int(layer.num_k_heads),
                 int(layer.num_v_heads),

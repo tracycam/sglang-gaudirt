@@ -1331,6 +1331,7 @@ def install_accuracy_step_probe(capture_dir: str | Path, capture_routers: bool =
     orig_prepare = GaudiRTSRTPlatform.prepare_model_forward
     state = {"step": 0}
     current_routers: list[dict[str, torch.Tensor]] = []
+    pre_step_storages: dict[int, torch.Tensor] = {}
 
     if capture_routers:
         import gaudirt.compiler as gd_compiler
@@ -1353,22 +1354,50 @@ def install_accuracy_step_probe(capture_dir: str | Path, capture_routers: bool =
                         ]
                         if not moe_nodes:
                             continue
-                        seg_inputs = [n for n in seg.graph.nodes if n.op == "placeholder"]
-                        mn = moe_nodes[0]
-                        idx_h = seg_inputs.index(mn.args[0])
-                        idx_id = seg_inputs.index(mn.args[4])
+                        probe_graph = torch.fx.Graph()
+                        val_map: dict[torch.fx.Node, torch.fx.Node] = {}
+                        for orig_n in seg.graph.nodes:
+                            if orig_n.op == "output":
+                                continue
+                            val_map[orig_n] = probe_graph.node_copy(orig_n, lambda x: val_map[x])
+                        for pn in list(probe_graph.nodes):
+                            if pn.op == "call_function" and "_gdn_attn_validated" in str(pn.target):
+                                with probe_graph.inserting_before(pn):
+                                    c_clone = probe_graph.call_method("clone", (pn.args[1],))
+                                    s_clone = probe_graph.call_method("clone", (pn.args[11],))
+                                new_args = list(pn.args)
+                                new_args[1] = c_clone
+                                new_args[11] = s_clone
+                                pn.args = tuple(new_args)
+                        out_pairs = []
+                        for mn in moe_nodes:
+                            out_pairs.append(val_map[mn.args[0]])
+                            out_pairs.append(val_map[mn.args[4]])
+                        probe_graph.output(tuple(out_pairs))
+                        probe_graph.eliminate_dead_code()
+                        probe_gm = torch.fx.GraphModule(seg, probe_graph)
                         prev_seg_fwd = seg.forward
 
-                        def _router_hook(*vals, _prev=prev_seg_fwd, _ih=idx_h, _ii=idx_id):
-                            out_seg = _prev(*vals)
+                        def _router_hook(*vals, _prev=prev_seg_fwd, _pgm=probe_gm, _cnt=len(moe_nodes)):
                             if (cap_path / "armed").exists() and not (cap_path / "frozen").exists():
-                                current_routers.append(
-                                    {
-                                        "mlp_in": vals[_ih].detach().cpu().clone(),
-                                        "topk_ids": vals[_ii].detach().cpu().clone(),
-                                    }
-                                )
-                            return out_seg
+                                mapped = [
+                                    pre_step_storages[v.untyped_storage().data_ptr()].as_strided(
+                                        v.shape, v.stride(), v.storage_offset()
+                                    )
+                                    if isinstance(v, torch.Tensor)
+                                    and v.untyped_storage().data_ptr() in pre_step_storages
+                                    else v
+                                    for v in vals
+                                ]
+                                captured = _pgm(*mapped)
+                                for k_idx in range(_cnt):
+                                    current_routers.append(
+                                        {
+                                            "mlp_in": captured[2 * k_idx].detach().cpu().clone(),
+                                            "topk_ids": captured[2 * k_idx + 1].detach().cpu().clone(),
+                                        }
+                                    )
+                            return _prev(*vals)
 
                         seg.forward = _router_hook
             return fwd
@@ -1387,7 +1416,15 @@ def install_accuracy_step_probe(capture_dir: str | Path, capture_routers: bool =
 
             if capture_routers:
                 current_routers.clear()
+                pre_step_storages.clear()
+                if (cap_path / "armed").exists() and not (cap_path / "frozen").exists():
+                    mpool = getattr(getattr(batch, "req_to_token_pool", None), "mamba_pool", None)
+                    mc = getattr(mpool, "mamba_cache", None)
+                    if mc is not None:
+                        for st in (*mc.conv, mc.temporal):
+                            pre_step_storages[st.untyped_storage().data_ptr()] = st.clone()
             out = compiled(*args, **kwargs)
+            pre_step_storages.clear()
             routers = list(current_routers) if capture_routers else []
 
             if out.next_token_logits is not None and (cap_path / "armed").exists() and not (cap_path / "frozen").exists():
