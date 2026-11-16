@@ -329,10 +329,13 @@ def install_gdn_backend():
             self._ext_cidx = gaudirt.mark_static(
                 torch.full((self._ext_cap,), pad_id, dtype=torch.int32, device="cpu").to(self.device)
             )
+            self._layer_caches: dict[int, tuple[torch.Tensor, torch.Tensor]] = {}
             for layer_id in self.req_to_token_pool.mamba_map:
                 layer_cache = self.req_to_token_pool.mamba2_layer_cache(layer_id)
-                gaudirt.mark_static(layer_cache.conv[0])
-                gaudirt.mark_static(layer_cache.temporal)
+                self._layer_caches[int(layer_id)] = (
+                    gaudirt.mark_static(layer_cache.conv[0]),
+                    gaudirt.mark_static(layer_cache.temporal),
+                )
 
         def _prepare_model_layers_once(self):
             if self._layers_prepared:
@@ -419,12 +422,40 @@ def install_gdn_backend():
                 self._ext_hinit.copy_(hinit_cpu)
 
         def mark_capture_inputs(self):
-            return
+            self._prepare_model_layers_once()
+            for buf in (
+                self._dec_qsl,
+                self._dec_cidx,
+                self._dec_hinit,
+                self._ext_qsl,
+                self._ext_cidx,
+                self._ext_hinit,
+            ):
+                gaudirt.mark_static(buf)
+            for conv_st, ssm_st in self._layer_caches.values():
+                gaudirt.mark_static(conv_st)
+                gaudirt.mark_static(ssm_st)
+            model = getattr(self._model_runner, "model", None)
+            if model is not None:
+                from sglang.srt.layers.radix_linear_attention import RadixLinearAttention
+
+                for module in model.modules():
+                    if isinstance(module, RadixLinearAttention):
+                        for attr in (
+                            "_gaudirt_conv_weight_t",
+                            "_gaudirt_a_log_f32",
+                            "_gaudirt_dt_bias_f32",
+                            "_gaudirt_bias_f32",
+                        ):
+                            gaudirt.mark_static(getattr(module, attr, None))
 
         def _forward_gdn(self, layer, mixed_qkv: torch.Tensor, a: torch.Tensor, b: torch.Tensor, is_decode: bool):
-            layer_cache = self.req_to_token_pool.mamba2_layer_cache(layer.layer_id)
-            conv_states = gaudirt.mark_static(layer_cache.conv[0])
-            ssm_states = gaudirt.mark_static(layer_cache.temporal)
+            lid = int(layer.layer_id)
+            if lid in self._layer_caches:
+                conv_states, ssm_states = self._layer_caches[lid]
+            else:
+                layer_cache = self.req_to_token_pool.mamba2_layer_cache(layer.layer_id)
+                conv_states, ssm_states = layer_cache.conv[0], layer_cache.temporal
 
             weight_t = getattr(layer, "_gaudirt_conv_weight_t", None)
             if weight_t is None:
