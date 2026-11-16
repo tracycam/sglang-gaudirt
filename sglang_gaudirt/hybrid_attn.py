@@ -418,37 +418,11 @@ def install_gdn_backend():
             dt_bias_f32 = getattr(layer, "_gaudirt_dt_bias_f32", layer.dt_bias)
             apply_silu = layer.activation in ("silu", "swish")
 
-            if is_decode:
-                mixed_qkv = torch.ops.gaudirt._causal_conv1d_update_validated(
-                    mixed_qkv,
-                    conv_states,
-                    weight_t,
-                    bias_f32,
-                    self._cache_indices,
-                    bool(apply_silu),
-                    int(self.pad_slot_id),
-                )
-            else:
-                mixed_qkv = torch.ops.gaudirt._causal_conv1d_fn_validated(
-                    mixed_qkv,
-                    conv_states,
-                    weight_t,
-                    bias_f32,
-                    self._query_start_loc,
-                    self._cache_indices,
-                    self._has_initial_state,
-                    bool(apply_silu),
-                    int(self.pad_slot_id),
-                )
-
-            query, key, value = torch.split(mixed_qkv, [layer.q_dim, layer.k_dim, layer.v_dim], dim=-1)
-            query = query.reshape(-1, layer.num_q_heads, layer.head_q_dim)
-            key = key.reshape(-1, layer.num_k_heads, layer.head_k_dim)
-            value = value.reshape(-1, layer.num_v_heads, layer.head_v_dim)
-            return torch.ops.gaudirt._gdn_recurrent_validated(
-                query,
-                key,
-                value,
+            return torch.ops.gaudirt._gdn_attn_validated(
+                mixed_qkv,
+                conv_states,
+                weight_t,
+                bias_f32,
                 a,
                 b,
                 a_log_f32,
@@ -457,6 +431,13 @@ def install_gdn_backend():
                 self._cache_indices,
                 self._has_initial_state,
                 ssm_states,
+                int(layer.num_k_heads),
+                int(layer.num_v_heads),
+                int(layer.head_k_dim),
+                int(layer.head_v_dim),
+                bool(apply_silu),
+                int(self.pad_slot_id),
+                bool(is_decode),
                 float(layer.head_k_dim**-0.5),
             )
 
