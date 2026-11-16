@@ -1049,7 +1049,8 @@ def audit_frozen_checkpoint_operators(
         w2_cpu = torch.stack(
             [raw[f"{p_moe}.mlp.experts.{e}.down_proj.weight"] for e in range(num_experts)], dim=0
         ).contiguous()
-        w13_dev, w2_dev = w13_cpu.to("gaudirt"), w2_cpu.to("gaudirt")
+        w13_dev = w13_cpu.transpose(1, 2).contiguous().to("gaudirt")
+        w2_dev = w2_cpu.transpose(1, 2).contiguous().to("gaudirt")
         w13_s_dev, w2_s_dev = None, None
         qmode_id = 0
         moe_gate_limit = 0.01
@@ -1088,8 +1089,10 @@ def audit_frozen_checkpoint_operators(
         ).contiguous()
         w13_enc, w13_adj, _ = reencode_e4m3fn_half(w13_raw, w13_s_raw)
         w2_enc, w2_adj, _ = reencode_e4m3fn_half(w2_raw, w2_s_raw)
-        w13_dev, w2_dev = w13_enc.to("gaudirt"), w2_enc.to("gaudirt")
-        w13_s_dev, w2_s_dev = w13_adj.to("gaudirt"), w2_adj.to("gaudirt")
+        w13_dev = w13_enc.transpose(1, 2).contiguous().to("gaudirt")
+        w2_dev = w2_enc.transpose(1, 2).contiguous().to("gaudirt")
+        w13_s_dev = w13_adj.transpose(1, 2).contiguous().to("gaudirt")
+        w2_s_dev = w2_adj.transpose(1, 2).contiguous().to("gaudirt")
         qmode_id = 1
         moe_gate_limit = 0.02
     elif quant_mode == "mxfp4":
@@ -1125,8 +1128,10 @@ def audit_frozen_checkpoint_operators(
         w2_s_cpu = torch.stack(
             [raw[f"{p_moe}.mlp.experts.{e}.down_proj.weight_scale"] for e in range(num_experts)], dim=0
         ).contiguous()
-        w13_dev, w2_dev = w13_cpu.to("gaudirt"), w2_cpu.to("gaudirt")
-        w13_s_dev, w2_s_dev = w13_s_cpu.to("gaudirt"), w2_s_cpu.to("gaudirt")
+        w13_dev = w13_cpu.transpose(1, 2).contiguous().to("gaudirt")
+        w2_dev = w2_cpu.transpose(1, 2).contiguous().to("gaudirt")
+        w13_s_dev = w13_s_cpu.transpose(1, 2).contiguous().to("gaudirt")
+        w2_s_dev = w2_s_cpu.transpose(1, 2).contiguous().to("gaudirt")
         qmode_id = 2
         moe_gate_limit = 0.02
     else:

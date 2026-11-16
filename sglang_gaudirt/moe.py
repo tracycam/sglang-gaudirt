@@ -81,8 +81,27 @@ def _run_gaudirt_fused_moe(
     return StandardCombineInput(hidden_states=out)
 
 
+def _transpose_moe_param_to_kn(layer: torch.nn.Module, name: str) -> None:
+    t = getattr(layer, name)
+    device = t.device
+    kn = t.detach().cpu().transpose(1, 2).contiguous()
+    del t
+    setattr(layer, name, None)
+    setattr(layer, name, Parameter(gaudirt.mark_static(kn.to(device)), requires_grad=False))
+
+
+def _ensure_unquant_moe_kn_layout(layer: torch.nn.Module) -> None:
+    if getattr(layer, "_gaudirt_moe_kn", False):
+        return
+    for name in ("w13_weight", "w2_weight"):
+        w = getattr(layer, name, None)
+        if w is not None and w.ndim == 3:
+            _transpose_moe_param_to_kn(layer, name)
+    layer._gaudirt_moe_kn = True
+
+
 class GaudiRTFp8MoEMethod(Fp8MoEMethod):
-    """Block-FP8 (128x128) MoE method on GaudiRT with offline half-range weight re-encoding."""
+    """Block-FP8 (128x128) MoE method on GaudiRT with canonical [E, K, N] weights."""
 
     def create_moe_runner(self, layer: torch.nn.Module, moe_runner_config) -> None:
         del layer
@@ -114,13 +133,16 @@ class GaudiRTFp8MoEMethod(Fp8MoEMethod):
             raw_w = w.detach().cpu().contiguous()
             raw_s = s.detach().cpu().contiguous()
             enc_w, adj_s, _ = reencode_e4m3fn_half(raw_w, raw_s)
-            del w, s
+            enc_kn = enc_w.transpose(1, 2).contiguous()
+            adj_kn = adj_s.transpose(1, 2).contiguous()
+            del w, s, raw_w, raw_s, enc_w, adj_s
             setattr(layer, w_name, None)
             setattr(layer, s_name, None)
-            setattr(layer, w_name, Parameter(enc_w.to(device), requires_grad=False))
-            setattr(layer, s_name, Parameter(adj_s.to(device), requires_grad=False))
+            setattr(layer, w_name, Parameter(gaudirt.mark_static(enc_kn.to(device)), requires_grad=False))
+            setattr(layer, s_name, Parameter(gaudirt.mark_static(adj_kn.to(device)), requires_grad=False))
         layer.w13_input_scale = None
         layer.w2_input_scale = None
+        layer._gaudirt_moe_kn = True
 
     def apply(self, layer: torch.nn.Module, dispatch_output):
         return _run_gaudirt_fused_moe(
@@ -281,6 +303,8 @@ class GaudiRTMxfp4MoEMethod(_load_fused_moe_method_base()):
             tensor = getattr(layer, name)
             if tensor.dtype != torch.uint8:
                 raise ValueError(f"GaudiRT MXFP4 MoE expected uint8 {name}, got {tensor.dtype}")
+            _transpose_moe_param_to_kn(layer, name)
+        layer._gaudirt_moe_kn = True
 
     def create_moe_runner(self, layer: torch.nn.Module, moe_runner_config) -> None:
         del layer
@@ -379,6 +403,12 @@ class GaudiRTQuarkW4A4MXFp4MoE(QuarkW4A4MXFp4MoE):
             raise ValueError("GaudiRT Quark MXFP4 MoE requires pre-quantized MXFP4 weights")
         if getattr(self, "with_bias", False):
             raise ValueError("GaudiRT Quark MXFP4 MoE does not support expert biases")
+        for name in ("w13_weight", "w2_weight", "w13_weight_scale", "w2_weight_scale"):
+            tensor = getattr(layer, name)
+            if tensor.dtype != torch.uint8:
+                raise ValueError(f"GaudiRT Quark MXFP4 MoE expected uint8 {name}, got {tensor.dtype}")
+            _transpose_moe_param_to_kn(layer, name)
+        layer._gaudirt_moe_kn = True
 
     def create_moe_runner(self, layer: torch.nn.Module, moe_runner_config) -> None:
         del layer
@@ -505,6 +535,8 @@ def _gaudirt_topk_forward(
 def _gaudirt_unquant_moe_forward(self, layer: torch.nn.Module, dispatch_output):
     if getattr(self, "with_bias", False):
         raise ValueError("GaudiRT unquantized FusedMoE does not support expert biases")
+    if not getattr(layer, "_gaudirt_moe_kn", False):
+        _ensure_unquant_moe_kn_layout(layer)
     return _run_gaudirt_fused_moe(
         self.moe_runner_config,
         layer,
@@ -531,10 +563,13 @@ def _gaudirt_fused_gate_sigmoid_mul_add(
 
 
 def prepare_model_moe_static_bindings(model: torch.nn.Module) -> None:
-    """Eagerly stage static FP32 router correction biases before FX capture."""
+    """Eagerly stage canonical [E, K, N] MoE weights and static FP32 router biases before FX capture."""
+    from sglang.srt.layers.moe.fused_moe_triton import FusedMoE
     from sglang.srt.layers.moe.topk import TopK
 
     for module in model.modules():
+        if isinstance(module, FusedMoE) and not getattr(module, "_gaudirt_moe_kn", False):
+            _ensure_unquant_moe_kn_layout(module)
         if isinstance(module, TopK) and module.topk_config.correction_bias is not None:
             cb = module.topk_config.correction_bias
             module._gaudirt_cb_f32 = gaudirt.mark_static(
