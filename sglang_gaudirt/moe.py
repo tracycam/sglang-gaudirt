@@ -6,7 +6,7 @@ import gaudirt
 import torch
 from torch.nn import Parameter
 
-from gaudi_kernels.fp8_codec import reencode_e4m3fn_half
+from gaudirt.fp8_codec import reencode_e4m3fn_half
 
 from sglang.srt.layers.quantization.fp8 import Fp8Config, Fp8MoEMethod
 from sglang.srt.layers.quantization.mxfp4 import Mxfp4Config

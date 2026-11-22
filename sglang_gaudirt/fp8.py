@@ -3,7 +3,7 @@
 import torch
 from torch.nn import Parameter
 
-from gaudi_kernels.fp8_codec import reencode_e4m3fn_half
+from gaudirt.fp8_codec import reencode_e4m3fn_half
 
 
 def prepare_block_weight(layer, scale_name):

@@ -12,7 +12,7 @@ assert "habana_frameworks" not in sys.modules
 
 import torch
 from compressed_tensors.quantization import QuantizationArgs, QuantizationStrategy
-from gaudi_kernels.fp8_codec import reencode_e4m3fn_half
+from gaudirt.fp8_codec import reencode_e4m3fn_half
 from sglang.srt.layers.quantization.compressed_tensors.compressed_tensors import CompressedTensorsConfig
 from sglang.srt.layers.quantization.compressed_tensors.schemes import CompressedTensorsW8A8Fp8
 from sglang.srt.layers.quantization.fp8 import Fp8LinearMethod

@@ -1017,7 +1017,7 @@ def audit_frozen_checkpoint_operators(
 ) -> dict:
     """Enforce ROADMAP.md Section 4.2 & 4.3 single-operator frozen-input accuracy gates on GaudiRT."""
     import gaudirt
-    from gaudi_kernels.fp8_codec import reencode_e4m3fn_half
+    from gaudirt.fp8_codec import reencode_e4m3fn_half
 
     gaudirt.configure_default_runtime(hbm_bytes=4 * 1024**3)
     verify_legacy_bridge_clean()
