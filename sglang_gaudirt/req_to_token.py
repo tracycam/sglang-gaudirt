@@ -58,3 +58,64 @@ def write_req_to_token_pool(pool, request_indices, prefix_lengths, extend_length
             row[:start].copy_(prefixes[index], non_blocking=True)
         row[start:start + length].copy_(locations[offset:offset + length], non_blocking=True)
         offset += length
+
+
+def alloc_for_decode_gaudirt(batch, token_per_req: int) -> torch.Tensor:
+    """Zero-sync GaudiRT decode KV allocation + req_to_token table update."""
+    from sglang.srt.mem_cache.allocation import (
+        _alloc_page_size,
+        alloc_paged_token_slots_decode,
+        alloc_token_slots,
+    )
+
+    batch.maybe_evict_swa()
+    seq_lens_gpu = batch.seq_lens
+    bs = seq_lens_gpu.shape[0]
+    if _alloc_page_size(batch) == 1:
+        out_cache_loc = alloc_token_slots(batch.tree_cache, bs * token_per_req)
+    else:
+        last_loc = read_decode_last_locations(
+            batch.req_to_token_pool, batch.req_pool_indices_cpu, batch.seq_lens_cpu
+        )
+        seq_lens_next = seq_lens_gpu + token_per_req
+        out_cache_loc = alloc_paged_token_slots_decode(
+            tree_cache=batch.tree_cache,
+            seq_lens=seq_lens_next,
+            seq_lens_cpu=batch.seq_lens_cpu + token_per_req,
+            last_loc=last_loc,
+            token_per_req=token_per_req,
+            req_pool_indices=batch.req_pool_indices,
+            batch=batch,
+        )
+
+    if batch.model_config.is_encoder_decoder:
+        raise ValueError("GaudiRT decode allocation does not support encoder-decoder models")
+    write_req_to_token_pool(
+        batch.req_to_token_pool,
+        batch.req_pool_indices_cpu,
+        batch.seq_lens_cpu,
+        token_per_req,
+        None,
+        out_cache_loc.to(torch.int32),
+    )
+
+    try:
+        batch.req_to_token_pool.alloc_aux_to_lengths(
+            req_pool_indices_cpu=batch.req_pool_indices_cpu,
+            target_seq_lens_cpu=batch.seq_lens_cpu + token_per_req,
+        )
+    except Exception:
+        batch.tree_cache.token_to_kv_pool_allocator.free(out_cache_loc)
+        raise
+
+    for req in batch.reqs:
+        req.kv.kv_allocated_len += token_per_req
+        req.kv.kv_committed_len += token_per_req
+
+    return out_cache_loc
+
+
+def register_decode_allocator() -> None:
+    from sglang.srt.mem_cache.allocation import ALLOC_FOR_DECODE_FUNCS
+
+    ALLOC_FOR_DECODE_FUNCS["gaudirt"] = alloc_for_decode_gaudirt

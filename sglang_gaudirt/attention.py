@@ -204,3 +204,95 @@ class GaudiRTPagedAttnBackend(AttentionBackend):
 
     def forward(self, q, k, v, layer, forward_batch, save_kv_cache=True, **kwargs):
         return self._forward(q, k, v, layer, forward_batch, save_kv_cache, kwargs)
+
+
+_GAUDIRT_QSA_DENSE_META = object()
+_QSA_INDEXER_OOT_REGISTERED = False
+
+
+def register_qsa_indexer_oot():
+    """Register official OOT forward on QSAIndexer for dense seq_len <= indexer_budget."""
+    global _QSA_INDEXER_OOT_REGISTERED
+    if _QSA_INDEXER_OOT_REGISTERED:
+        return
+    try:
+        from sglang.srt.layers.attention.qsa.qsa_indexer import QSAIndexer
+    except ImportError:
+        return
+
+    def _qsa_indexer_forward_oot(
+        self,
+        hidden_states,
+        positions,
+        forward_batch,
+        indexer_metadata,
+        cp_global_rope_positions=None,
+    ):
+        del hidden_states, positions, forward_batch, cp_global_rope_positions
+        if indexer_metadata is _GAUDIRT_QSA_DENSE_META:
+            return None
+        raise NotImplementedError(
+            "GaudiRT QSAIndexer requires GaudiRTQSAAttnBackend dense fast-path (seq_len <= indexer_budget)"
+        )
+
+    from sglang.kernels.fused_op import BaseFusedOp
+
+    BaseFusedOp.register_oot_forward(QSAIndexer, _qsa_indexer_forward_oot, "gaudirt")
+    _QSA_INDEXER_OOT_REGISTERED = True
+
+
+class GaudiRTQSAAttnBackend(GaudiRTPagedAttnBackend):
+    """QSA-aware paged attention backend on GaudiRT.
+
+    When max sequence length <= indexer_budget, QSA mathematically selects all
+    causal tokens 0..pos (all complete blocks + partial tail), which is bit-exact
+    identical to dense causal paged attention. Longer contexts fail fast until
+    device-side sparse QSA gather is wired.
+    """
+
+    def __init__(self, model_runner):
+        super().__init__(model_runner)
+        model_config = getattr(model_runner, "model_config", None)
+        hf_cfg = getattr(model_config, "hf_text_config", None) or getattr(model_config, "hf_config", None)
+        self.indexer_budget = int(getattr(hf_cfg, "indexer_budget", 2048))
+
+    def init_forward_metadata(self, forward_batch):
+        if forward_batch.forward_mode in (ForwardMode.EXTEND, ForwardMode.MIXED, ForwardMode.SPLIT_PREFILL):
+            prefixes = forward_batch.extend_prefix_lens_cpu
+            lengths = forward_batch.extend_seq_lens_cpu
+            if isinstance(prefixes, torch.Tensor):
+                prefixes = prefixes.tolist()
+            if isinstance(lengths, torch.Tensor):
+                lengths = lengths.tolist()
+            max_seq = max((int(p) + int(l) for p, l in zip(prefixes, lengths)), default=0)
+        elif forward_batch.forward_mode == ForwardMode.DECODE:
+            max_seq = max((int(x) for x in forward_batch.seq_lens_cpu.tolist()), default=0)
+        else:
+            max_seq = 0
+        if max_seq > self.indexer_budget:
+            raise NotImplementedError(
+                f"GaudiRT QSA: sequence length {max_seq} exceeds indexer_budget={self.indexer_budget}; "
+                "long-context sparse QSA gather is not yet wired"
+            )
+        super().init_forward_metadata(forward_batch)
+
+    def get_indexer_metadata(self, layer_id, forward_batch):
+        del layer_id, forward_batch
+        return _GAUDIRT_QSA_DENSE_META
+
+    def _forward_qsa(self, q, k, v, layer, forward_batch, save_kv_cache, kwargs):
+        topk_indices = kwargs.pop("topk_indices", None)
+        if topk_indices is not None:
+            raise NotImplementedError(
+                "GaudiRT QSA: sparse topk_indices attention is not yet wired for seq_len > indexer_budget"
+            )
+        return self._forward(q, k, v, layer, forward_batch, save_kv_cache, kwargs)
+
+    def forward_extend(self, q, k, v, layer, forward_batch, save_kv_cache=True, **kwargs):
+        return self._forward_qsa(q, k, v, layer, forward_batch, save_kv_cache, kwargs)
+
+    def forward_decode(self, q, k, v, layer, forward_batch, save_kv_cache=True, **kwargs):
+        return self._forward_qsa(q, k, v, layer, forward_batch, save_kv_cache, kwargs)
+
+    def forward(self, q, k, v, layer, forward_batch, save_kv_cache=True, **kwargs):
+        return self._forward_qsa(q, k, v, layer, forward_batch, save_kv_cache, kwargs)

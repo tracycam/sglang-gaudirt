@@ -226,11 +226,14 @@ class GaudiRTSRTPlatform(SRTPlatform):
         from sglang.srt.model_executor.forward_context import get_attn_backend
         from .hybrid_attn import prepare_model_hybrid_static_bindings
         from .moe import prepare_model_moe_static_bindings
+        from .ple import prepare_model_ple_static_bindings, run_ple_pre_forward
 
         bound_model = getattr(forward, "__self__", None)
+        ple_layers = []
         if isinstance(bound_model, torch.nn.Module):
             prepare_model_moe_static_bindings(bound_model)
             prepare_model_hybrid_static_bindings(bound_model)
+            ple_layers = prepare_model_ple_static_bindings(bound_model)
 
         def _prepare_capture():
             be = get_attn_backend()
@@ -238,16 +241,78 @@ class GaudiRTSRTPlatform(SRTPlatform):
                 mark_fn = getattr(sub, "mark_capture_inputs", None)
                 if mark_fn is not None:
                     mark_fn()
+            if ple_layers:
+                from sglang.srt.model_executor.forward_context import get_req_to_token_pool
 
-        return compile(forward, dynamic_arg_indices=(0, 1), prepare_capture=_prepare_capture)
+                pool = get_req_to_token_pool()
+                for ple in ple_layers:
+                    if ple._oot_precomputed_embeddings is not None:
+                        torch._dynamo.mark_dynamic(ple._oot_precomputed_embeddings, 0)
+                    if ple._gaudirt_dec_cidx is not None:
+                        torch._dynamo.mark_dynamic(ple._gaudirt_dec_cidx, 0)
+                    gaudirt.mark_static(ple._gaudirt_conv_weight_t)
+                    gaudirt.mark_static(pool.short_conv_layer_cache(ple.layer_id))
+
+        compiled = compile(forward, dynamic_arg_indices=(0, 1), prepare_capture=_prepare_capture)
+
+        def _wrapped_forward(input_ids, positions, forward_batch, *args, **kwargs):
+            if ple_layers:
+                run_ple_pre_forward(ple_layers, input_ids, forward_batch)
+            # Mask batch-size-length Python lists that are dead inside compiled forward so
+            # Dynamo does not install len(list) == B guards and recompile for every batch size.
+            saved = []
+            mm_inputs = getattr(forward_batch, "mm_inputs", None)
+            if mm_inputs is not None and not any(
+                item is not None and getattr(item, "mm_items", None) for item in mm_inputs
+            ):
+                saved.append(("mm_inputs", mm_inputs))
+                forward_batch.mm_inputs = None
+            if not getattr(forward_batch, "return_logprob", False) and not getattr(
+                forward_batch, "is_prefill_only", False
+            ):
+                for attr in (
+                    "extend_seq_lens_cpu",
+                    "extend_logprob_start_lens_cpu",
+                    "top_logprobs_nums",
+                    "token_ids_logprobs",
+                ):
+                    val = getattr(forward_batch, attr, None)
+                    if val is not None:
+                        saved.append((attr, val))
+                        setattr(forward_batch, attr, None)
+            if not saved:
+                return compiled(input_ids, positions, forward_batch, *args, **kwargs)
+            try:
+                return compiled(input_ids, positions, forward_batch, *args, **kwargs)
+            finally:
+                for attr, val in saved:
+                    setattr(forward_batch, attr, val)
+
+        return _wrapped_forward
 
     def post_load_model(self, model: torch.nn.Module) -> None:
         if not self._registered:
             self.init_backend()
-        from sglang.kernels.fused_op import BaseFusedOp
+        from sglang.kernels.fused_op import BaseFusedOp, get_fused_op_backend
         from sglang.srt.layers.rotary_embedding.base import RotaryEmbedding
+        try:
+            from sglang.srt.utils.common import LazyValue
+        except ImportError:
+            LazyValue = None
+
+        # Resolve module-global _forced_backend sentinel before Dynamo traces.
+        get_fused_op_backend()
 
         for mod in model.modules():
+            if LazyValue is not None:
+                for val in vars(mod).values():
+                    if isinstance(val, LazyValue):
+                        _ = val.value
+            for b_attr in ("attn_boundary", "ffn_boundary"):
+                boundary = getattr(mod, b_attr, None)
+                plan = getattr(boundary, "plan", None) if boundary is not None else None
+                if plan is not None and hasattr(plan, "output"):
+                    _ = plan.output
             if isinstance(mod, BaseFusedOp) and getattr(mod, "_forward_method", None) is None:
                 mod._forward_method = mod._resolve_forward_method()
             if isinstance(mod, RotaryEmbedding):
@@ -266,9 +331,19 @@ class GaudiRTSRTPlatform(SRTPlatform):
         if os.environ.get("GAUDIRT_SGLANG_EAGER", "0") == "1":
             from .hybrid_attn import prepare_model_hybrid_static_bindings
             from .moe import prepare_model_moe_static_bindings
+            from .ple import prepare_model_ple_static_bindings, run_ple_pre_forward
 
             prepare_model_moe_static_bindings(model)
             prepare_model_hybrid_static_bindings(model)
+            ple_layers = prepare_model_ple_static_bindings(model)
+            if ple_layers:
+                orig_forward = model.forward
+
+                def _eager_ple_forward(input_ids, positions, forward_batch, *args, **kwargs):
+                    run_ple_pre_forward(ple_layers, input_ids, forward_batch)
+                    return orig_forward(input_ids, positions, forward_batch, *args, **kwargs)
+
+                model.forward = _eager_ple_forward
             return
         if not getattr(model.forward, "_gaudirt_compiled", False):
             compiled = self.prepare_model_forward(model.forward)
@@ -277,6 +352,14 @@ class GaudiRTSRTPlatform(SRTPlatform):
 
     def requires_graceful_worker_shutdown(self):
         return True
+
+    def uses_precomputed_ple(self) -> bool:
+        return True
+
+    def ple_short_conv(self, ple, x: torch.Tensor, forward_batch) -> torch.Tensor:
+        from .ple import gaudirt_ple_short_conv
+
+        return gaudirt_ple_short_conv(ple, x, forward_batch)
 
     def write_req_to_token_pool(
         self, pool, request_indices, prefix_lengths, extend_lengths, prefixes, locations,
@@ -371,6 +454,11 @@ class GaudiRTSRTPlatform(SRTPlatform):
 
         return GaudiRTTokenToKVPoolAllocator
 
+    def get_qsa_attn_backend_cls(self):
+        from .attention import GaudiRTQSAAttnBackend
+
+        return GaudiRTQSAAttnBackend
+
     def init_backend(self):
         if self._registered:
             return
@@ -379,10 +467,11 @@ class GaudiRTSRTPlatform(SRTPlatform):
         from sglang.srt.arg_groups.choices import ATTENTION_BACKEND_CHOICES
         from sglang.srt.layers.attention.attention_registry import register_attention_backend
         from sglang.srt.layers.sampler import register_sampler_backend
-        from .attention import GaudiRTPagedAttnBackend
+        from .attention import GaudiRTPagedAttnBackend, register_qsa_indexer_oot
         from .hybrid_attn import install_gdn_backend, register_hybrid_attn
         from .moe import register_moe_and_quant
         from .ops import register_ops
+        from .req_to_token import register_decode_allocator
         from .sampler import GaudiRTSampler, install_sampling_batch_hooks
 
         @register_attention_backend("gaudirt")
@@ -397,4 +486,6 @@ class GaudiRTSRTPlatform(SRTPlatform):
         register_ops()
         register_moe_and_quant()
         register_hybrid_attn()
+        register_qsa_indexer_oot()
+        register_decode_allocator()
         self._registered = True

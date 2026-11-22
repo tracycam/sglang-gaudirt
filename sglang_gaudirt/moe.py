@@ -82,12 +82,19 @@ def _run_gaudirt_fused_moe(
 
 
 def _transpose_moe_param_to_kn(layer: torch.nn.Module, name: str) -> None:
-    t = getattr(layer, name)
-    device = t.device
-    kn = t.detach().cpu().transpose(1, 2).contiguous()
-    del t
+    p = getattr(layer, name)
+    kn_cpu = p.detach().cpu().transpose(1, 2).contiguous()
+    if p.is_contiguous():
+        with torch.no_grad():
+            kn_dev = p.detach().view(kn_cpu.shape)
+            kn_dev.copy_(kn_cpu)
+        del kn_cpu
+        setattr(layer, name, Parameter(gaudirt.mark_static(kn_dev), requires_grad=False))
+        return
+    device = p.device
+    del p
     setattr(layer, name, None)
-    setattr(layer, name, Parameter(gaudirt.mark_static(kn.to(device)), requires_grad=False))
+    setattr(layer, name, Parameter(gaudirt.mark_static(kn_cpu.to(device)), requires_grad=False))
 
 
 def _ensure_unquant_moe_kn_layout(layer: torch.nn.Module) -> None:
@@ -135,11 +142,22 @@ class GaudiRTFp8MoEMethod(Fp8MoEMethod):
             enc_w, adj_s, _ = reencode_e4m3fn_half(raw_w, raw_s)
             enc_kn = enc_w.transpose(1, 2).contiguous()
             adj_kn = adj_s.transpose(1, 2).contiguous()
-            del w, s, raw_w, raw_s, enc_w, adj_s
-            setattr(layer, w_name, None)
-            setattr(layer, s_name, None)
-            setattr(layer, w_name, Parameter(gaudirt.mark_static(enc_kn.to(device)), requires_grad=False))
-            setattr(layer, s_name, Parameter(gaudirt.mark_static(adj_kn.to(device)), requires_grad=False))
+            del raw_w, raw_s, enc_w, adj_s
+            if w.is_contiguous() and s.is_contiguous():
+                with torch.no_grad():
+                    w_dev = w.detach().view(enc_kn.shape)
+                    w_dev.copy_(enc_kn)
+                    s_dev = s.detach().view(adj_kn.shape)
+                    s_dev.copy_(adj_kn)
+                del enc_kn, adj_kn
+                setattr(layer, w_name, Parameter(gaudirt.mark_static(w_dev), requires_grad=False))
+                setattr(layer, s_name, Parameter(gaudirt.mark_static(s_dev), requires_grad=False))
+            else:
+                del w, s
+                setattr(layer, w_name, None)
+                setattr(layer, s_name, None)
+                setattr(layer, w_name, Parameter(gaudirt.mark_static(enc_kn.to(device)), requires_grad=False))
+                setattr(layer, s_name, Parameter(gaudirt.mark_static(adj_kn.to(device)), requires_grad=False))
         layer.w13_input_scale = None
         layer.w2_input_scale = None
         layer._gaudirt_moe_kn = True
@@ -479,6 +497,8 @@ def _gaudirt_topk_forward(
     *,
     num_token_non_padded: torch.Tensor | None = None,
     expert_location_dispatch_info=None,
+    dynamic_expert_bias: torch.Tensor | None = None,
+    router_logits_partials: torch.Tensor | None = None,
 ):
     from sglang.srt.layers.moe.topk import StandardTopKOutput
 
@@ -488,12 +508,24 @@ def _gaudirt_topk_forward(
         raise ValueError("GaudiRT TopK does not support waterfill balancing")
     if cfg.custom_routing_function is not None:
         raise ValueError("GaudiRT TopK does not support custom_routing_function")
-    if cfg.num_fused_shared_experts != 0:
+    shared_cfg = getattr(cfg, "shared_experts", None)
+    num_fused_shared = (
+        shared_cfg.num_fused_shared_experts
+        if shared_cfg is not None
+        else getattr(cfg, "num_fused_shared_experts", 0)
+    )
+    if num_fused_shared != 0:
         raise ValueError("GaudiRT TopK requires num_fused_shared_experts == 0")
+    if getattr(cfg, "sqrtsoftplus_log1p", False):
+        raise ValueError("GaudiRT TopK does not support sqrtsoftplus_log1p")
     if num_token_non_padded is not None:
         raise ValueError("GaudiRT TopK does not support num_token_non_padded")
     if expert_location_dispatch_info is not None:
         raise ValueError("GaudiRT TopK does not support expert_location_dispatch_info")
+    if dynamic_expert_bias is not None:
+        raise ValueError("GaudiRT TopK does not support dynamic_expert_bias")
+    if router_logits_partials is not None:
+        raise ValueError("GaudiRT TopK does not support router_logits_partials")
     if cfg.use_grouped_topk and not (
         cfg.num_expert_group in (None, 1) and cfg.topk_group in (None, 1)
     ):

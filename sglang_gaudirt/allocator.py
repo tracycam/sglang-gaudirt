@@ -26,16 +26,14 @@ class GaudiRTTokenToKVPoolAllocator(TokenToKVPoolAllocator):
             # write does not require a separate device cast.
             self.free_pages = torch.arange(1, self.size + 1, dtype=torch.int32).to(self.device)
             self.release_pages = torch.empty((0,), dtype=torch.int32, device=self.device)
-            self.is_not_in_free_group = True
-            self.free_group = []
+            self.free_group = None
             return
         # This is scheduler metadata constructed on reset, not model data.
         # Preparing it on the host avoids a shape-specific device recipe when
         # the configured pool capacity changes between processes.
         self.free_pages = torch.arange(1, self.num_pages + 1, dtype=torch.int64).to(self.device)
         self.release_pages = torch.empty((0,), dtype=torch.int64, device=self.device)
-        self.is_not_in_free_group = True
-        self.free_group = []
+        self.free_group = None
 
     def available_size(self):
         if self.page_size == 1:
@@ -88,8 +86,8 @@ class GaudiRTTokenToKVPoolAllocator(TokenToKVPoolAllocator):
             return super().free(free_index)
         if not free_index.numel():
             return
-        if not self.is_not_in_free_group:
-            self.free_group.append(free_index)
+        if self.free_group is not None:
+            self.free_group.append(self._copy_for_free_group(free_index))
             return
         if free_index.dtype != torch.int64:
             free_index = free_index.to(torch.int64)

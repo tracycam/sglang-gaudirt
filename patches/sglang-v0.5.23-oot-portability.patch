@@ -1,0 +1,497 @@
+--- a/python/sglang/kernels/ops/elementwise/elementwise.py
++++ b/python/sglang/kernels/ops/elementwise/elementwise.py
+@@ -70,6 +70,12 @@
+     and attn_output is 2D (num_tokens, hidden_dim), the kernel reads gate
+     via explicit strides without requiring a contiguous copy.
+     """
++    if not attn_output.is_cuda:
++        if quant:
++            raise NotImplementedError("fused_sigmoid_mul(quant=True) requires CUDA")
++        gate_flat = gate.reshape(attn_output.shape)
++        return attn_output * torch.sigmoid(gate_flat)
++
+     if gate.ndim == 3 and attn_output.ndim == 2:
+         # Strided gate path: gate is 3D (num_tokens, num_heads, head_dim)
+         num_tokens, num_heads, head_dim = gate.shape
+--- a/python/sglang/srt/distributed/device_communicators/triton_symm_mem_ag.py
++++ b/python/sglang/srt/distributed/device_communicators/triton_symm_mem_ag.py
+@@ -466,7 +466,7 @@
+         self._max_tokens = int(max_tokens)
+         self._skip_entry_sync = skip_entry_sync
+         # None => always NCCL; _UNINIT => build on first eager call.
+-        self._state = self._UNINIT if enabled else None
++        self._state = self._UNINIT if (enabled and torch.cuda.is_available()) else None
+         if self._state is self._UNINIT:
+             # Lazy import avoids a module-load dependency on the distributed facade.
+             from sglang.srt.distributed.parallel_state import (
+--- a/python/sglang/srt/distributed/parallel_state.py
++++ b/python/sglang/srt/distributed/parallel_state.py
+@@ -3525,7 +3525,7 @@
+     def decorate(fn):
+         @functools.wraps(fn)
+         def wrapper(*args, **kwargs):
+-            if name not in _ALREADY_WARNED:
++            if not torch.compiler.is_compiling() and name not in _ALREADY_WARNED:
+                 caller = sys._getframe(1).f_globals.get("__name__", "")
+                 if not caller.startswith(_EXEMPT_CALLERS):
+                     _ALREADY_WARNED.add(name)
+--- a/python/sglang/srt/layers/attention/attention_registry.py
++++ b/python/sglang/srt/layers/attention/attention_registry.py
+@@ -486,12 +486,15 @@
+             from sglang.srt.layers.attention.qsa.config import is_qwen_qsa
+ 
+             if is_qwen_qsa(runner.model_config.hf_config):
+-                from sglang.srt.layers.attention.qwen_sparse_attn_backend import (
+-                    QwenSparseAttnBackend,
+-                )
+-
+-                logger.info("Using QSA for sparse full-attention layers.")
+-                full_attn_backend = QwenSparseAttnBackend(runner)
++                from sglang.srt.platforms import current_platform
++                _qsa_cls = getattr(current_platform, 'get_qsa_attn_backend_cls', lambda: None)()
++                if _qsa_cls is not None:
++                    logger.info('Using OOT QSA backend %s for sparse full-attention layers.', _qsa_cls.__name__)
++                    full_attn_backend = _qsa_cls(runner)
++                else:
++                    from sglang.srt.layers.attention.qwen_sparse_attn_backend import QwenSparseAttnBackend
++                    logger.info('Using QSA for sparse full-attention layers.')
++                    full_attn_backend = QwenSparseAttnBackend(runner)
+         elif mamba2_config(runner.model_config) is not None:
+             from sglang.srt.configs.lfm2 import Lfm2Config
+             from sglang.srt.configs.lfm2_moe import Lfm2MoeConfig
+--- a/python/sglang/srt/layers/hyperconnection.py
++++ b/python/sglang/srt/layers/hyperconnection.py
+@@ -61,6 +61,18 @@
+             return grouped_gemma_rmsnorm(
+                 x, self.weight, self._jit_group_size, self.variance_epsilon
+             )
++        if not x.is_cuda and x.device.type != "cpu":
++            if self.group_size is None:
++                x_norm = F.rms_norm(x, (x.shape[-1],), None, self.variance_epsilon)
++            else:
++                g = self.group_size
++                x_norm = F.rms_norm(
++                    x.reshape(*x.shape[:-1], x.shape[-1] // g, g),
++                    (g,),
++                    None,
++                    self.variance_epsilon,
++                ).flatten(-2)
++            return x_norm * (1.0 + self.weight.to(x.dtype))
+         input_dtype = x.dtype
+         x_float = x.float()
+         if self.group_size is None:
+@@ -230,8 +242,12 @@
+             )
+             return (R + injection).flatten(-2)
+ 
+-        self._mix_compute = torch.compile(_mix_compute)
+-        self._combine_compute = torch.compile(_combine_compute)
++        if torch.cuda.is_available():
++            self._mix_compute = torch.compile(_mix_compute)
++            self._combine_compute = torch.compile(_combine_compute)
++        else:
++            self._mix_compute = _mix_compute
++            self._combine_compute = _combine_compute
+ 
+     def mix(
+         self,
+--- a/python/sglang/srt/layers/layer_boundary/exit.py
++++ b/python/sglang/srt/layers/layer_boundary/exit.py
+@@ -18,6 +18,7 @@
+ from functools import partial
+ from typing import Callable, Optional, Tuple
+ 
++from dataclasses import dataclass
+ import msgspec
+ import torch
+ 
+@@ -483,7 +484,8 @@
+     return residual is not None and aiter_ar_fusion_applies(residual, forward_batch)
+ 
+ 
+-class ExitDecision(msgspec.Struct, frozen=True):
++@dataclass(frozen=True, slots=True)
++class ExitDecision:
+     """One decision for an FFN output, made before compute runs.
+ 
+     Fields:
+--- a/python/sglang/srt/layers/layer_boundary/output.py
++++ b/python/sglang/srt/layers/layer_boundary/output.py
+@@ -15,6 +15,7 @@
+ 
+ from typing import Callable, Optional, Union
+ 
++from dataclasses import dataclass
+ import msgspec
+ import torch
+ 
+@@ -56,7 +57,8 @@
+         return SumImplementation(None)
+ 
+ 
+-class UnreducedOutput(msgspec.Struct, frozen=True):
++@dataclass(frozen=True, slots=True)
++class UnreducedOutput:
+     """Internal adapter value describing an unfinished reduction.
+ 
+     Fields:
+--- a/python/sglang/srt/layers/layer_boundary/residual/short_conv.py
++++ b/python/sglang/srt/layers/layer_boundary/residual/short_conv.py
+@@ -15,6 +15,7 @@
+ 
+ from typing import Callable, NamedTuple, Optional
+ 
++from dataclasses import dataclass
+ import msgspec
+ 
+ from sglang.srt.layers.layer_boundary.residual import PendingUpdateRead
+@@ -59,7 +60,8 @@
+         )
+ 
+ 
+-class ShortConvInvocation(_UpdateFacts, msgspec.Struct, frozen=True):
++@dataclass(frozen=True, slots=True)
++class ShortConvInvocation(_UpdateFacts):
+     spec: ShortConvUpdate
+     forward_batch: object
+     positions: object
+--- a/python/sglang/srt/layers/layer_boundary/residual/stream.py
++++ b/python/sglang/srt/layers/layer_boundary/residual/stream.py
+@@ -15,6 +15,7 @@
+ 
+ from typing import Callable, Optional, Union
+ 
++from dataclasses import dataclass, replace
+ import msgspec
+ import torch
+ 
+@@ -23,7 +24,8 @@
+ from sglang.srt.layers.layer_boundary.residual import ResidualUpdate
+ 
+ 
+-class DeclaredSum(msgspec.Struct, frozen=True):
++@dataclass(frozen=True, slots=True)
++class DeclaredSum:
+     """A sum every output owes to its declared input edge. complete_sum is
+     the producer's custom implementation bound to this invocation, or None
+     for the ordinary group all-reduce."""
+@@ -37,7 +39,8 @@
+         return _sum_group(self.group).all_reduce(value)
+ 
+ 
+-class Contribution(msgspec.Struct):
++@dataclass(slots=True)
++class Contribution:
+     """Own a producer's output, residual update and outstanding completion.
+ 
+     Fields:
+@@ -77,7 +80,8 @@
+         self.update = None
+ 
+ 
+-class OwedOutput(msgspec.Struct, frozen=True):
++@dataclass(frozen=True, slots=True)
++class OwedOutput:
+     """Opaque model-facing handle. Only its boundary may read the contribution."""
+ 
+     contribution: Contribution
+@@ -218,7 +222,7 @@
+         elif isinstance(pending.owed, DeclaredSum):
+             value = pending.owed.complete(pending.value.clone())
+         elif isinstance(pending.owed, UnreducedOutput):
+-            value = msgspec.structs.replace(
++            value = replace(
+                 pending.owed, partial=pending.value.clone()
+             ).complete()
+         else:
+--- a/python/sglang/srt/layers/logits_processor.py
++++ b/python/sglang/srt/layers/logits_processor.py
+@@ -21,6 +21,7 @@
+ 
+ import numpy as np
+ import torch
++from sglang.srt.platforms import current_platform
+ from torch import nn
+ 
+ from sglang.kernels.ops.activation.softcap import (
+@@ -719,7 +720,10 @@
+             and not logits_metadata.extend_return_logprob
+         ):
+             # Prefill without input logprobs.
+-            last_index = torch.cumsum(logits_metadata.extend_seq_lens, dim=0) - 1
++            if hasattr(current_platform, "get_last_token_indices"):
++                last_index = current_platform.get_last_token_indices()
++            else:
++                last_index = torch.cumsum(logits_metadata.extend_seq_lens, dim=0) - 1
+             pruned_states = hidden_states[last_index]
+             if hidden_states_before_norm is not None:
+                 pruned_states_before_norm = hidden_states_before_norm[last_index]
+--- a/python/sglang/srt/mem_cache/ple_state_pool.py
++++ b/python/sglang/srt/mem_cache/ple_state_pool.py
+@@ -178,7 +178,7 @@
+                 (size + 1, context_len),
+                 eos_token_id,
+                 dtype=torch.long,
+-                device=device,
++                device=device if torch.cuda.is_available() else "cpu",
+             )
+             if speculative_num_draft_tokens is not None:
+                 self.intermediate_context = torch.full(
+@@ -225,12 +225,12 @@
+ 
+     def reset_slots(self, indices: torch.Tensor) -> None:
+         if self.context is not None and indices.numel() > 0:
+-            self.context[indices.to(dtype=torch.long)] = self.eos_token_id
++            self.context[indices.to(device=self.context.device, dtype=torch.long)] = self.eos_token_id
+ 
+     def copy_slots(self, src_index: torch.Tensor, dst_index: torch.Tensor) -> None:
+         if self.context is not None:
+-            src = src_index.to(dtype=torch.long)
+-            dst = dst_index.to(dtype=torch.long)
++            src = src_index.to(device=self.context.device, dtype=torch.long)
++            dst = dst_index.to(device=self.context.device, dtype=torch.long)
+             self.context[dst] = self.context[src]
+ 
+     def get_cpu_slots(self, indices: torch.Tensor) -> Any:
+--- a/python/sglang/srt/model_loader/weight_utils.py
++++ b/python/sglang/srt/model_loader/weight_utils.py
+@@ -1761,6 +1761,11 @@
+             if name.endswith(("weight_scale_inv", "weight_scale_2")):
+                 param.fill_(1.0)
+                 continue
++            if not torch.cuda.is_available():
++                if param.data.device.type == "cpu" and param.numel() > 10_000_000:
++                    continue
++                param.zero_()
++                continue
+             generator = torch.Generator(device=param.data.device)
+             generator.manual_seed(seed)
+             # Tensor subclasses such as MXFP8 wrappers expose a low-bit raw
+--- a/python/sglang/srt/models/qwen3_5.py
++++ b/python/sglang/srt/models/qwen3_5.py
+@@ -1052,16 +1052,17 @@
+                 self.head_v_dim,
+             )
+         else:
+-            query, key, value, z, b, a = self.fix_query_key_value_ordering(
+-                projected_states_qkvz, projected_states_ba
+-            )
+-            b = b.contiguous()
+-            a = a.contiguous()
+-
+-            query, key, value = map(
+-                lambda x: x.reshape(x.shape[0], -1), (query, key, value)
+-            )
+-            mixed_qkv = torch.cat((query, key, value), dim=-1)
++            k_tp = self.key_dim // self.attn_tp_size
++            v_tp = self.value_dim // self.attn_tp_size
++            nv_tp = self.num_v_heads // self.attn_tp_size
++            mixed_qkv, z = projected_states_qkvz.split([2 * k_tp + v_tp, v_tp], dim=-1)
++            mixed_qkv = mixed_qkv.clone(memory_format=torch.contiguous_format)
++            z = z.clone(memory_format=torch.contiguous_format).unflatten(
++                -1, (nv_tp, self.head_v_dim)
++            )
++            b, a = projected_states_ba.split([nv_tp, nv_tp], dim=-1)
++            b = b.clone(memory_format=torch.contiguous_format)
++            a = a.clone(memory_format=torch.contiguous_format)
+ 
+         attn_result = self.attn(
+             forward_batch,
+@@ -1452,9 +1453,9 @@
+                 self.head_dim,
+             )
+         else:
+-            q_by_head = q.reshape(-1, self.head_dim)
++            q_by_head = q.clone(memory_format=torch.contiguous_format).reshape(-1, self.head_dim)
+             q_by_head = self.q_norm(q_by_head)
+-            k_by_head = k.reshape(-1, self.head_dim)
++            k_by_head = k.clone(memory_format=torch.contiguous_format).reshape(-1, self.head_dim)
+             k_by_head = self.k_norm(k_by_head)
+         q = q_by_head.view(q.shape)
+         k = k_by_head.view(k.shape)
+--- a/python/sglang/srt/models/qwen4_exp_ple_table.py
++++ b/python/sglang/srt/models/qwen4_exp_ple_table.py
+@@ -241,7 +241,7 @@
+             f"unknown PLE offload backend {backend!r}; choose from {PLE_OFFLOAD_BACKENDS}"
+         )
+     if backend == "pinned":
+-        return torch.empty(tuple(shape), dtype=dtype, device="cpu", pin_memory=True)
++        return torch.empty(tuple(shape), dtype=dtype, device="cpu", pin_memory=torch.cuda.is_available())
+ 
+     numel = 1
+     for d in shape:
+--- a/python/sglang/srt/models/qwen4_exp.py
++++ b/python/sglang/srt/models/qwen4_exp.py
+@@ -9,6 +9,7 @@
+ import msgspec
+ import sympy
+ import torch
++from sglang.srt.platforms import current_platform
+ import torch.nn.functional as F
+ import triton
+ import triton.language as tl
+@@ -542,6 +543,18 @@
+             )
+ 
+             return grouped_gemma_rmsnorm(x, self.weight, self._jit_group_size, self.eps)
++        if not x.is_cuda and x.device.type != "cpu":
++            if self.group_size is None:
++                x_norm = F.rms_norm(x, (x.shape[-1],), None, self.eps)
++            else:
++                g = self.group_size
++                x_norm = F.rms_norm(
++                    x.reshape(*x.shape[:-1], x.shape[-1] // g, g),
++                    (g,),
++                    None,
++                    self.eps,
++                ).flatten(-2)
++            return x_norm * (self.weight.to(x.dtype) + 1.0)
+         compute_dtype = x.dtype
+         x_float = x.float()
+         if self.group_size is None:
+@@ -849,7 +862,7 @@
+         if cached is not None and cached[0] is batch:
+             contexts = cached[1]
+         else:
+-            if batch.use_decode_fast_path:
++            if batch is not None and batch.use_decode_fast_path:
+                 contexts = batch.ngram_context
+             else:
+                 contexts = batch.ngram_context.unfold(1, self.ngram_size, 1)[
+@@ -1011,6 +1024,16 @@
+ 
+         flat_ids = input_ids.reshape(-1).long()
+         if flat_ids.numel():
++            if not flat_ids.is_cuda:
++                ids_cpu = flat_ids.to("cpu")
++                v_start = self.shard_indices.org_vocab_start_index
++                v_end = self.shard_indices.org_vocab_end_index
++                valid = (ids_cpu >= v_start) & (ids_cpu < v_end)
++                local_ids = (ids_cpu - v_start).clamp_(0, self.weight.shape[0] - 1)
++                rows = self.weight[local_ids].to(torch.bfloat16)
++                rows.masked_fill_(~valid.unsqueeze(-1), 0)
++                output.reshape(-1, self.embedding_dim).copy_(rows)
++                return output
+             if self._file_prefetcher is not None:
+                 self._file_prefetcher.enqueue(
+                     flat_ids,
+@@ -1110,7 +1133,9 @@
+         )
+         nn.init.zeros_(self.conv1d.weight)
+         self._prefetch_stream = (
+-            torch.cuda.Stream() if config.ple_offload_embedding else None
++            torch.cuda.Stream()
++            if (config.ple_offload_embedding and torch.cuda.is_available())
++            else None
+         )
+         self._graph_prefetch_buffers = {}
+         self._eager_prefetch_buffer = None
+@@ -1128,6 +1153,9 @@
+     ) -> torch.Tensor:
+         if x.shape[0] == 0:
+             return x
++        oot_short_conv = getattr(current_platform, "ple_short_conv", None)
++        if oot_short_conv is not None:
++            return oot_short_conv(self, x, forward_batch)
+         pool = get_req_to_token_pool()
+         conv_state = pool.short_conv_layer_cache(self.layer_id)
+ 
+@@ -1347,11 +1375,15 @@
+         forward_batch: ForwardBatch,
+         batch: _PLEBatch,
+     ) -> torch.Tensor:
+-        hidden_states = hidden_states[: batch.processed_tokens]
+-        if self._prefetch_state is not None:
+-            embeddings = self._consume_prefetched_embeddings(forward_batch)
++        precomputed_ple = getattr(self, "_oot_precomputed_embeddings", None)
++        if precomputed_ple is not None:
++            embeddings = precomputed_ple
+         else:
+-            embeddings = self.ple_embedding(batch, forward_batch)
++            hidden_states = hidden_states[: batch.processed_tokens]
++            if self._prefetch_state is not None:
++                embeddings = self._consume_prefetched_embeddings(forward_batch)
++            else:
++                embeddings = self.ple_embedding(batch, forward_batch)
+         key, _ = self.key_proj(embeddings)
+         value, _ = self.value_proj(embeddings)
+         token_count = hidden_states.shape[0]
+@@ -1372,7 +1404,8 @@
+         )
+ 
+         fused_gate_reduce = (
+-            self.ple_embedding.enable_ple_fusion
++            batch is not None
++            and self.ple_embedding.enable_ple_fusion
+             and batch.mode.is_target_verify()
+             and can_fuse_qwen4_gate_reduce(key_normed, query_normed, value)
+         )
+@@ -1382,7 +1415,7 @@
+             gate = (key_normed * query_normed).sum(dim=-1, keepdim=True)
+             gate = gate / math.sqrt(hidden_size)
+             fused_gate_value = False
+-            if batch.use_decode_fast_path:
++            if batch is not None and batch.use_decode_fast_path:
+                 from sglang.kernels.ops.elementwise.qwen4_gate import (
+                     can_fuse_qwen4_gate_value,
+                     fused_qwen4_gate_value,
+@@ -1398,7 +1431,7 @@
+         gated_value_normed = self._apply_ple_norm(self.norm_conv, gated_value)
+         gated_value = gated_value.flatten(-2)
+         gated_value_normed = gated_value_normed.flatten(-2)
+-        if self.ple_embedding.enable_ple_fusion and batch.mode.is_target_verify():
++        if batch is not None and self.ple_embedding.enable_ple_fusion and batch.mode.is_target_verify():
+             from sglang.kernels.ops.mamba.qwen4_short_conv import (
+                 can_fuse_qwen4_verify_conv,
+                 fused_qwen4_verify_conv,
+@@ -1418,20 +1451,20 @@
+             )
+             if can_fuse_qwen4_verify_conv(*conv_args):
+                 output = fused_qwen4_verify_conv(*conv_args)
+-                return _pad_token_rows(output, batch.physical_tokens)
++                return output if batch is None else _pad_token_rows(output, batch.physical_tokens)
+         conv_output = self._short_conv(
+             gated_value_normed,
+             forward_batch,
+             batch,
+         )
+         output = gated_value + conv_output
+-        if not batch.use_decode_fast_path:
++        if batch is not None and not batch.use_decode_fast_path:
+             output = torch.where(
+                 batch.valid_tokens.unsqueeze(-1),
+                 output,
+                 torch.zeros_like(output),
+             )
+-        return _pad_token_rows(output, batch.physical_tokens)
++        return output if batch is None else _pad_token_rows(output, batch.physical_tokens)
+ 
+ 
+ class _MixStreams:
+@@ -1685,7 +1718,7 @@
+                 ple=self.ple, hidden_states=residual, batch=ple_batch, output=output
+             )
+             return output
+-        if ple_batch is None:
++        if ple_batch is None and getattr(self.ple, "_oot_precomputed_embeddings", None) is None:
+             if not _get_ple_forward_mode(forward_batch).is_idle():
+                 raise RuntimeError("non-idle Qwen4 PLE forward is missing its batch")
+             self.ple.forward_idle(forward_batch)
+@@ -2094,7 +2127,7 @@
+                 ngram_eos_token_id=self.ple_ngram_eos_token_id,
+                 holder=ple_batch,
+             )
+-        elif self.has_ple:
++        elif self.has_ple and not getattr(current_platform, "uses_precomputed_ple", lambda: False)():
+             ple_batch = _prepare_ple_batch(
+                 input_ids=input_ids,
+                 forward_batch=forward_batch,
+@@ -2441,7 +2474,7 @@
+                 # params_dict was snapshotted before the loop; drop the stale
+                 # entry or it pins the old bf16 storage until load end.
+                 params_dict.pop(f"{mod_prefix}.ngram_embedding.weight", None)
+-                torch.cuda.empty_cache()
++                if torch.cuda.is_available(): torch.cuda.empty_cache()
+             if (
+                 emb.weight.dtype == torch.float8_e4m3fn
+                 and loaded_weight.dtype != torch.float8_e4m3fn
