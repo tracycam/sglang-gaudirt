@@ -102,6 +102,8 @@ class GaudiRTSampler(Sampler):
         top_logprobs_nums: List[int],
         token_ids_logprobs: List[List[int]],
         positions: torch.Tensor,
+        *,
+        logprob_logits: torch.Tensor | None = None,
     ) -> torch.Tensor:
         logits = logits_output.next_token_logits
         if logits.device.type != "gaudirt":
@@ -112,6 +114,7 @@ class GaudiRTSampler(Sampler):
                 top_logprobs_nums,
                 token_ids_logprobs,
                 positions,
+                logprob_logits=logprob_logits,
             )
 
         logits = self._preprocess_logits(logits, sampling_info)
@@ -132,7 +135,9 @@ class GaudiRTSampler(Sampler):
                     else logits / sampling_info.temperatures
                 )
                 logprobs = torch.nn.functional.log_softmax(scaled_logits, dim=-1)
-            batch_next_token_ids = torch.ops.gaudirt.sample_from_logits.default(
+            from flashinfer_gaudi.sampling import sampling_from_logits
+
+            batch_next_token_ids = sampling_from_logits(
                 logits,
                 sampling_info.temperatures,
                 sampling_info.top_ps,

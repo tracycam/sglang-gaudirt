@@ -1,7 +1,7 @@
 """SGLang MHA pool backed by GaudiRT's combined head-major storage."""
 
 import torch
-import gaudirt
+from flashinfer_gaudi.paged import allocate_paged_kv_pool
 
 from sglang.srt.mem_cache.memory_pool import MHATokenToKVPool
 
@@ -15,15 +15,9 @@ class GaudiRTMHATokenToKVPool(MHATokenToKVPool):
         self.kv_cache_layout = "gaudirt_head_major"
         self.k_scale_buffer = self.v_scale_buffer = None
         self.dq_k_buffer = self.dq_v_buffer = None
-        self._combined_kv = gaudirt._C._allocate_paged_kv(
+        self._combined_kv, self.k_buffer, self.v_buffer = allocate_paged_kv_pool(
             self.layer_num, self.size + self.page_size, self.head_num, self.head_dim
         )
-        # The views preserve SGLang's [slot, head, dim] interface while their
-        # backing storage is [layer, K/V, head, slot, dim].
-        self.k_buffer = [self._combined_kv[i, 0].transpose(0, 1) for i in range(self.layer_num)]
-        self.v_buffer = [self._combined_kv[i, 1].transpose(0, 1) for i in range(self.layer_num)]
-        for tensor in (*self.k_buffer, *self.v_buffer):
-            gaudirt.mark_static(tensor)
         self._kv_buffer_descs = []
 
     def get_kv_size_bytes(self):

@@ -4,17 +4,15 @@ import sys
 
 import gaudirt
 import torch
+from flashinfer_gaudi.linear_attn import (
+    fused_qkvzba_split_reshape_cat as _gaudirt_fused_qkvzba_split_reshape_cat,
+)
+from flashinfer_gaudi.norm import rmsnorm_gated as _fi_rmsnorm_gated
 from torch import nn
 
 _HYBRID_ATTN_REGISTERED = False
 _GDN_BACKEND_CLS = None
 _GDN_BACKEND_INSTALLED = False
-
-_GATE_ACTIVATION_MODES = {
-    "silu": 0,
-    "swish": 0,
-    "sigmoid": 1,
-}
 
 
 def _resolve_device(device):
@@ -28,49 +26,8 @@ def _resolve_device(device):
     return dev
 
 
-def _gate_mode(activation: str) -> int:
-    mode = _GATE_ACTIVATION_MODES.get(activation)
-    if mode is None:
-        raise ValueError(f"GaudiRT RMSNormGated does not support activation={activation!r}")
-    return mode
-
-
-def _gaudirt_fused_qkvzba_split_reshape_cat(
-    mixed_qkvz: torch.Tensor,
-    mixed_ba: torch.Tensor,
-    num_heads_qk: int,
-    num_heads_v: int,
-    head_qk: int,
-    head_v: int,
-):
-    if num_heads_v % num_heads_qk != 0:
-        raise ValueError(
-            f"GaudiRT GDN: num_heads_v={num_heads_v} must be divisible by num_heads_qk={num_heads_qk}"
-        )
-    v_per_qk = num_heads_v // num_heads_qk
-    rows = mixed_qkvz.shape[0]
-    qkvz = mixed_qkvz.reshape(rows, num_heads_qk, 2 * head_qk + 2 * v_per_qk * head_v)
-    q, k, v_grp, z_grp = torch.split(
-        qkvz, [head_qk, head_qk, v_per_qk * head_v, v_per_qk * head_v], dim=-1
-    )
-    mixed_qkv = torch.cat(
-        [
-            q.reshape(rows, num_heads_qk * head_qk),
-            k.reshape(rows, num_heads_qk * head_qk),
-            v_grp.reshape(rows, num_heads_v * head_v),
-        ],
-        dim=-1,
-    )
-    z = z_grp.reshape(rows, num_heads_v, head_v)
-    ba = mixed_ba.reshape(rows, num_heads_qk, 2 * v_per_qk)
-    b_grp, a_grp = torch.split(ba, [v_per_qk, v_per_qk], dim=-1)
-    b = b_grp.reshape(rows, num_heads_v)
-    a = a_grp.reshape(rows, num_heads_v)
-    return mixed_qkv, z, b, a
-
-
 class GaudiRTFusedRMSNormGated(nn.Module):
-    """OOT replacement for FLA FusedRMSNormGated backed by gaudirt::rms_norm_gated."""
+    """OOT replacement for FLA FusedRMSNormGated backed by FlashInferGaudi."""
 
     def __init__(
         self,
@@ -84,11 +41,12 @@ class GaudiRTFusedRMSNormGated(nn.Module):
         super().__init__()
         if not elementwise_affine:
             raise ValueError("GaudiRT FusedRMSNormGated requires elementwise_affine=True")
+        if activation not in ("silu", "swish", "sigmoid"):
+            raise ValueError(f"GaudiRT FusedRMSNormGated does not support activation={activation!r}")
         self.hidden_size = hidden_size
         self.elementwise_affine = True
         self.eps = float(eps)
         self.activation = activation
-        self._gaudirt_gate_mode = _gate_mode(activation)
         self.weight = nn.Parameter(torch.ones(hidden_size, device=_resolve_device(device), dtype=dtype))
         self.register_parameter("bias", None)
 
@@ -103,13 +61,13 @@ class GaudiRTFusedRMSNormGated(nn.Module):
         del residual_in_fp32
         if residual is not None or prenorm:
             raise ValueError("GaudiRT FusedRMSNormGated does not support residual or prenorm")
-        return torch.ops.gaudirt.rms_norm_gated(
-            x, g, self.weight, float(self.eps), int(self._gaudirt_gate_mode), 1
+        return _fi_rmsnorm_gated(
+            x, g, self.weight, eps=self.eps, activation=self.activation, norm_before_gate=True
         )
 
 
 class GaudiRTRMSNormGated(nn.Module):
-    """OOT replacement for FLA layernorm_gated.RMSNorm backed by gaudirt::rms_norm_gated."""
+    """OOT replacement for FLA layernorm_gated.RMSNorm backed by FlashInferGaudi."""
 
     def __init__(
         self,
@@ -126,9 +84,10 @@ class GaudiRTRMSNormGated(nn.Module):
             raise ValueError(
                 f"GaudiRT RMSNormGated does not support grouped normalization (group_size={group_size})"
             )
+        if activation not in ("silu", "swish", "sigmoid"):
+            raise ValueError(f"GaudiRT RMSNormGated does not support activation={activation!r}")
         self.eps = float(eps)
         self.activation = activation
-        self._gaudirt_gate_mode = _gate_mode(activation)
         self.group_size = group_size
         self.norm_before_gate = bool(norm_before_gate)
         self.weight = nn.Parameter(torch.ones(hidden_size, device=_resolve_device(device), dtype=dtype))
@@ -141,13 +100,13 @@ class GaudiRTRMSNormGated(nn.Module):
     def forward(self, x: torch.Tensor, z: torch.Tensor | None = None) -> torch.Tensor:
         if z is None:
             raise ValueError("GaudiRT RMSNormGated requires a non-None gating tensor")
-        return torch.ops.gaudirt.rms_norm_gated(
+        return _fi_rmsnorm_gated(
             x,
             z,
             self.weight,
-            float(self.eps),
-            int(self._gaudirt_gate_mode),
-            1 if self.norm_before_gate else 0,
+            eps=self.eps,
+            activation=self.activation,
+            norm_before_gate=self.norm_before_gate,
         )
 
 
@@ -200,8 +159,25 @@ def _install_mamba_pool_oot_hooks():
         if envelope_layout:
             raise ValueError("GaudiRT MambaPool does not support envelope_layout")
 
-        # Pad physical slot count to a multiple of 128 so every per-layer slice starts at a 256B boundary.
-        alloc_size = ((size + 1 + 127) // 128) * 128 - 1
+        # Ensure every per-layer slice starts on a 256B boundary without over-allocating
+        # hundreds of empty slots on large-SSM models (e.g. 128 slots = 18 GB for 48L GDN).
+        import math
+
+        slot_align = 1
+        conv_dtypes = (
+            cache_params.dtype.conv
+            if isinstance(cache_params.dtype.conv, (tuple, list))
+            else (cache_params.dtype.conv,) * len(cache_params.shape.conv)
+        )
+        for shape, dtype in zip(cache_params.shape.conv, conv_dtypes):
+            slot_bytes = math.prod(int(d) for d in shape) * torch.empty((), dtype=dtype).element_size()
+            slot_align = math.lcm(slot_align, 256 // math.gcd(256, max(slot_bytes, 1)))
+        temp_bytes = (
+            math.prod(int(d) for d in cache_params.shape.temporal)
+            * torch.empty((), dtype=cache_params.dtype.temporal).element_size()
+        )
+        slot_align = math.lcm(slot_align, 256 // math.gcd(256, max(temp_bytes, 1)))
+        alloc_size = ((size + 1 + slot_align - 1) // slot_align) * slot_align - 1
         orig_init(
             self,
             size=alloc_size,
@@ -501,6 +477,7 @@ def install_gdn_backend():
 
     gdn_backend_mod.GDNAttnBackend = GaudiRTGDNAttnBackend
     gdn_backend_mod.maybe_set_default_flashinfer_gdn_prefill = lambda model_runner: None
+    gdn_backend_mod.flashinfer_gdn_prefill_default = lambda model_runner: None
     _GDN_BACKEND_CLS = GaudiRTGDNAttnBackend
     _GDN_BACKEND_INSTALLED = True
     return _GDN_BACKEND_CLS

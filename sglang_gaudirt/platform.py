@@ -7,11 +7,15 @@ from contextlib import contextmanager
 import torch
 import gaudirt
 
-from sglang.srt.platforms.interface import PlatformEnum, SRTPlatform
+from sglang.srt.platforms.interface import (
+    PlatformCapabilities,
+    PlatformEnum,
+    SRTPlatform,
+)
 
 
 def _hbm_budget():
-    value = int(os.environ.get("GAUDIRT_HBM_BYTES", str(80 * 1024**3)))
+    value = int(os.environ.get("GAUDIRT_HBM_BYTES", str(88 * 1024**3)))
     if value <= 0:
         raise ValueError("GAUDIRT_HBM_BYTES must be positive")
     return value
@@ -21,6 +25,13 @@ class GaudiRTSRTPlatform(SRTPlatform):
     _enum = PlatformEnum.OOT
     device_name = "gaudirt"
     device_type = "gaudirt"
+    capabilities = PlatformCapabilities(
+        supports_triton=False,
+        graph_capture=False,
+        piecewise_graph=False,
+        hicache_device_kernels=False,
+        supports_pynccl=False,
+    )
 
     def __init__(self):
         self._registered = False
@@ -33,6 +44,15 @@ class GaudiRTSRTPlatform(SRTPlatform):
 
     def get_torch_distributed_backend_str(self) -> str:
         return "gaudirt"
+
+    def get_group_coordinator_device(self, local_rank: int) -> torch.device:
+        idx = int(local_rank)
+        if not gaudirt.is_initialized():
+            budget = _hbm_budget()
+            gaudirt.configure_default_runtime(hbm_bytes=budget)
+            gaudirt.set_device(idx)
+            gaudirt.initialize_current_device(hbm_bytes=budget)
+        return torch.device(f"gaudirt:{idx}")
 
     def supports_fp8(self):
         return True
@@ -132,6 +152,16 @@ class GaudiRTSRTPlatform(SRTPlatform):
             raise ValueError("GaudiRT supports positive integer KV page sizes")
         if server_args.page_size is None:
             server_args.page_size = 1
+        max_kv_slots = 131072 - server_args.page_size
+        if getattr(server_args, "max_total_tokens", None) is None:
+            server_args.max_total_tokens = max_kv_slots
+        elif server_args.max_total_tokens > max_kv_slots:
+            raise ValueError(
+                f"GaudiRT paged KV supports at most {max_kv_slots} tokens (page_size={server_args.page_size}), "
+                f"got max_total_tokens={server_args.max_total_tokens}"
+            )
+        if getattr(server_args, "attention_backend", None) is None:
+            server_args.attention_backend = "gaudirt"
         if getattr(server_args, "sampling_backend", None) is None:
             server_args.sampling_backend = "gaudirt"
         server_args.disable_cuda_graph = True
@@ -139,13 +169,33 @@ class GaudiRTSRTPlatform(SRTPlatform):
         server_args.disable_overlap_schedule = True
         if hasattr(server_args, "pre_warm_nccl"):
             server_args.pre_warm_nccl = False
+        if hasattr(server_args, "cuda_graph_config"):
+            from sglang.srt.model_executor.cuda_graph_config import (
+                Backend,
+                Phase,
+                default_cuda_graph_config,
+                with_phase,
+            )
+
+            graph_config = default_cuda_graph_config()
+            for phase in Phase.ALL:
+                graph_config = with_phase(
+                    graph_config, phase, backend=Backend.DISABLED, max_bs=None, bs=None
+                )
+            server_args.cuda_graph_config = graph_config
         model_path = getattr(server_args, "model_path", None)
         if isinstance(model_path, str):
             cfg_path = os.path.join(model_path, "config.json")
             if os.path.isfile(cfg_path):
                 with open(cfg_path, encoding="utf-8") as cfg_file:
                     cfg = json.load(cfg_file)
-                if "linear_conv_kernel_dim" in cfg or "linear_attention" in (cfg.get("layer_types") or ()):
+                text_cfg = cfg.get("text_config") if isinstance(cfg.get("text_config"), dict) else cfg
+                if (
+                    "linear_conv_kernel_dim" in cfg
+                    or "linear_conv_kernel_dim" in text_cfg
+                    or "linear_attention" in (cfg.get("layer_types") or ())
+                    or "linear_attention" in (text_cfg.get("layer_types") or ())
+                ):
                     server_args.disable_radix_cache = True
 
     @contextmanager
@@ -184,12 +234,46 @@ class GaudiRTSRTPlatform(SRTPlatform):
 
         def _prepare_capture():
             be = get_attn_backend()
-            for sub in getattr(be, "attn_backend_list", (be,)):
+            for sub in (getattr(be, "attn_backend_list", None) or (be,)):
                 mark_fn = getattr(sub, "mark_capture_inputs", None)
                 if mark_fn is not None:
                     mark_fn()
 
         return compile(forward, dynamic_arg_indices=(0, 1), prepare_capture=_prepare_capture)
+
+    def post_load_model(self, model: torch.nn.Module) -> None:
+        if not self._registered:
+            self.init_backend()
+        from sglang.kernels.fused_op import BaseFusedOp
+        from sglang.srt.layers.rotary_embedding.base import RotaryEmbedding
+
+        for mod in model.modules():
+            if isinstance(mod, BaseFusedOp) and getattr(mod, "_forward_method", None) is None:
+                mod._forward_method = mod._resolve_forward_method()
+            if isinstance(mod, RotaryEmbedding):
+                cache = getattr(mod, "cos_sin_cache", None)
+                if (
+                    isinstance(cache, torch.Tensor)
+                    and cache.device.type == "gaudirt"
+                    and cache.dtype == torch.bfloat16
+                    and cache.ndim == 2
+                ):
+                    mod.register_buffer(
+                        "cos_sin_cache",
+                        gaudirt._reserve_rotary_cache(cache.contiguous()),
+                        persistent=False,
+                    )
+        if os.environ.get("GAUDIRT_SGLANG_EAGER", "0") == "1":
+            from .hybrid_attn import prepare_model_hybrid_static_bindings
+            from .moe import prepare_model_moe_static_bindings
+
+            prepare_model_moe_static_bindings(model)
+            prepare_model_hybrid_static_bindings(model)
+            return
+        if not getattr(model.forward, "_gaudirt_compiled", False):
+            compiled = self.prepare_model_forward(model.forward)
+            compiled._gaudirt_compiled = True
+            model.forward = compiled
 
     def requires_graceful_worker_shutdown(self):
         return True
@@ -270,6 +354,13 @@ class GaudiRTSRTPlatform(SRTPlatform):
         if gaudirt.is_initialized():
             gaudirt.synchronize()
 
+    def get_kv_pool_cls(self, *, kind):
+        if kind == "mha":
+            from .kv_pool import GaudiRTMHATokenToKVPool
+
+            return GaudiRTMHATokenToKVPool
+        return None
+
     def get_mha_kv_pool_cls(self):
         from .kv_pool import GaudiRTMHATokenToKVPool
 
@@ -285,9 +376,9 @@ class GaudiRTSRTPlatform(SRTPlatform):
             return
         gaudirt.configure_default_runtime(hbm_bytes=_hbm_budget())
 
+        from sglang.srt.arg_groups.choices import ATTENTION_BACKEND_CHOICES
         from sglang.srt.layers.attention.attention_registry import register_attention_backend
         from sglang.srt.layers.sampler import register_sampler_backend
-        from sglang.srt.server_args import add_attention_backend_choices
         from .attention import GaudiRTPagedAttnBackend
         from .hybrid_attn import install_gdn_backend, register_hybrid_attn
         from .moe import register_moe_and_quant
@@ -299,7 +390,8 @@ class GaudiRTSRTPlatform(SRTPlatform):
             install_gdn_backend()
             return GaudiRTPagedAttnBackend(runner)
 
-        add_attention_backend_choices(["gaudirt"])
+        if "gaudirt" not in ATTENTION_BACKEND_CHOICES:
+            ATTENTION_BACKEND_CHOICES.append("gaudirt")
         register_sampler_backend("gaudirt", GaudiRTSampler)
         install_sampling_batch_hooks()
         register_ops()
