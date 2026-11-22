@@ -134,6 +134,372 @@
      return out.view(s, -1)
  
  
+--- a/python/sglang/multimodal_gen/configs/pipeline_configs/minimax_h3.py
++++ b/python/sglang/multimodal_gen/configs/pipeline_configs/minimax_h3.py
+@@ -338,7 +338,9 @@
+         vae_precision: str,
+     ) -> list[str]:
+         if component_name == "video_vae":
+-            return [os.path.join(component_model_path, "source", "model.safetensors")]
++            source_path = os.path.join(component_model_path, "source", "model.safetensors")
++            if os.path.exists(source_path):
++                return [source_path]
+         return safetensors_list
+ 
+ 
+--- a/python/sglang/multimodal_gen/runtime/distributed/group_coordinator.py
++++ b/python/sglang/multimodal_gen/runtime/distributed/group_coordinator.py
+@@ -397,7 +397,7 @@
+             return input_
+         elif (
+             torch.compiler.is_compiling()
+-            and self.srt_custom_allreduce is not None
++            and (self.srt_custom_allreduce is not None or current_platform.is_out_of_tree())
+             and not async_op
+             # Compare by identity: Dynamo before torch 2.14 cannot trace
+             # RedOpType.__eq__ and breaks the graph on `==`.
+@@ -439,7 +439,7 @@
+     def _all_reduce_out_of_place(self, input_: torch.Tensor) -> torch.Tensor:
+         """Sum over the group into a new tensor; the input is left untouched."""
+         custom_ar = self.srt_custom_allreduce
+-        if not custom_ar.disabled and custom_ar.should_custom_ar(input_):
++        if custom_ar is not None and not custom_ar.disabled and custom_ar.should_custom_ar(input_):
+             output = custom_ar.custom_all_reduce(input_)
+             if output is not None:
+                 return output
+@@ -481,10 +481,23 @@
+                 return list(output_tensor.chunk(world_size, dim=dim))
+             return output_tensor
+ 
+-        # Fallback.
+-        if not input_.is_contiguous():
+-            input_ = input_.contiguous()
+-        all_gather_single(output_tensor, input_, group=self.device_group)
++        if (
++            torch.compiler.is_compiling()
++            and current_platform.is_out_of_tree()
++            and not input_.is_cpu
++        ):
++            if not input_.is_contiguous():
++                input_ = input_.contiguous()
++            output_tensor = torch.distributed._functional_collectives.all_gather_tensor(
++                input_, gather_dim=0, group=self.device_group
++            )
++            if isinstance(output_tensor, torch.distributed._functional_collectives.AsyncCollectiveTensor):
++                output_tensor = output_tensor.wait()
++        else:
++            # Fallback.
++            if not input_.is_contiguous():
++                input_ = input_.contiguous()
++            all_gather_single(output_tensor, input_, group=self.device_group)
+ 
+         if dim != 0:
+             input_size[0] //= world_size
+--- a/python/sglang/multimodal_gen/runtime/loader/component_loaders/vae_loader.py
++++ b/python/sglang/multimodal_gen/runtime/loader/component_loaders/vae_loader.py
+@@ -723,6 +723,8 @@
+         loaded = {}
+         for sf_path in safetensors_list:
+             loaded.update(_load_safetensors_file(sf_path))
++        if hasattr(vae, "adapt_checkpoint_state_dict"):
++            loaded = vae.adapt_checkpoint_state_dict(loaded)
+         _backfill_ltx2_audio_vae_latent_stats(loaded, component_type)
+         num_deparameterized = adopt_plain_weight_norm_state(vae, loaded)
+         target_state = vae.state_dict()
+--- a/python/sglang/multimodal_gen/runtime/models/dits/minimax_h3.py
++++ b/python/sglang/multimodal_gen/runtime/models/dits/minimax_h3.py
+@@ -179,6 +179,8 @@
+     if pending:
+         incomplete = ", ".join(sorted(pending))
+         raise ValueError(f"Incomplete Diffusers H3 fused parameters: {incomplete}")
++    # Diffusers H3 checkpoints compute analytical 3D RoPE inv_freq rather than storing it.
++    yield ("rope.inv_freq", 1.0 / (10000.0 ** (torch.arange(0, 32, 2, dtype=_FP32_DTYPE) / 32.0)))
+ 
+ 
+ _BF16_DTYPE = torch.bfloat16
+@@ -544,7 +546,7 @@
+         super().__init__()
+         self.register_buffer(
+             "inv_freq",
+-            torch.empty(inv_freq_len, dtype=_FP32_DTYPE),
++            1.0 / (10000.0 ** (torch.arange(0, 2 * inv_freq_len, 2, dtype=_FP32_DTYPE) / float(2 * inv_freq_len))),
+             persistent=True,
+         )
+ 
+@@ -594,6 +596,11 @@
+     positions: torch.Tensor,
+ ) -> tuple[torch.Tensor, torch.Tensor]:
+     if not q.is_cuda:
++        oot = current_platform.apply_rotary_embedding_qk(
++            q, k, cos_sin_cache, positions, is_neox=True
++        )
++        if oot is not None:
++            return oot
+         half = cos_sin_cache.shape[-1] // 2
+         cos_half, sin_half = cos_sin_cache.split(half, dim=-1)
+         cos = torch.cat((cos_half, cos_half), dim=-1).unsqueeze(1)
+@@ -771,7 +778,7 @@
+     # runs from the attention core's eager break point instead
+     if (
+         envs.SGLANG_DIFFUSION_ULYSSES_PIPELINE_GROUPS in (0, 1)
+-        or torch.cuda.is_current_stream_capturing()
++        or (torch.cuda.is_available() and torch.cuda.is_current_stream_capturing())
+     ):
+         return None
+     _minimax_h3_bind_attention_backend(attention, q.dtype)
+@@ -1323,7 +1330,19 @@
+         # The fused qk-norm/RoPE, pipelined Ulysses exchange and attention kernels
+         # are untraceable, and the traceable fallback is slower than eager, so a
+         # compiled DiT runs this section eager and compiles around it.
+-        attend = self._attend_eager if torch.compiler.is_compiling() else self._attend
++        attend = (
++            self._attend_eager
++            if (
++                torch.compiler.is_compiling()
++                and (
++                    current_platform.is_cuda()
++                    or self._use_fused_qknorm_rope
++                    or ulysses_active
++                    or ring_active
++                )
++            )
++            else self._attend
++        )
+         out = attend(
+             x,
+             q,
+@@ -2988,11 +3007,12 @@
+                 )
+         block_combined = kwargs.get("block_combined_indices")
+         if block_combined is None:
+-            block_combined = torch.add(
+-                block_token_tags,
+-                block_inverse,
+-                alpha=MINIMAX_H3_ADALN_MODALITY_NUM,
++            block_combined = (
++                block_token_tags
++                + block_inverse * MINIMAX_H3_ADALN_MODALITY_NUM
+             )
++        if current_platform.is_out_of_tree() and block_combined.dtype != torch.int32:
++            block_combined = block_combined.to(torch.int32)
+ 
+         hidden = decoder_input
+         cu_seqlens = cu_seqlens.to(device)
+--- a/python/sglang/multimodal_gen/runtime/models/vaes/minimax_h3.py
++++ b/python/sglang/multimodal_gen/runtime/models/vaes/minimax_h3.py
+@@ -1,5 +1,8 @@
+ # SPDX-License-Identifier: Apache-2.0
+ 
++import re
++import torch
++
+ from sglang.multimodal_gen.configs.models.vaes.minimax_h3_audio import (
+     MiniMaxH3AudioVAEConfig,
+ )
+@@ -19,6 +22,7 @@
+ 
+ 
+ class MiniMaxH3VideoVAE(AutoencoderKLLegacy, LayerwiseOffloadableModuleMixin):
++    _aliases = ("AutoencoderKLMiniMaxH3",)
+     layerwise_offload_dit_group_enabled = False
+     # EncoderFCN3D indexes its down containers instead of calling them, so they
+     # cannot host layerwise hooks. Keep the small encoder resident.
+@@ -93,8 +97,93 @@
+     def prepare_decoder_autocast_weights(self, dtype) -> int:
+         return self.decoder.prepare_autocast_linear_weights(dtype)
+ 
++    def adapt_checkpoint_state_dict(
++        self, loaded: dict[str, torch.Tensor]
++    ) -> dict[str, torch.Tensor]:
++        if "decoder.proj_in.weight" not in loaded:
++            return loaded
++        adapted: dict[str, torch.Tensor] = {}
++        qkv_parts: dict[tuple[str, str], dict[str, torch.Tensor]] = {}
++        for key, tensor in loaded.items():
++            if key.startswith("decoder.proj_in."):
++                adapted[key.replace("decoder.proj_in.", "decoder.x_embedder.", 1)] = tensor
++                continue
++            m = re.match(
++                r"^decoder\.transformer_blocks\.(\d+)\.attn\.to_([qkv])\.(weight|bias)$",
++                key,
++            )
++            if m:
++                qkv_parts.setdefault((m.group(1), m.group(3)), {})[m.group(2)] = tensor
++                continue
++            m = re.match(
++                r"^decoder\.transformer_blocks\.(\d+)\.attn\.to_out\.0\.(weight|bias)$",
++                key,
++            )
++            if m:
++                adapted[f"decoder.transformer_blocks.{m.group(1)}.attn.to_out.{m.group(2)}"] = tensor
++                continue
++            m = re.match(
++                r"^decoder\.transformer_blocks\.(\d+)\.ff\.net\.0\.proj\.(weight|bias)$",
++                key,
++            )
++            if m:
++                # Diffusers stores [up, gate]; native FeedForward consumes [gate, up].
++                up, gate = tensor.chunk(2, dim=0)
++                adapted[f"decoder.transformer_blocks.{m.group(1)}.ff.w1.{m.group(2)}"] = (
++                    torch.cat((gate, up), dim=0).contiguous()
++                )
++                continue
++            m = re.match(
++                r"^decoder\.transformer_blocks\.(\d+)\.ff\.net\.2\.(weight|bias)$",
++                key,
++            )
++            if m:
++                adapted[f"decoder.transformer_blocks.{m.group(1)}.ff.w2.{m.group(2)}"] = tensor
++                continue
++            m = re.match(
++                r"^encoder\.down_blocks\.(\d+)\.resnets\.(\d+)\.conv_shortcut\.(.*)$",
++                key,
++            )
++            if m:
++                adapted[f"encoder.down.{m.group(1)}.block.{m.group(2)}.nin_shortcut.{m.group(3)}"] = tensor
++                continue
++            m = re.match(
++                r"^encoder\.down_blocks\.(\d+)\.resnets\.(\d+)\.(.*)$",
++                key,
++            )
++            if m:
++                adapted[f"encoder.down.{m.group(1)}.block.{m.group(2)}.{m.group(3)}"] = tensor
++                continue
++            m = re.match(
++                r"^encoder\.down_blocks\.(\d+)\.downsamplers\.0\.conv\.(.*)$",
++                key,
++            )
++            if m:
++                adapted[f"encoder.down.{m.group(1)}.downsample.conv.{m.group(2)}"] = tensor
++                continue
++            if key == "post_quant_conv.weight" and tensor.ndim == 4:
++                tensor = tensor.unsqueeze(2)
++            adapted[key] = tensor
++        dim_head = int(self.decoder.transformer_blocks[0].attn.dim_head)
++        for (idx, kind), parts in qkv_parts.items():
++            heads = parts["q"].shape[0] // dim_head
++            q_p = parts["q"].view(heads, dim_head, *parts["q"].shape[1:])
++            k_p = parts["k"].view(heads, dim_head, *parts["k"].shape[1:])
++            v_p = parts["v"].view(heads, dim_head, *parts["v"].shape[1:])
++            adapted[f"decoder.transformer_blocks.{idx}.attn.to_qkv.{kind}"] = (
++                torch.cat((q_p, k_p, v_p), dim=1)
++                .reshape(3 * heads * dim_head, *parts["q"].shape[1:])
++                .contiguous()
++            )
++        if "decoder.mask_token" not in adapted and hasattr(self.decoder, "mask_token"):
++            adapted["decoder.mask_token"] = torch.zeros_like(
++                self.decoder.mask_token, device="cpu"
++            )
++        return adapted
++
+ 
+ class MiniMaxH3AudioVAE(DacAudioVAE, LayerwiseOffloadableModuleMixin):
++    _aliases = ("AutoencoderKLMiniMaxH3Audio",)
+     layerwise_offload_dit_group_enabled = False
+     # BigVGAN stores each executable upsampler inside a one-element ModuleList.
+     # The outer ``decoder.ups`` containers are indexed but never called, so hooks
+@@ -119,6 +208,21 @@
+         )
+         self.config = config
+ 
++    def adapt_checkpoint_state_dict(
++        self, loaded: dict[str, torch.Tensor]
++    ) -> dict[str, torch.Tensor]:
++        if not any(k.endswith((".weight_g", ".weight_v")) for k in loaded):
++            return loaded
++        adapted: dict[str, torch.Tensor] = {}
++        for key, tensor in loaded.items():
++            if key.endswith(".weight_g"):
++                adapted[key[:-9] + ".parametrizations.weight.original0"] = tensor
++            elif key.endswith(".weight_v"):
++                adapted[key[:-9] + ".parametrizations.weight.original1"] = tensor
++            else:
++                adapted[key] = tensor
++        return adapted
++
+ 
+ EntryClass = [MiniMaxH3VideoVAE, MiniMaxH3AudioVAE]
+ 
+--- a/python/sglang/multimodal_gen/runtime/pipelines_core/stages/model_specific_stages/minimax_h3/denoise_loop.py
++++ b/python/sglang/multimodal_gen/runtime/pipelines_core/stages/model_specific_stages/minimax_h3/denoise_loop.py
+@@ -218,12 +218,12 @@
+         self.audio_update_mask_dev = self.audio_update_mask.to(device)
+         # Resolve the remaining step-static packed-sequence and anchor row
+         # sets once, keeping nonzero-driven work out of the hot loop.
+-        self.img_cond_seq_idx = self.img_pos_dev[~self.update_mask_dev]
+-        self.img_target_seq_idx = self.img_pos_dev[self.update_mask_dev]
+-        self.audio_target_seq_idx = self.audio_pos_dev[self.audio_update_mask_dev]
+-        self.audio_ref_seq_idx = self.audio_pos_dev[~self.audio_update_mask_dev]
+-        self.cond_row_idx = torch.nonzero(~self.update_mask_dev).view(-1)
+-        self.audio_ref_row_idx = torch.nonzero(~self.audio_update_mask_dev).view(-1)
++        self.img_cond_seq_idx = self.img_pos[~self.update_mask].to(device)
++        self.img_target_seq_idx = self.img_pos[self.update_mask].to(device)
++        self.audio_target_seq_idx = self.audio_pos[self.audio_update_mask].to(device)
++        self.audio_ref_seq_idx = self.audio_pos[~self.audio_update_mask].to(device)
++        self.cond_row_idx = torch.nonzero(~self.update_mask).view(-1).to(device)
++        self.audio_ref_row_idx = torch.nonzero(~self.audio_update_mask).view(-1).to(device)
+         # rows that keep the video timestep each step: text, padding, and
+         # video target rows — everything the three overwrite sets do not cover
+         self.n_video_timestep_rows = (
+@@ -409,10 +409,9 @@
+             inverse_indices_by_pattern[pattern] = inverse_indices
+         block_combined = block_combined_by_pattern.get(pattern)
+         if block_combined is None:
+-            block_combined = torch.add(
+-                self.block_token_tags,
+-                inverse_indices[self.local_row_slice],
+-                alpha=MINIMAX_H3_ADALN_MODALITY_NUM,
++            block_combined = (
++                self.block_token_tags
++                + inverse_indices[self.local_row_slice] * MINIMAX_H3_ADALN_MODALITY_NUM
+             )
+             block_combined_by_pattern[pattern] = block_combined
+         return unique_cpu.to(device), inverse_indices, block_combined
+--- a/python/sglang/multimodal_gen/runtime/pipelines_core/stages/model_specific_stages/minimax_h3/stages/decoding.py
++++ b/python/sglang/multimodal_gen/runtime/pipelines_core/stages/model_specific_stages/minimax_h3/stages/decoding.py
+@@ -64,6 +64,9 @@
+     if first-request divergence ever reappears, escalate to
+     reference_encoding._AudioVAEDeterminismContext.
+     """
++    if not torch.cuda.is_available():
++        yield
++        return
+     b = torch.backends
+     saved = (
+         b.cudnn.allow_tf32,
+--- a/python/sglang/multimodal_gen/runtime/pipelines_core/stages/model_specific_stages/minimax_h3/stages/denoising.py
++++ b/python/sglang/multimodal_gen/runtime/pipelines_core/stages/model_specific_stages/minimax_h3/stages/denoising.py
+@@ -678,6 +678,7 @@
+             or current_platform.is_mps()
+             or current_platform.is_npu()
+             or current_platform.is_xpu()
++            or current_platform.is_out_of_tree()
+         ):
+             raise RuntimeError(
+                 "MiniMax H3 full-loop denoise requires CPU, CUDA, ROCm, MPS, XPU, or Ascend NPU"
+--- a/python/sglang/multimodal_gen/runtime/platforms/interface.py
++++ b/python/sglang/multimodal_gen/runtime/platforms/interface.py
+@@ -501,6 +501,20 @@
+         return CpuArchEnum.UNSPECIFIED
+ 
+     @classmethod
++    @classmethod
++    def apply_rotary_embedding_qk(
++        cls,
++        q: torch.Tensor,
++        k: torch.Tensor,
++        cos_sin_cache: torch.Tensor,
++        positions: torch.Tensor,
++        *,
++        is_neox: bool = True,
++    ) -> tuple[torch.Tensor, torch.Tensor] | None:
++        """Optional platform-accelerated Q/K rotary embedding hook."""
++        del q, k, cos_sin_cache, positions, is_neox
++        return None
++
+     def enable_dit_layerwise_offload_by_default(cls) -> bool:
+         """Whether automatic DiT layerwise offload is enabled on this platform."""
+         return True
 --- a/python/sglang/srt/arg_groups/model_hook.py
 +++ b/python/sglang/srt/arg_groups/model_hook.py
 @@ -299,7 +299,7 @@
