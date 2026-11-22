@@ -69,14 +69,10 @@ def prepare_channel_weight(layer, scale_name):
 def block_fp8_linear(input, weight, block_size, weight_scale, input_scale=None, bias=None):
     if tuple(block_size) != (128, 128) or input_scale is not None:
         raise ValueError("GaudiRT FP8: only dynamic activation and 128x128 weight blocks are supported")
-    from flashinfer_gaudi.moe import block_fp8_linear as _fi_block_fp8_linear
-
-    return _fi_block_fp8_linear(input, weight, weight_scale, bias)
+    return torch.ops.gaudirt.block_fp8_linear.default(input, weight, weight_scale, bias)
 
 
 def fp8_linear(input, weight, weight_scale, input_scale=None, input_scale_ub=None, bias=None):
     if input_scale is not None or input_scale_ub is not None:
         raise ValueError("GaudiRT FP8: static or bounded activation scales are not implemented")
-    from flashinfer_gaudi.moe import fp8_linear as _fi_fp8_linear
-
-    return _fi_fp8_linear(input, weight, weight_scale, bias)
+    return torch.ops.gaudirt.fp8_linear.default(input, weight, weight_scale, bias)

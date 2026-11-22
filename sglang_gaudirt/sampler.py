@@ -135,9 +135,7 @@ class GaudiRTSampler(Sampler):
                     else logits / sampling_info.temperatures
                 )
                 logprobs = torch.nn.functional.log_softmax(scaled_logits, dim=-1)
-            from flashinfer_gaudi.sampling import sampling_from_logits
-
-            batch_next_token_ids = sampling_from_logits(
+            batch_next_token_ids = torch.ops.gaudirt.sample_from_logits.default(
                 logits,
                 sampling_info.temperatures,
                 sampling_info.top_ps,

@@ -4,15 +4,17 @@ import sys
 
 import gaudirt
 import torch
-from flashinfer_gaudi.linear_attn import (
-    fused_qkvzba_split_reshape_cat as _gaudirt_fused_qkvzba_split_reshape_cat,
-)
-from flashinfer_gaudi.norm import rmsnorm_gated as _fi_rmsnorm_gated
 from torch import nn
 
 _HYBRID_ATTN_REGISTERED = False
 _GDN_BACKEND_CLS = None
 _GDN_BACKEND_INSTALLED = False
+
+_GATE_ACTIVATION_MODES = {
+    "silu": 0,
+    "swish": 0,
+    "sigmoid": 1,
+}
 
 
 def _resolve_device(device):
@@ -26,8 +28,47 @@ def _resolve_device(device):
     return dev
 
 
+def _gate_mode(activation: str) -> int:
+    mode = _GATE_ACTIVATION_MODES.get(activation)
+    if mode is None:
+        raise ValueError(f"GaudiRT RMSNormGated does not support activation={activation!r}")
+    return mode
+
+
+def _gaudirt_fused_qkvzba_split_reshape_cat(
+    mixed_qkvz: torch.Tensor,
+    mixed_ba: torch.Tensor,
+    num_heads_qk: int,
+    num_heads_v: int,
+    head_qk: int,
+    head_v: int,
+):
+    if num_heads_v % num_heads_qk != 0:
+        raise ValueError(
+            f"GaudiRT GDN: num_heads_v={num_heads_v} must be divisible by num_heads_qk={num_heads_qk}"
+        )
+    v_per_qk = num_heads_v // num_heads_qk
+    rows = mixed_qkvz.shape[0]
+    qkvz = mixed_qkvz.reshape(rows, num_heads_qk, 2 * head_qk + 2 * v_per_qk * head_v)
+    q, k, v_grp, z_grp = torch.split(
+        qkvz, [head_qk, head_qk, v_per_qk * head_v, v_per_qk * head_v], dim=-1
+    )
+    mixed_qkv = torch.cat(
+        [
+            q.reshape(rows, num_heads_qk * head_qk),
+            k.reshape(rows, num_heads_qk * head_qk),
+            v_grp.reshape(rows, num_heads_v * head_v),
+        ],
+        dim=-1,
+    )
+    z = z_grp.reshape(rows, num_heads_v, head_v)
+    ba = mixed_ba.reshape(rows, num_heads_qk, 2 * v_per_qk)
+    b_grp, a_grp = torch.split(ba, [v_per_qk, v_per_qk], dim=-1)
+    return mixed_qkv, z, b_grp.reshape(rows, num_heads_v), a_grp.reshape(rows, num_heads_v)
+
+
 class GaudiRTFusedRMSNormGated(nn.Module):
-    """OOT replacement for FLA FusedRMSNormGated backed by FlashInferGaudi."""
+    """OOT replacement for FLA FusedRMSNormGated backed by gaudirt::rms_norm_gated."""
 
     def __init__(
         self,
@@ -41,12 +82,11 @@ class GaudiRTFusedRMSNormGated(nn.Module):
         super().__init__()
         if not elementwise_affine:
             raise ValueError("GaudiRT FusedRMSNormGated requires elementwise_affine=True")
-        if activation not in ("silu", "swish", "sigmoid"):
-            raise ValueError(f"GaudiRT FusedRMSNormGated does not support activation={activation!r}")
         self.hidden_size = hidden_size
         self.elementwise_affine = True
         self.eps = float(eps)
         self.activation = activation
+        self._gaudirt_gate_mode = _gate_mode(activation)
         self.weight = nn.Parameter(torch.ones(hidden_size, device=_resolve_device(device), dtype=dtype))
         self.register_parameter("bias", None)
 
@@ -61,13 +101,13 @@ class GaudiRTFusedRMSNormGated(nn.Module):
         del residual_in_fp32
         if residual is not None or prenorm:
             raise ValueError("GaudiRT FusedRMSNormGated does not support residual or prenorm")
-        return _fi_rmsnorm_gated(
-            x, g, self.weight, eps=self.eps, activation=self.activation, norm_before_gate=True
+        return torch.ops.gaudirt.rms_norm_gated(
+            x, g, self.weight, float(self.eps), int(self._gaudirt_gate_mode), 1
         )
 
 
 class GaudiRTRMSNormGated(nn.Module):
-    """OOT replacement for FLA layernorm_gated.RMSNorm backed by FlashInferGaudi."""
+    """OOT replacement for FLA layernorm_gated.RMSNorm backed by gaudirt::rms_norm_gated."""
 
     def __init__(
         self,
@@ -84,10 +124,9 @@ class GaudiRTRMSNormGated(nn.Module):
             raise ValueError(
                 f"GaudiRT RMSNormGated does not support grouped normalization (group_size={group_size})"
             )
-        if activation not in ("silu", "swish", "sigmoid"):
-            raise ValueError(f"GaudiRT RMSNormGated does not support activation={activation!r}")
         self.eps = float(eps)
         self.activation = activation
+        self._gaudirt_gate_mode = _gate_mode(activation)
         self.group_size = group_size
         self.norm_before_gate = bool(norm_before_gate)
         self.weight = nn.Parameter(torch.ones(hidden_size, device=_resolve_device(device), dtype=dtype))
@@ -100,13 +139,13 @@ class GaudiRTRMSNormGated(nn.Module):
     def forward(self, x: torch.Tensor, z: torch.Tensor | None = None) -> torch.Tensor:
         if z is None:
             raise ValueError("GaudiRT RMSNormGated requires a non-None gating tensor")
-        return _fi_rmsnorm_gated(
+        return torch.ops.gaudirt.rms_norm_gated(
             x,
             z,
             self.weight,
-            eps=self.eps,
-            activation=self.activation,
-            norm_before_gate=self.norm_before_gate,
+            float(self.eps),
+            int(self._gaudirt_gate_mode),
+            1 if self.norm_before_gate else 0,
         )
 
 

@@ -1,9 +1,8 @@
-"""Paged attention backend delegating plan/run cleanly to FlashInferGaudi."""
+"""Paged attention using SGLang's real request and KV pools directly on GaudiRT."""
 
 import weakref
 
 import torch
-from flashinfer_gaudi.paged import PagedAttentionPlan
 
 from sglang.srt.layers.attention.base_attn_backend import AttentionBackend
 from sglang.srt.layers.radix_attention import AttentionType
@@ -43,35 +42,20 @@ class GaudiRTPagedAttnBackend(AttentionBackend):
         self.vocabulary = model_runner.model_config.vocab_size
         if not isinstance(self.vocabulary, int) or self.vocabulary <= 0:
             raise ValueError("GaudiRT attention requires a positive model vocabulary")
-        self.plan = PagedAttentionPlan(self.query_heads, pool.head_num, pool.head_dim, self.vocabulary)
+        self.metadata = None
         self.forward_batch = None
+        self.positions = None
+        self.rotary_positions = None
+        self.rotary_header = None
+        self.rotary_context = None
+        self.row_locations = None
+        self.row_requests = None
+        self.attention_plan = None
         self.swa_window = _inclusive_sliding_window(getattr(model_runner, "sliding_window_size", None))
+        self.swa_attention_plan = None
         self._swa_windows = None
-
-    # Compatibility properties forwarding to canonical FlashInferGaudi plan state
-    @property
-    def metadata(self):
-        return self.plan.metadata
-
-    @property
-    def positions(self):
-        return self.plan.positions
-
-    @property
-    def last_token_indices(self):
-        return self.plan.last_token_indices
-
-    @property
-    def rotary_positions(self):
-        return self.plan.rotary_positions
-
-    @property
-    def rotary_header(self):
-        return self.plan.rotary_header
-
-    @property
-    def rotary_context(self):
-        return self.plan.rotary_context
+        self.swa_attention_plans = {}
+        self.last_token_indices = None
 
     def _ensure_swa_windows(self):
         if self._swa_windows is not None:
@@ -91,7 +75,12 @@ class GaudiRTPagedAttnBackend(AttentionBackend):
         return self._swa_windows
 
     def init_forward_metadata(self, forward_batch):
-        self.forward_batch = None
+        self.metadata = self.forward_batch = self.positions = None
+        self.rotary_positions = self.rotary_header = self.rotary_context = None
+        self.row_locations = self.row_requests = self.attention_plan = None
+        self.swa_attention_plan = None
+        self.swa_attention_plans = {}
+        self.last_token_indices = None
         if forward_batch.forward_mode in (ForwardMode.EXTEND, ForwardMode.MIXED, ForwardMode.SPLIT_PREFILL):
             prefixes = forward_batch.extend_prefix_lens_cpu
             lengths = forward_batch.extend_seq_lens_cpu
@@ -116,38 +105,67 @@ class GaudiRTPagedAttnBackend(AttentionBackend):
                 f"GaudiRT attention does not support forward mode {forward_batch.forward_mode}"
             )
         pool = self.kv_backing_pool
-        use_fused = (
-            forward_batch.forward_mode == ForwardMode.DECODE
-            or forward_batch.positions.device.type == "cpu"
-        )
-        self.plan.plan_scheduler(
-            out_cache_loc=forward_batch.out_cache_loc,
-            req_pool_indices=forward_batch.req_pool_indices,
-            positions=forward_batch.positions,
-            req_to_token=self.req_to_token_pool.req_to_token,
-            prefixes=prefixes,
-            lengths=lengths,
-            kv_slots=pool.get_key_buffer(pool.start_layer).size(0),
-            input_ids=forward_batch.input_ids,
-            use_fused=use_fused,
-            swa_windows=self._ensure_swa_windows(),
-        )
+        has_tokens = forward_batch.input_ids is not None
+        token_arg = forward_batch.input_ids if has_tokens else None
+        vocab_arg = self.vocabulary if has_tokens else 0
+        arguments = (forward_batch.out_cache_loc, forward_batch.req_pool_indices, forward_batch.positions,
+                     self.req_to_token_pool.req_to_token, prefixes, lengths,
+                     pool.get_key_buffer(pool.start_layer).size(0), token_arg, vocab_arg)
+        use_fused = (forward_batch.forward_mode == ForwardMode.DECODE or
+                     forward_batch.positions.device.type == "cpu")
         if use_fused:
-            forward_batch.positions = self.plan.positions
-        if self.plan.tokens is not None:
-            forward_batch.input_ids = self.plan.tokens
+            self.metadata = torch.classes.gaudirt.PagedMetadata._from_scheduler_fused(
+                *arguments, self.query_heads, pool.head_num, pool.head_dim
+            )
+            forward_batch.positions = self.metadata.model_positions()
+        else:
+            self.metadata = torch.classes.gaudirt.PagedMetadata._from_scheduler(*arguments)
+        if has_tokens:
+            (tokens, self.last_token_indices, self.rotary_positions, self.rotary_header,
+             self.row_locations, self.row_requests, self.attention_plan, self.rotary_context) = \
+                self.metadata.forward_tensors(self.query_heads, pool.head_num, pool.head_dim)
+            tokens._gaudirt_validated_vocab = self.vocabulary
+            self.last_token_indices._gaudirt_validated_rows = tokens.numel()
+            forward_batch.input_ids = tokens
+        else:
+            self.last_token_indices = self.metadata.last_token_indices()
+            self.rotary_positions = self.metadata.rotary_positions()
+            self.rotary_header = self.metadata.rotary_header()
+            self.row_locations = self.metadata.row_locations()
+            self.row_requests = self.metadata.row_requests()
+            self.attention_plan = self.metadata.attention_plan(self.query_heads, pool.head_num, pool.head_dim)
+            self.rotary_context = self.metadata.context()
+            self.last_token_indices._gaudirt_validated_rows = self.metadata.rows()
+        swa_windows = self._ensure_swa_windows()
+        if swa_windows and hasattr(self.metadata, "attention_plan_for"):
+            for w in swa_windows:
+                self.swa_attention_plans[w] = self.metadata.attention_plan_for(
+                    self.query_heads, pool.head_num, pool.head_dim, w
+                )
+            self.swa_attention_plan = self.swa_attention_plans.get(
+                self.swa_window, next(iter(self.swa_attention_plans.values()), None)
+            )
         self.forward_batch = forward_batch
+        self.positions = forward_batch.positions
 
     def mark_capture_inputs(self):
-        """Declare symbolic metadata dims when the model graph is captured."""
-        self.plan.mark_capture_inputs()
-        if self.forward_batch is not None:
-            mrope_pos = getattr(self.forward_batch, "mrope_positions", None)
-            if isinstance(mrope_pos, torch.Tensor) and mrope_pos.ndim == 2:
-                torch._dynamo.mark_dynamic(mrope_pos, 1)
+        """Declare symbolic metadata only when the model graph is captured."""
+        torch._dynamo.mark_dynamic(self.last_token_indices, 0)
+        if self.forward_batch.input_ids is not None:
+            torch._dynamo.mark_dynamic(self.forward_batch.input_ids, 0)
+        torch._dynamo.mark_dynamic(self.attention_plan, 0)
+        for plan in self.swa_attention_plans.values():
+            torch._dynamo.mark_dynamic(plan, 0)
+        for tensor in (self.rotary_positions, self.row_locations, self.row_requests):
+            torch._dynamo.mark_dynamic(tensor, 0)
+        if self.rotary_header is not None:
+            torch._dynamo.mark_static(self.rotary_header, 0)
+        mrope_pos = getattr(self.forward_batch, "mrope_positions", None)
+        if isinstance(mrope_pos, torch.Tensor) and mrope_pos.ndim == 2:
+            torch._dynamo.mark_dynamic(mrope_pos, 1)
 
     def _forward(self, q, k, v, layer, forward_batch, save_kv_cache, kwargs):
-        if not self.plan.is_initialized or forward_batch is not self.forward_batch:
+        if self.metadata is None or forward_batch is not self.forward_batch:
             raise RuntimeError("GaudiRT attention metadata is not initialized for this batch")
         if not save_kv_cache or kwargs or k is None or v is None:
             raise ValueError("GaudiRT attention requires Q/K/V and KV writes")
@@ -155,15 +173,27 @@ class GaudiRTPagedAttnBackend(AttentionBackend):
                 layer.qk_head_dim != layer.v_head_dim or layer.k_scale is not None or
                 layer.v_scale is not None):
             raise ValueError("GaudiRT attention supports unquantized causal decoder attention only")
-        return self.plan.run(
-            q,
-            k,
-            v,
+        softcap = float(layer.logit_cap or 0.0)
+        sliding_window = _inclusive_sliding_window(layer.sliding_window_size)
+        plan = self.attention_plan
+        if sliding_window > 0:
+            if sliding_window in self.swa_attention_plans:
+                plan = self.swa_attention_plans[sliding_window]
+            elif self.swa_attention_plan is not None and self.swa_window == sliding_window:
+                plan = self.swa_attention_plan
+            elif hasattr(self.metadata, "attention_plan_for"):
+                plan = self.metadata.attention_plan_for(
+                    self.query_heads, self.kv_backing_pool.head_num, layer.qk_head_dim, sliding_window
+                )
+        rows = q.shape[0]
+        return torch.ops.gaudirt._paged_attn_validated.default(
+            q if q.ndim == 2 else q.reshape(rows, -1),
+            k if k.ndim == 2 else k.reshape(rows, -1),
+            v if v.ndim == 2 else v.reshape(rows, -1),
             self.token_to_kv_pool.get_key_buffer(layer.layer_id),
             self.token_to_kv_pool.get_value_buffer(layer.layer_id),
-            scale=layer.scaling,
-            softcap=float(layer.logit_cap or 0.0),
-            sliding_window=_inclusive_sliding_window(layer.sliding_window_size),
+            self.row_locations, self.row_requests, self.rotary_positions, plan,
+            self.rotary_header, layer.qk_head_dim, layer.scaling, softcap, sliding_window,
         )
 
     def forward_extend(self, q, k, v, layer, forward_batch, save_kv_cache=True, **kwargs):

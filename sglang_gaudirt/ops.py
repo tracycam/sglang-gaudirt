@@ -1,10 +1,7 @@
-"""SGLang operator dispatch into FlashInferGaudi (backed orthogonally by GaudiRT)."""
+"""SGLang operator dispatch into GaudiRT device primitives."""
 
+import gaudirt
 import torch
-from flashinfer_gaudi import moe as fi_moe
-from flashinfer_gaudi import norm as fi_norm
-from flashinfer_gaudi import rope as fi_rope
-from flashinfer_gaudi import sampling as fi_sampling
 
 
 def rms_norm(self, x, residual=None, post_residual_addition=None):
@@ -12,29 +9,33 @@ def rms_norm(self, x, residual=None, post_residual_addition=None):
             self.cast_x_before_out_mul or self.fp32_residual or self.override_orig_dtype is not None or
             not self.has_weight):
         raise ValueError("GaudiRT RMSNorm does not support these options")
+    weight = self.weight if self.weight.dtype == x.dtype else self.weight.to(x.dtype)
     if residual is None:
-        return fi_norm.rmsnorm(x, self.weight, self.variance_epsilon)
-    return fi_norm.fused_add_rmsnorm(x, residual, self.weight, self.variance_epsilon)
+        return torch.ops.gaudirt.rms_norm.default(x, weight, self.variance_epsilon)
+    return torch.ops.gaudirt.fused_add_rms_norm.default(x, residual, weight, self.variance_epsilon)
 
 
 def gemma_rms_norm(self, x, residual=None, post_residual_addition=None):
     if getattr(self, "variance_size_override", None) is not None or not getattr(self, "has_weight", True):
         raise ValueError("GaudiRT GemmaRMSNorm does not support these options")
+    weight = self.weight if self.weight.dtype == x.dtype else self.weight.to(x.dtype)
     if residual is None:
         if post_residual_addition is not None:
             raise ValueError("GaudiRT GemmaRMSNorm requires residual when post_residual_addition is set")
-        return fi_norm.gemma_rmsnorm(x, self.weight, self.variance_epsilon)
+        return torch.ops.gaudirt.rms_norm.default(x, weight, self.variance_epsilon, 1.0)
     if post_residual_addition is not None:
         residual = residual + post_residual_addition
-    return fi_norm.gemma_fused_add_rmsnorm(x, residual, self.weight, self.variance_epsilon)
+    return torch.ops.gaudirt.fused_add_rms_norm.default(x, residual, weight, self.variance_epsilon, 1.0)
 
 
 def silu_and_mul(self, x):
-    return fi_moe.silu_and_mul(x)
+    return torch.ops.gaudirt.silu_and_mul.default(x)
 
 
 def gelu_and_mul(self, x):
-    return fi_moe.gelu_and_mul(x, self.approximate)
+    if self.approximate not in ("none", "tanh"):
+        raise ValueError(f"GaudiRT GeluAndMul only supports 'none' or 'tanh', got {self.approximate!r}")
+    return torch.ops.gaudirt.gelu_and_mul.default(x, self.approximate)
 
 
 def rotary_embedding(self, positions, query, key, offsets=None, fused_set_kv_buffer_arg=None):
@@ -48,16 +49,14 @@ def rotary_embedding(self, positions, query, key, offsets=None, fused_set_kv_buf
     except Exception:
         backend = None
     self._match_cos_sin_cache_dtype(query)
-    plan = getattr(backend, "plan", None) if backend is not None else None
-    return fi_rope.apply_rope_with_cos_sin_cache(
-        positions,
-        query,
-        key,
-        self.head_size,
-        self.cos_sin_cache,
-        is_neox=self.is_neox_style,
-        rotary_dim=self.rotary_dim,
-        plan=plan,
+    if (backend is not None and getattr(backend, "metadata", None) is not None and
+            positions is getattr(backend, "positions", None)):
+        return torch.ops.gaudirt._rotary_embedding_validated.default(
+            query, key, self.cos_sin_cache, backend.rotary_positions, backend.rotary_header,
+            backend.rotary_context, self.head_size, self.rotary_dim, self.is_neox_style,
+        )
+    return torch.ops.gaudirt.rotary_embedding_positions.default(
+        query, key, self.cos_sin_cache, positions, self.head_size, self.rotary_dim, self.is_neox_style,
     )
 
 
@@ -291,7 +290,7 @@ def register_ops():
                 self.max_position_embeddings = max(orig_max, int(needed_max_pos) + 1)
             new_cache = new_cache.to(device=dev).contiguous()
             if dtype == torch.bfloat16 and new_cache.ndim == 2:
-                new_cache = fi_rope.reserve_rotary_cache(new_cache)
+                new_cache = gaudirt._reserve_rotary_cache(new_cache)
             self.register_buffer("cos_sin_cache", new_cache, persistent=False)
 
         _gaudirt_ensure_cos_sin_cache_length._gaudirt_oot = True
