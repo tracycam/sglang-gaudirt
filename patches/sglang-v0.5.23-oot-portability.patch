@@ -13,6 +13,179 @@
      if gate.ndim == 3 and attn_output.ndim == 2:
          # Strided gate path: gate is 3D (num_tokens, num_heads, head_dim)
          num_tokens, num_heads, head_dim = gate.shape
+--- a/python/sglang/kernels/ops/layernorm/mhc.py
++++ b/python/sglang/kernels/ops/layernorm/mhc.py
+@@ -18,10 +18,11 @@
+ from sglang.srt.layers.dp_attention import is_allocation_symmetric
+ from sglang.srt.layers.utils.common import strict_contiguous
+ from sglang.srt.runtime_context import get_parallel, get_platform
+-from sglang.srt.utils import is_gfx95_supported, is_hip
++from sglang.srt.utils import is_cuda, is_gfx95_supported, is_hip
+ from sglang.srt.utils.common import is_gfx1250_supported
+ 
+ _is_hip = is_hip()
++_is_cuda = is_cuda()
+ if _is_hip:
+     from sglang.kernels.ops.layernorm.mhc_boundary_hip import (
+         hc_mix_reduce_sinkhorn_vec,
+@@ -225,11 +226,11 @@
+ 
+ 
+ def _use_tilelang_mhc_pre() -> bool:
+-    return envs.SGLANG_OPT_USE_TILELANG_MHC_PRE.get() and not is_hip()
++    return _is_cuda and envs.SGLANG_OPT_USE_TILELANG_MHC_PRE.get()
+ 
+ 
+ def _use_tilelang_mhc_post() -> bool:
+-    return envs.SGLANG_OPT_USE_TILELANG_MHC_POST.get() and not is_hip()
++    return _is_cuda and envs.SGLANG_OPT_USE_TILELANG_MHC_POST.get()
+ 
+ 
+ FP8 = "float8_e4m3"
+@@ -2037,6 +2038,16 @@
+     return mhc_post(x, residual, post_layer_mix, comb_res_mix)
+ 
+ 
++_OOT_MHC_PRE = None
++_OOT_MHC_POST = None
++
++
++def register_oot_mhc(pre_fn, post_fn) -> None:
++    global _OOT_MHC_PRE, _OOT_MHC_POST
++    _OOT_MHC_PRE = pre_fn
++    _OOT_MHC_POST = post_fn
++
++
+ def hc_pre(
+     x: torch.Tensor,
+     hc_fn: torch.Tensor,
+@@ -2061,21 +2072,42 @@
+         empty_h_post = torch.zeros((s, hc_mult), device=x.device, dtype=torch.float32)
+         return empty_layer_input, empty_h_res, empty_h_post, False
+ 
++    if _OOT_MHC_PRE is not None:
++        oot_res = _OOT_MHC_PRE(
++            x, hc_fn, hc_scale, hc_base, hc_mult, rms_eps, hc_eps, sinkhorn_iters,
++            post_mult_value, hc_norm_weight, out_norm_weight, out_norm_eps,
++        )
++        if oot_res is not None:
++            return oot_res
+     fn = hc_fn if hc_norm_weight is None else hc_fn * hc_norm_weight
+     residual_3d = x.view(s, hc_mult, hidden_size)
+-    post_mix, comb_mix, layer_input, norm_fused = _mhc_pre_dispatch(
+-        residual=residual_3d,
+-        fn=fn,
+-        hc_scale=hc_scale,
+-        hc_base=hc_base,
+-        rms_eps=rms_eps,
+-        hc_pre_eps=hc_eps,
+-        hc_sinkhorn_eps=hc_eps,
+-        hc_post_mult_value=post_mult_value,
+-        sinkhorn_repeat=sinkhorn_iters,
+-        norm_weight=out_norm_weight,
+-        norm_eps=out_norm_eps,
+-    )
++    if not _use_aiter_mhc() and not _use_tilelang_mhc_pre():
++        post_mix, comb_mix, layer_input = _mhc_pre_torch(
++            residual=residual_3d,
++            fn=fn,
++            hc_scale=hc_scale,
++            hc_base=hc_base,
++            rms_eps=rms_eps,
++            hc_pre_eps=hc_eps,
++            hc_sinkhorn_eps=hc_eps,
++            hc_post_mult_value=post_mult_value,
++            sinkhorn_repeat=sinkhorn_iters,
++        )
++        norm_fused = False
++    else:
++        post_mix, comb_mix, layer_input, norm_fused = _mhc_pre_dispatch(
++            residual=residual_3d,
++            fn=fn,
++            hc_scale=hc_scale,
++            hc_base=hc_base,
++            rms_eps=rms_eps,
++            hc_pre_eps=hc_eps,
++            hc_sinkhorn_eps=hc_eps,
++            hc_post_mult_value=post_mult_value,
++            sinkhorn_repeat=sinkhorn_iters,
++            norm_weight=out_norm_weight,
++            norm_eps=out_norm_eps,
++        )
+     return (
+         layer_input,
+         comb_mix.reshape(s, hc_mult * hc_mult),
+@@ -2094,10 +2126,17 @@
+     s, hidden_size = x.shape
+     if s == 0:
+         return x.new_zeros((s, hc_mult * hidden_size))
++    if _OOT_MHC_POST is not None:
++        oot_out = _OOT_MHC_POST(x, residual, h_post, h_res, hc_mult)
++        if oot_out is not None:
++            return oot_out
+     residual = residual.view(s, hc_mult, hidden_size)
+     h_post = h_post.view(s, hc_mult, 1)
+     h_res = h_res.view(s, hc_mult, hc_mult)
+-    out = _mhc_post_dispatch(x, residual, h_post, h_res)
++    if not _use_aiter_mhc() and not _use_tilelang_mhc_post():
++        out = _mhc_post_torch(x, residual, h_post, h_res)
++    else:
++        out = _mhc_post_dispatch(x, residual, h_post, h_res)
+     return out.view(s, -1)
+ 
+ 
+--- a/python/sglang/srt/arg_groups/model_hook.py
++++ b/python/sglang/srt/arg_groups/model_hook.py
+@@ -299,7 +299,7 @@
+             _validate_dsa_tbo_index_sharing(server_args, hf_config)
+ 
+             if (
+-                not get_platform().is_npu and not get_platform().is_xpu
++                get_platform().is_cuda or get_platform().is_hip
+             ):  # CUDA or ROCm GPU
+                 if cfg.enable_prefill_cp:
+                     # The DSA CP field declarations moved to the override
+@@ -343,7 +343,7 @@
+                 run_post_process_pass(server_args, _dsa_kv_cache_dtype_default)
+                 run_post_process_pass(server_args, _dsa_split_backend_resolution)
+ 
+-            elif get_platform().is_xpu:
++            elif get_platform().is_xpu or not get_platform().is_npu:
+                 run_post_process_pass(server_args, _dsa_kv_cache_dtype_default)
+                 run_post_process_pass(server_args, _dsa_split_backend_resolution)
+                 # Disable fused topk (requires sgl-kernel ops not available on XPU)
+--- a/python/sglang/srt/arg_groups/model_overrides/deepseek_v2.py
++++ b/python/sglang/srt/arg_groups/model_overrides/deepseek_v2.py
+@@ -102,7 +102,7 @@
+         if is_attention_backend_not_set(cfg):
+             overrides["attention_backend"] = "dsa"
+             logger.info("Use dsa attention backend for DeepSeek with DSA.")
+-        if not get_platform().is_npu and not get_platform().is_xpu:  # CUDA or ROCm GPU
++        if get_platform().is_cuda or get_platform().is_hip:  # CUDA or ROCm GPU
+             if cfg.enable_prefill_cp:
+                 logger.warning(
+                     "Context parallel feature is still under experiment. It has only been verified on Hopper platform."
+--- a/python/sglang/srt/arg_groups/overrides.py
++++ b/python/sglang/srt/arg_groups/overrides.py
+@@ -499,7 +499,7 @@
+         return {}
+     if get_platform().is_npu:
+         return {}
+-    if get_platform().is_xpu:
++    if get_platform().is_xpu or not (get_platform().is_cuda or get_platform().is_hip or get_platform().is_npu):
+         if view.kv_cache_dtype == "auto":
+             logger.warning(
+                 "Setting KV cache dtype to bfloat16 for DeepSeek DSA on XPU."
+@@ -626,6 +626,9 @@
+         )
+         return declared
+ 
++    if not (get_platform().is_cuda or get_platform().is_hip):
++        return {}
++
+     import torch
+ 
+     major, _ = torch.cuda.get_device_capability()
 --- a/python/sglang/srt/distributed/device_communicators/triton_symm_mem_ag.py
 +++ b/python/sglang/srt/distributed/device_communicators/triton_symm_mem_ag.py
 @@ -466,7 +466,7 @@
@@ -59,6 +232,17 @@
          elif mamba2_config(runner.model_config) is not None:
              from sglang.srt.configs.lfm2 import Lfm2Config
              from sglang.srt.configs.lfm2_moe import Lfm2MoeConfig
+@@ -545,7 +548,9 @@
+             else:
+                 linear_attn_backend = KDAAttnBackend(runner)
+         elif glm5_next_config(runner.model_config) is not None:
+-            linear_attn_backend = KDAAttnBackend(runner)
++            from sglang.srt.platforms import current_platform
++            _kda_cls = getattr(current_platform, 'get_kda_attn_backend_cls', lambda: None)()
++            linear_attn_backend = (_kda_cls or KDAAttnBackend)(runner)
+         elif hybrid_lightning_config(runner.model_config) is not None:
+             linear_attn_backend = LightningAttentionBackend(runner)
+         else:
 --- a/python/sglang/srt/layers/hyperconnection.py
 +++ b/python/sglang/srt/layers/hyperconnection.py
 @@ -61,6 +61,18 @@
@@ -204,6 +388,26 @@
                  pending.owed, partial=pending.value.clone()
              ).complete()
          else:
+--- a/python/sglang/srt/layers/linear.py
++++ b/python/sglang/srt/layers/linear.py
+@@ -502,7 +502,7 @@
+             weight_loader=(
+                 self.weight_loader_v2
+                 if (
+-                    self.quant_method.__class__.__name__ in WEIGHT_LOADER_V2_SUPPORTED
++                    any(c.__name__ in WEIGHT_LOADER_V2_SUPPORTED for c in type(self.quant_method).__mro__)
+                     or (
+                         self.scheme is not None
+                         and self.scheme.requires_weight_loader_v2
+@@ -1624,7 +1624,7 @@
+             weight_loader=(
+                 self.weight_loader_v2
+                 if (
+-                    self.quant_method.__class__.__name__ in WEIGHT_LOADER_V2_SUPPORTED
++                    any(c.__name__ in WEIGHT_LOADER_V2_SUPPORTED for c in type(self.quant_method).__mro__)
+                     or (
+                         self.scheme is not None
+                         and self.scheme.requires_weight_loader_v2
 --- a/python/sglang/srt/layers/logits_processor.py
 +++ b/python/sglang/srt/layers/logits_processor.py
 @@ -21,6 +21,7 @@
@@ -253,6 +457,22 @@
              self.context[dst] = self.context[src]
  
      def get_cpu_slots(self, indices: torch.Tensor) -> Any:
+--- a/python/sglang/srt/model_executor/pool_configurator.py
++++ b/python/sglang/srt/model_executor/pool_configurator.py
+@@ -356,7 +356,12 @@
+         tp_size = get_parallel().attn_tp_size
+         dcp_size = get_parallel().attn_dcp_size
+ 
+-        if kvc.use_mla_backend:
++        from sglang.srt.platforms import current_platform
++        if kvc.use_mla_backend and getattr(current_platform, 'mla_uses_mha_kv_cache', lambda: False)():
++            n = model_config.get_num_attention_heads(tp_size)
++            qk_dim = model_config.qk_nope_head_dim + model_config.qk_rope_head_dim
++            cell_size = n * (qk_dim + model_config.v_head_dim) * effective_num_layers * kv_size
++        elif kvc.use_mla_backend:
+             if envs.SGLANG_NPU_ENABLE_SPARSE_KV_OFFLOAD.get():
+                 # NPU sparse KV offload uses an index-only device pool.
+                 from sglang.srt.hardware_backend.npu.sparsity_driven_kv_offload.config import (
 --- a/python/sglang/srt/model_loader/weight_utils.py
 +++ b/python/sglang/srt/model_loader/weight_utils.py
 @@ -1761,6 +1761,11 @@
@@ -267,6 +487,63 @@
              generator = torch.Generator(device=param.data.device)
              generator.manual_seed(seed)
              # Tensor subclasses such as MXFP8 wrappers expose a low-bit raw
+--- a/python/sglang/srt/models/deepseek_common/amd/deepseek_v4_fused_mhc.py
++++ b/python/sglang/srt/models/deepseek_common/amd/deepseek_v4_fused_mhc.py
+@@ -17,12 +17,13 @@
+     get_parallel,
+     get_platform,
+ )
+-from sglang.srt.utils import get_bool_env_var, is_gfx95_supported, is_hip
++from sglang.srt.utils import get_bool_env_var, is_cuda, is_gfx95_supported, is_hip
+ from sglang.srt.utils.common import is_gfx1250_supported
+ 
+ logger = logging.getLogger(__name__)
+ 
+ _is_hip = is_hip()
++_is_cuda = is_cuda()
+ _is_gfx95_supported = is_gfx95_supported()
+ _is_gfx1250_supported = is_gfx1250_supported()
+ 
+@@ -68,6 +69,8 @@
+ 
+ 
+ def _is_fused_mhc_post_pre_enabled() -> bool:
++    if not (_is_cuda or _is_hip):
++        return False
+     # gfx1250: TileLang doesn't compile; the fused cross-layer path routes
+     # entirely through the Triton mhc_post_pre (try_fused_hc_post_pre).
+     # Gate only on SGLANG_OPT_FUSE_MHC_POST_PRE; TileLang switches don't apply.
+--- a/python/sglang/srt/models/deepseek_v2.py
++++ b/python/sglang/srt/models/deepseek_v2.py
+@@ -484,6 +484,10 @@
+                     bias=0,
+                     interleaved=False,
+                 )
++            elif not _is_cuda:
++                gate, up = gate_up.chunk(2, dim=-1)
++                lim = float(self.swiglu_limit)
++                x = F.silu(gate.clamp(max=lim)) * up.clamp(min=-lim, max=lim)
+             else:
+                 M, N = gate_up.shape
+                 x = gate_up.new_empty((M, N // 2))
+@@ -1233,7 +1237,7 @@
+         if (
+             not _is_cuda
+             and not _is_musa
+-            and not (_use_aiter and self.routed_scaling_factor_fused_in_topk)
++            and not self.routed_scaling_factor_fused_in_topk
+             or isinstance(self.experts.quant_method, KTEPWrapperMethod)
+         ):
+             final_hidden_states *= self.routed_scaling_factor
+@@ -1416,7 +1420,7 @@
+             not _is_cuda
+             and not _is_musa
+             and not _is_xpu
+-            and not (_use_aiter and self.routed_scaling_factor_fused_in_topk)
++            and not self.routed_scaling_factor_fused_in_topk
+             or isinstance(self.experts.quant_method, KTEPWrapperMethod)
+         ):
+             final_hidden_states *= self.routed_scaling_factor
 --- a/python/sglang/srt/models/qwen3_5.py
 +++ b/python/sglang/srt/models/qwen3_5.py
 @@ -1052,16 +1052,17 @@
@@ -309,17 +586,6 @@
              k_by_head = self.k_norm(k_by_head)
          q = q_by_head.view(q.shape)
          k = k_by_head.view(k.shape)
---- a/python/sglang/srt/models/qwen4_exp_ple_table.py
-+++ b/python/sglang/srt/models/qwen4_exp_ple_table.py
-@@ -241,7 +241,7 @@
-             f"unknown PLE offload backend {backend!r}; choose from {PLE_OFFLOAD_BACKENDS}"
-         )
-     if backend == "pinned":
--        return torch.empty(tuple(shape), dtype=dtype, device="cpu", pin_memory=True)
-+        return torch.empty(tuple(shape), dtype=dtype, device="cpu", pin_memory=torch.cuda.is_available())
- 
-     numel = 1
-     for d in shape:
 --- a/python/sglang/srt/models/qwen4_exp.py
 +++ b/python/sglang/srt/models/qwen4_exp.py
 @@ -9,6 +9,7 @@
@@ -495,3 +761,14 @@
              if (
                  emb.weight.dtype == torch.float8_e4m3fn
                  and loaded_weight.dtype != torch.float8_e4m3fn
+--- a/python/sglang/srt/models/qwen4_exp_ple_table.py
++++ b/python/sglang/srt/models/qwen4_exp_ple_table.py
+@@ -241,7 +241,7 @@
+             f"unknown PLE offload backend {backend!r}; choose from {PLE_OFFLOAD_BACKENDS}"
+         )
+     if backend == "pinned":
+-        return torch.empty(tuple(shape), dtype=dtype, device="cpu", pin_memory=True)
++        return torch.empty(tuple(shape), dtype=dtype, device="cpu", pin_memory=torch.cuda.is_available())
+ 
+     numel = 1
+     for d in shape:

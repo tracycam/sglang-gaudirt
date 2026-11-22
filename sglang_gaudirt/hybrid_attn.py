@@ -8,6 +8,7 @@ from torch import nn
 
 _HYBRID_ATTN_REGISTERED = False
 _GDN_BACKEND_CLS = None
+_KDA_BACKEND_CLS = None
 _GDN_BACKEND_INSTALLED = False
 
 _GATE_ACTIVATION_MODES = {
@@ -101,6 +102,11 @@ class GaudiRTFusedRMSNormGated(nn.Module):
         del residual_in_fp32
         if residual is not None or prenorm:
             raise ValueError("GaudiRT FusedRMSNormGated does not support residual or prenorm")
+        if x.ndim == g.ndim + 1 and x.shape[0] == 1 and x.shape[1:] == g.shape:
+            out = torch.ops.gaudirt.rms_norm_gated(
+                x.squeeze(0), g, self.weight, float(self.eps), int(self._gaudirt_gate_mode), 1
+            )
+            return out.unsqueeze(0)
         return torch.ops.gaudirt.rms_norm_gated(
             x, g, self.weight, float(self.eps), int(self._gaudirt_gate_mode), 1
         )
@@ -285,15 +291,17 @@ def _prepare_gdn_layer_weights(layer) -> None:
         or getattr(layer, "_gaudirt_a_log_f32", None) is None
         or getattr(layer, "_gaudirt_dt_bias_f32", None) is None
     ):
+        hv = int(layer.num_v_heads)
+        hk = int(layer.head_k_dim)
         layer._gaudirt_conv_weight_t = gaudirt.mark_static(
             src_w.detach().transpose(0, 1).to(dtype=torch.float32).contiguous()
         )
         layer._gaudirt_a_log_f32 = gaudirt.mark_static(
-            layer.A_log.detach().to(dtype=torch.float32).contiguous()
+            layer.A_log.detach().to(dtype=torch.float32).reshape(hv).contiguous()
         )
-        layer._gaudirt_dt_bias_f32 = gaudirt.mark_static(
-            layer.dt_bias.detach().to(dtype=torch.float32).contiguous()
-        )
+        dt_raw = layer.dt_bias.detach().to(dtype=torch.float32)
+        dt_shape = (hv, hk) if dt_raw.numel() == hv * hk else (hv,)
+        layer._gaudirt_dt_bias_f32 = gaudirt.mark_static(dt_raw.reshape(dt_shape).contiguous())
         layer._gaudirt_bias_f32 = (
             gaudirt.mark_static(layer.bias.detach().to(dtype=torch.float32).contiguous())
             if layer.bias is not None
@@ -303,8 +311,8 @@ def _prepare_gdn_layer_weights(layer) -> None:
 
 
 def install_gdn_backend():
-    """Lazily define and register GaudiRTGDNAttnBackend after ModelRunner finishes initializing."""
-    global _GDN_BACKEND_CLS, _GDN_BACKEND_INSTALLED
+    """Lazily define and register GaudiRT GDN and KDA backends after ModelRunner initializes."""
+    global _GDN_BACKEND_CLS, _KDA_BACKEND_CLS, _GDN_BACKEND_INSTALLED
     if _GDN_BACKEND_INSTALLED:
         return _GDN_BACKEND_CLS
 
@@ -514,12 +522,102 @@ def install_gdn_backend():
             del forward_batch, kwargs
             return self._forward_gdn(layer, mixed_qkv, a, b, is_decode=False)
 
+    class GaudiRTKDAAttnBackend(GaudiRTGDNAttnBackend):
+        """Kimi Delta Attention backend delegating conv1d + KDA recurrence to GaudiRT native ops."""
+
+        def __init__(self, model_runner):
+            super().__init__(model_runner)
+            # KimiLinearStateShape allocates conv as [num_slots, W-1, D_total]; reinterpret
+            # each contiguous slot in-place as [num_slots, D_total, W-1] for GaudiRT conv1d.
+            for lid, (conv_st, ssm_st) in list(self._layer_caches.items()):
+                if conv_st.ndim == 3 and conv_st.shape[1] < conv_st.shape[2]:
+                    conv_view = gaudirt.mark_static(
+                        conv_st.view(conv_st.shape[0], conv_st.shape[2], conv_st.shape[1])
+                    )
+                    self._layer_caches[lid] = (conv_view, ssm_st)
+
+        def _forward_kda(self, layer, mixed_qkv: torch.Tensor, a: torch.Tensor, b: torch.Tensor, is_decode: bool):
+            lid = int(layer.layer_id)
+            if lid in self._layer_caches:
+                conv_states, ssm_states = self._layer_caches[lid]
+            else:
+                layer_cache = self.req_to_token_pool.mamba2_layer_cache(layer.layer_id)
+                conv_states, ssm_states = layer_cache.conv[0], layer_cache.temporal
+                if conv_states.ndim == 3 and conv_states.shape[1] < conv_states.shape[2]:
+                    conv_states = conv_states.view(
+                        conv_states.shape[0], conv_states.shape[2], conv_states.shape[1]
+                    )
+
+            weight_t = getattr(layer, "_gaudirt_conv_weight_t", None)
+            if weight_t is None:
+                weight_t = layer.conv_weights.transpose(0, 1).to(dtype=torch.float32).contiguous()
+            bias_f32 = getattr(layer, "_gaudirt_bias_f32", layer.bias)
+            hv = int(layer.num_v_heads)
+            hk = int(layer.head_k_dim)
+            a_log_f32 = getattr(layer, "_gaudirt_a_log_f32", None)
+            if a_log_f32 is None:
+                a_log_f32 = layer.A_log.to(dtype=torch.float32).reshape(hv).contiguous()
+            dt_bias_f32 = getattr(layer, "_gaudirt_dt_bias_f32", None)
+            if dt_bias_f32 is None:
+                dt_bias_f32 = layer.dt_bias.to(dtype=torch.float32).reshape(hv, hk).contiguous()
+            apply_silu = layer.activation in ("silu", "swish")
+            qsl = self._dec_qsl if is_decode else self._ext_qsl
+            cidx = self._dec_cidx if is_decode else self._ext_cidx
+            hinit = self._dec_hinit if is_decode else self._ext_hinit
+            t = mixed_qkv.shape[0]
+            if a.ndim == 3:
+                a = a.squeeze(0)
+            if b.ndim == 3:
+                b = b.squeeze(0)
+            a_3d = a.reshape(t, hv, hk)
+            b_2d = b if b.ndim == 2 else b.reshape(t, hv)
+            lower_bound = float(getattr(layer, "lower_bound", None) or 0.0)
+
+            out = torch.ops.gaudirt._gdn_attn_validated(
+                mixed_qkv,
+                conv_states,
+                weight_t,
+                bias_f32,
+                a_3d,
+                b_2d,
+                a_log_f32,
+                dt_bias_f32,
+                qsl,
+                cidx,
+                hinit,
+                ssm_states,
+                int(layer.num_k_heads),
+                hv,
+                hk,
+                int(layer.head_v_dim),
+                bool(apply_silu),
+                int(self.pad_slot_id),
+                bool(is_decode),
+                float(hk**-0.5),
+                lower_bound,
+            )
+            return out.unsqueeze(0)
+
+        def forward_decode(self, layer, forward_batch, mixed_qkv, a, b, **kwargs):
+            del forward_batch, kwargs
+            return self._forward_kda(layer, mixed_qkv, a, b, is_decode=True)
+
+        def forward_extend(self, layer, forward_batch, mixed_qkv, a, b, **kwargs):
+            del forward_batch, kwargs
+            return self._forward_kda(layer, mixed_qkv, a, b, is_decode=False)
+
     gdn_backend_mod.GDNAttnBackend = GaudiRTGDNAttnBackend
     gdn_backend_mod.maybe_set_default_flashinfer_gdn_prefill = lambda model_runner: None
     gdn_backend_mod.flashinfer_gdn_prefill_default = lambda model_runner: None
     _GDN_BACKEND_CLS = GaudiRTGDNAttnBackend
+    _KDA_BACKEND_CLS = GaudiRTKDAAttnBackend
     _GDN_BACKEND_INSTALLED = True
     return _GDN_BACKEND_CLS
+
+
+def get_kda_backend_cls():
+    install_gdn_backend()
+    return _KDA_BACKEND_CLS
 
 
 def prepare_model_hybrid_static_bindings(model: torch.nn.Module) -> None:
@@ -563,6 +661,32 @@ def register_hybrid_attn():
 
     fused_norm_mod.FusedRMSNormGated = GaudiRTFusedRMSNormGated
     ln_gated_mod.RMSNorm = GaudiRTRMSNormGated
+    try:
+        from sglang.kernels.ops.layernorm import mhc as mhc_mod
+    except ImportError:
+        mhc_mod = None
+    if mhc_mod is not None and hasattr(mhc_mod, "register_oot_mhc"):
+        def _gaudirt_hc_pre(
+            x, hc_fn, hc_scale, hc_base, hc_mult, rms_eps, hc_eps, sinkhorn_iters,
+            post_mult_value=2.0, hc_norm_weight=None, out_norm_weight=None, out_norm_eps=None,
+        ):
+            del out_norm_weight, out_norm_eps
+            if x.device.type != "gaudirt" or hc_mult != 4 or (x.shape[-1] % 512) != 0:
+                return None
+            fn = hc_fn if hc_norm_weight is None else hc_fn * hc_norm_weight
+            y, h_res, h_post = torch.ops.gaudirt.mhc_pre(
+                x, fn, hc_scale, hc_base,
+                float(rms_eps), float(hc_eps), float(hc_eps),
+                float(post_mult_value), int(sinkhorn_iters),
+            )
+            return y, h_res, h_post, False
+
+        def _gaudirt_hc_post(x, residual, h_post, h_res, hc_mult):
+            if x.device.type != "gaudirt" or hc_mult != 4 or (x.shape[-1] % 128) != 0:
+                return None
+            return torch.ops.gaudirt.mhc_post(x, residual, h_post, h_res)
+
+        mhc_mod.register_oot_mhc(_gaudirt_hc_pre, _gaudirt_hc_post)
 
     _install_mamba_pool_oot_hooks()
     _HYBRID_ATTN_REGISTERED = True

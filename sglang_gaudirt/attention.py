@@ -7,7 +7,17 @@ import torch
 from sglang.srt.layers.attention.base_attn_backend import AttentionBackend
 from sglang.srt.layers.radix_attention import AttentionType
 from sglang.srt.model_executor.forward_batch_info import ForwardMode
-from .kv_pool import GaudiRTMHATokenToKVPool
+from .kv_pool import (
+    GaudiRTDSAMHATokenToKVPool,
+    GaudiRTMHATokenToKVPool,
+    GaudiRTMLAMHATokenToKVPool,
+)
+
+_GAUDIRT_KV_POOL_TYPES = (
+    GaudiRTMHATokenToKVPool,
+    GaudiRTMLAMHATokenToKVPool,
+    GaudiRTDSAMHATokenToKVPool,
+)
 
 
 def _inclusive_sliding_window(window_size):
@@ -22,7 +32,7 @@ class GaudiRTPagedAttnBackend(AttentionBackend):
         self.req_to_token_pool = model_runner.req_to_token_pool
         self.token_to_kv_pool = model_runner.token_to_kv_pool
         pool = getattr(self.token_to_kv_pool, "full_kv_pool", self.token_to_kv_pool)
-        if not isinstance(pool, GaudiRTMHATokenToKVPool):
+        if not isinstance(pool, _GAUDIRT_KV_POOL_TYPES):
             raise ValueError("GaudiRT attention requires its head-major MHA KV pool")
         self.kv_backing_pool = pool
         if pool.dtype != torch.bfloat16 or pool.v_head_dim != pool.head_dim:
@@ -186,10 +196,15 @@ class GaudiRTPagedAttnBackend(AttentionBackend):
                     self.query_heads, self.kv_backing_pool.head_num, layer.qk_head_dim, sliding_window
                 )
         rows = q.shape[0]
+        def _to_2d(t):
+            if t.ndim == 2:
+                return t
+            return t.contiguous().reshape(rows, -1)
+
         return torch.ops.gaudirt._paged_attn_validated.default(
-            q if q.ndim == 2 else q.reshape(rows, -1),
-            k if k.ndim == 2 else k.reshape(rows, -1),
-            v if v.ndim == 2 else v.reshape(rows, -1),
+            _to_2d(q),
+            _to_2d(k),
+            _to_2d(v),
             self.token_to_kv_pool.get_key_buffer(layer.layer_id),
             self.token_to_kv_pool.get_value_buffer(layer.layer_id),
             self.row_locations, self.row_requests, self.rotary_positions, plan,
@@ -296,3 +311,123 @@ class GaudiRTQSAAttnBackend(GaudiRTPagedAttnBackend):
 
     def forward(self, q, k, v, layer, forward_batch, save_kv_cache=True, **kwargs):
         return self._forward_qsa(q, k, v, layer, forward_batch, save_kv_cache, kwargs)
+
+
+_DSA_INDEXER_OOT_REGISTERED = False
+_MLA_BACKEND_HANDLER_REGISTERED = False
+
+
+def register_dsa_indexer_oot():
+    """Register official OOT forward on DSA Indexer / IndexerKPool for dense seq_len <= index_topk."""
+    global _DSA_INDEXER_OOT_REGISTERED
+    if _DSA_INDEXER_OOT_REGISTERED:
+        return
+    from sglang.srt.layers.attention.dsa.dsa_indexer import Indexer
+    from sglang.srt.layers.attention.dsa.dsa_indexer_kpool import IndexerKPool
+
+    def _dsa_indexer_forward_oot(
+        self,
+        x,
+        q_lora,
+        positions,
+        forward_batch,
+        layer_id,
+        return_indices=True,
+        return_indices_for_mha=False,
+        **kwargs,
+    ):
+        del x, q_lora, positions, forward_batch, layer_id, kwargs
+        if return_indices or return_indices_for_mha:
+            raise NotImplementedError(
+                "GaudiRT DSA Indexer only supports dense MHA path (seq_len <= index_topk, return_indices=False)"
+            )
+        return None
+
+    from sglang.kernels.fused_op import BaseFusedOp
+
+    BaseFusedOp.register_oot_forward(Indexer, _dsa_indexer_forward_oot, "gaudirt")
+    BaseFusedOp.register_oot_forward(IndexerKPool, _dsa_indexer_forward_oot, "gaudirt")
+    _DSA_INDEXER_OOT_REGISTERED = True
+
+
+def register_mla_backend_handler():
+    """Route DeepseekV2AttentionMLA through MHA prepare/core on GaudiRT."""
+    global _MLA_BACKEND_HANDLER_REGISTERED
+    if _MLA_BACKEND_HANDLER_REGISTERED:
+        return
+    try:
+        from sglang.srt.models.deepseek_common.attention_backend_handler import (
+            AttentionBackendRegistry,
+        )
+        from sglang.srt.models.deepseek_common.attention_forward_methods.forward_methods import (
+            AttnForwardMethod,
+        )
+    except ImportError:
+        return
+
+    AttentionBackendRegistry.register("gaudirt", lambda attn, fb: AttnForwardMethod.MHA)
+    _MLA_BACKEND_HANDLER_REGISTERED = True
+
+
+class GaudiRTMLAAttnBackend(GaudiRTPagedAttnBackend):
+    """MLA / DSA-MLA paged attention backend via expanded MHA K/V on GaudiRT."""
+
+    def __init__(self, model_runner):
+        super().__init__(model_runner)
+        model_config = getattr(model_runner, "model_config", None)
+        hf_cfg = getattr(model_config, "hf_text_config", None) or getattr(model_config, "hf_config", None)
+        self.dsa_index_topk = int(getattr(hf_cfg, "index_topk", 0) or 0)
+
+    def init_forward_metadata(self, forward_batch):
+        if self.dsa_index_topk > 0:
+            if forward_batch.forward_mode in (ForwardMode.EXTEND, ForwardMode.MIXED, ForwardMode.SPLIT_PREFILL):
+                prefixes = forward_batch.extend_prefix_lens_cpu
+                lengths = forward_batch.extend_seq_lens_cpu
+                if isinstance(prefixes, torch.Tensor):
+                    prefixes = prefixes.tolist()
+                if isinstance(lengths, torch.Tensor):
+                    lengths = lengths.tolist()
+                max_seq = max((int(p) + int(l) for p, l in zip(prefixes, lengths)), default=0)
+            elif forward_batch.forward_mode == ForwardMode.DECODE:
+                max_seq = max((int(x) for x in forward_batch.seq_lens_cpu.tolist()), default=0)
+            else:
+                max_seq = 0
+            if max_seq > self.dsa_index_topk:
+                raise NotImplementedError(
+                    f"GaudiRT DSA-MLA: sequence length {max_seq} exceeds index_topk={self.dsa_index_topk}; "
+                    "long-context sparse DSA gather is not yet wired"
+                )
+        super().init_forward_metadata(forward_batch)
+
+    def prepare_prefill_qkv(self, q, q_pe, kv_a, k_pe, positions, layer, forward_batch):
+        del forward_batch
+        if layer.qk_rope_head_dim > 0:
+            if layer.rotary_emb is not None:
+                q_pe, k_pe = layer.rotary_emb(positions, q_pe, k_pe)
+            q_nope = q[..., : layer.qk_nope_head_dim]
+            q = torch.cat([q_nope, q_pe], dim=-1)
+        kv = layer.kv_b_proj(kv_a)[0]
+        kv = kv.view(-1, layer.num_local_heads, layer.qk_nope_head_dim + layer.v_head_dim)
+        k_nope, v = kv.split([layer.qk_nope_head_dim, layer.v_head_dim], dim=-1)
+        if layer.qk_rope_head_dim > 0:
+            k_rope = k_pe.expand(-1, layer.num_local_heads, -1)
+            k = torch.cat([k_nope, k_rope], dim=-1)
+        else:
+            k = k_nope
+        return q, k, v
+
+    def _forward_mla(self, q, k, v, layer, forward_batch, save_kv_cache, kwargs):
+        del save_kv_cache
+        key_value_num_tokens = kwargs.pop("key_value_num_tokens", None)
+        if key_value_num_tokens is not None:
+            raise NotImplementedError("GaudiRT MLA-MHA does not support split key_value_num_tokens")
+        return self._forward(q, k, v, layer, forward_batch, True, kwargs)
+
+    def forward_extend(self, q, k, v, layer, forward_batch, save_kv_cache=True, **kwargs):
+        return self._forward_mla(q, k, v, layer, forward_batch, save_kv_cache, kwargs)
+
+    def forward_decode(self, q, k, v, layer, forward_batch, save_kv_cache=True, **kwargs):
+        return self._forward_mla(q, k, v, layer, forward_batch, save_kv_cache, kwargs)
+
+    def forward(self, q, k, v, layer, forward_batch, save_kv_cache=True, **kwargs):
+        return self._forward_mla(q, k, v, layer, forward_batch, save_kv_cache, kwargs)

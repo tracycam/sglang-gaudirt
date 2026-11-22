@@ -8,7 +8,7 @@ from torch.nn import Parameter
 
 from gaudirt.fp8_codec import reencode_e4m3fn_half
 
-from sglang.srt.layers.quantization.fp8 import Fp8Config, Fp8MoEMethod
+from sglang.srt.layers.quantization.fp8 import Fp8Config, Fp8LinearMethod, Fp8MoEMethod
 from sglang.srt.layers.quantization.mxfp4 import Mxfp4Config
 from sglang.srt.layers.quantization.quark.quark import QuarkConfig
 from sglang.srt.layers.quantization.quark.schemes.quark_w4a4_mxfp4 import QuarkW4A4MXFP4
@@ -56,8 +56,9 @@ def _run_gaudirt_fused_moe(
         raise ValueError("GaudiRT FusedMoE requires gated MLP experts (is_gated=True)")
     if cfg.apply_router_weight_on_input:
         raise ValueError("GaudiRT FusedMoE does not support apply_router_weight_on_input")
-    if cfg.gemm1_alpha is not None or cfg.gemm1_clamp_limit is not None or cfg.swiglu_limit is not None:
-        raise ValueError("GaudiRT FusedMoE does not support clamped/alpha SwiGLU limits")
+    if cfg.gemm1_alpha is not None or cfg.gemm1_clamp_limit is not None:
+        raise ValueError("GaudiRT FusedMoE does not support gemm1_alpha or gemm1_clamp_limit")
+    clamp_limit = float(cfg.swiglu_limit) if cfg.swiglu_limit is not None else 0.0
     act_mode = _ACTIVATION_MODES.get(cfg.activation)
     if act_mode is None:
         raise ValueError(f"GaudiRT FusedMoE does not support activation={cfg.activation!r}")
@@ -75,8 +76,12 @@ def _run_gaudirt_fused_moe(
         int(act_mode),
         int(layer.moe_ep_rank),
         int(layer.moe_ep_size),
+        clamp_limit,
     )
-    if cfg.routed_scaling_factor not in (None, 1.0):
+    if (
+        not getattr(layer, "should_fuse_routed_scaling_factor_in_topk", False)
+        and cfg.routed_scaling_factor not in (None, 1.0)
+    ):
         out = out * float(cfg.routed_scaling_factor)
     return StandardCombineInput(hidden_states=out)
 
@@ -109,6 +114,8 @@ def _ensure_unquant_moe_kn_layout(layer: torch.nn.Module) -> None:
 
 class GaudiRTFp8MoEMethod(Fp8MoEMethod):
     """Block-FP8 (128x128) MoE method on GaudiRT with canonical [E, K, N] weights."""
+
+    fuse_routed_scaling_factor_in_topk = True
 
     def create_moe_runner(self, layer: torch.nn.Module, moe_runner_config) -> None:
         del layer
@@ -175,17 +182,51 @@ class GaudiRTFp8MoEMethod(Fp8MoEMethod):
         )
 
 
+class GaudiRTFp8LinearMethod(Fp8LinearMethod):
+    """OOT Block-FP8 (128x128) and channel/tensor FP8 linear method on GaudiRT."""
+
+    def process_weights_after_loading(self, layer: torch.nn.Module) -> None:
+        from .fp8 import prepare_block_weight, prepare_channel_weight
+
+        if self.block_quant:
+            prepare_block_weight(layer, "weight_scale_inv")
+        else:
+            prepare_channel_weight(layer, "weight_scale")
+
+    def apply(
+        self,
+        layer: torch.nn.Module,
+        x: torch.Tensor,
+        bias: torch.Tensor | None = None,
+    ) -> torch.Tensor:
+        from .fp8 import block_fp8_linear, fp8_linear
+
+        if self.block_quant:
+            return block_fp8_linear(
+                x, layer.weight, self.weight_block_size, layer.weight_scale_inv, bias=bias
+            )
+        return fp8_linear(x, layer.weight, layer.weight_scale, bias=bias)
+
+
 class GaudiRTFp8Config(Fp8Config):
-    """OOT Fp8Config dispatching FusedMoE layers to GaudiRTFp8MoEMethod without mutating Fp8MoEMethod."""
+    """OOT Fp8Config dispatching LinearBase and FusedMoE layers to GaudiRT FP8 methods."""
 
     def get_quant_method(self, layer: torch.nn.Module, prefix: str):
+        from sglang.srt.layers.linear import LinearBase
         from sglang.srt.layers.moe.fused_moe_triton import FusedMoE
-        from sglang.srt.layers.quantization.unquant import UnquantizedFusedMoEMethod
+        from sglang.srt.layers.quantization.unquant import (
+            UnquantizedFusedMoEMethod,
+            UnquantizedLinearMethod,
+        )
         from sglang.srt.layers.quantization.utils import is_layer_skipped
         from sglang.srt.layers.radix_attention import RadixAttention
 
         if isinstance(layer, RadixAttention):
             return None
+        if isinstance(layer, LinearBase):
+            if is_layer_skipped(prefix, self.ignored_layers, fused_mapping=self.packed_modules_mapping):
+                return UnquantizedLinearMethod()
+            return GaudiRTFp8LinearMethod(self)
         if isinstance(layer, FusedMoE):
             if is_layer_skipped(prefix, self.ignored_layers, fused_mapping=self.packed_modules_mapping):
                 return UnquantizedFusedMoEMethod(
@@ -251,6 +292,8 @@ class GaudiRTMxfp4LinearMethod(_load_linear_method_base()):
 
 class GaudiRTMxfp4MoEMethod(_load_fused_moe_method_base()):
     """MXFP4 (W4A16 E2M1 + E8M0 group-32) MoE method on GaudiRT."""
+
+    fuse_routed_scaling_factor_in_topk = True
 
     def __init__(self, prefix: str = ""):
         super().__init__()
@@ -680,6 +723,7 @@ def register_moe_and_quant():
         _gaudirt_dispatcher_init._gaudirt_oot = True
         StandardDispatcher.__init__ = _gaudirt_dispatcher_init
 
+    UnquantizedFusedMoEMethod.fuse_routed_scaling_factor_in_topk = True
     MultiPlatformOp.register_oot_forward(TopK, _gaudirt_topk_forward, "gaudirt")
     MultiPlatformOp.register_oot_forward(UnquantizedFusedMoEMethod, _gaudirt_unquant_moe_forward, "gaudirt")
     _MOE_QUANT_REGISTERED = True

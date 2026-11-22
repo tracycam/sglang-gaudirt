@@ -193,6 +193,8 @@ class GaudiRTSRTPlatform(SRTPlatform):
                 if (
                     "linear_conv_kernel_dim" in cfg
                     or "linear_conv_kernel_dim" in text_cfg
+                    or "linear_attn_config" in cfg
+                    or "linear_attn_config" in text_cfg
                     or "linear_attention" in (cfg.get("layer_types") or ())
                     or "linear_attention" in (text_cfg.get("layer_types") or ())
                 ):
@@ -304,6 +306,19 @@ class GaudiRTSRTPlatform(SRTPlatform):
         get_fused_op_backend()
 
         for mod in model.modules():
+            attn_mha = getattr(mod, "attn_mha", None)
+            kv_b_proj = getattr(mod, "kv_b_proj", None)
+            if (
+                attn_mha is not None
+                and kv_b_proj is not None
+                and getattr(attn_mha, "kv_b_proj", None) is None
+            ):
+                attn_mha.kv_b_proj = kv_b_proj
+            moe_quant_once_fn = getattr(mod, "_moe_quant_once_enabled", None)
+            if callable(moe_quant_once_fn):
+                moe_quant_once_fn()
+            if hasattr(mod, "_use_min_latency_fused_a_gemm") and mod._use_min_latency_fused_a_gemm is None:
+                mod._use_min_latency_fused_a_gemm = False
             if LazyValue is not None:
                 for val in vars(mod).values():
                     if isinstance(val, LazyValue):
@@ -442,7 +457,18 @@ class GaudiRTSRTPlatform(SRTPlatform):
             from .kv_pool import GaudiRTMHATokenToKVPool
 
             return GaudiRTMHATokenToKVPool
+        if kind == "mla":
+            from .kv_pool import GaudiRTMLAMHATokenToKVPool
+
+            return GaudiRTMLAMHATokenToKVPool
+        if kind == "dsa":
+            from .kv_pool import GaudiRTDSAMHATokenToKVPool
+
+            return GaudiRTDSAMHATokenToKVPool
         return None
+
+    def mla_uses_mha_kv_cache(self) -> bool:
+        return True
 
     def get_mha_kv_pool_cls(self):
         from .kv_pool import GaudiRTMHATokenToKVPool
@@ -459,6 +485,11 @@ class GaudiRTSRTPlatform(SRTPlatform):
 
         return GaudiRTQSAAttnBackend
 
+    def get_kda_attn_backend_cls(self):
+        from .hybrid_attn import get_kda_backend_cls
+
+        return get_kda_backend_cls()
+
     def init_backend(self):
         if self._registered:
             return
@@ -467,7 +498,13 @@ class GaudiRTSRTPlatform(SRTPlatform):
         from sglang.srt.arg_groups.choices import ATTENTION_BACKEND_CHOICES
         from sglang.srt.layers.attention.attention_registry import register_attention_backend
         from sglang.srt.layers.sampler import register_sampler_backend
-        from .attention import GaudiRTPagedAttnBackend, register_qsa_indexer_oot
+        from .attention import (
+            GaudiRTMLAAttnBackend,
+            GaudiRTPagedAttnBackend,
+            register_dsa_indexer_oot,
+            register_mla_backend_handler,
+            register_qsa_indexer_oot,
+        )
         from .hybrid_attn import install_gdn_backend, register_hybrid_attn
         from .moe import register_moe_and_quant
         from .ops import register_ops
@@ -477,6 +514,8 @@ class GaudiRTSRTPlatform(SRTPlatform):
         @register_attention_backend("gaudirt")
         def _create_gaudirt_attn_backend(runner):
             install_gdn_backend()
+            if getattr(runner, "use_mla_backend", False):
+                return GaudiRTMLAAttnBackend(runner)
             return GaudiRTPagedAttnBackend(runner)
 
         if "gaudirt" not in ATTENTION_BACKEND_CHOICES:
@@ -487,5 +526,7 @@ class GaudiRTSRTPlatform(SRTPlatform):
         register_moe_and_quant()
         register_hybrid_attn()
         register_qsa_indexer_oot()
+        register_dsa_indexer_oot()
+        register_mla_backend_handler()
         register_decode_allocator()
         self._registered = True
