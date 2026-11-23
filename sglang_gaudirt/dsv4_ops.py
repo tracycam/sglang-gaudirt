@@ -297,7 +297,7 @@ class Dsv4EngramState:
                     "GaudiRT DSV4 Engram requires host-RAM shared table "
                     "(SGLANG_ENABLE_DSV41_ENGRAM_HOST_TABLE=1)"
                 )
-            if emb.host_table.layout == "shared":
+            if emb.host_table.layout in ("shared", "mmap"):
                 w_rows = emb.weight[flat_ids]
                 s_rows = emb.scale[flat_ids]
                 vals = (
@@ -358,15 +358,28 @@ def prepare_model_dsv4_static_bindings(model: torch.nn.Module) -> Dsv4EngramStat
                 t = getattr(layer, name, None)
                 if t is not None:
                     gaudirt.mark_static(t)
-        # Pre-populate @cached_property attributes before first Dynamo capture so
-        # the first forward does not mutate layer.__dict__ and force a recompile.
+        # Pre-populate lazy boundaries, cached methods, and @cached_property
+        # attributes before first Dynamo capture so call 1 does not mutate
+        # module __dict__ and force a full-model recompile on call 2.
+        init_boundaries = getattr(layer, "_init_boundaries", None)
+        if callable(init_boundaries):
+            init_boundaries()
         for prop_name in ("_can_fuse_attn_mhc", "_can_fuse_ffn_mhc"):
             if hasattr(type(layer), prop_name):
                 getattr(layer, prop_name)
 
         attn = getattr(layer, "self_attn", None)
-        if attn is not None and hasattr(type(attn), "use_flashinfer_mxfp8_wo_b"):
-            getattr(attn, "use_flashinfer_mxfp8_wo_b")
+        if attn is not None:
+            if hasattr(type(attn), "use_flashinfer_mxfp8_wo_b"):
+                getattr(attn, "use_flashinfer_mxfp8_wo_b")
+            accepts_swizzled = getattr(attn, "accepts_mxfp8_swizzled_input", None)
+            if callable(accepts_swizzled):
+                accepts_swizzled()
+        mlp = getattr(layer, "mlp", None)
+        if mlp is not None:
+            for prop_name in ("_routed_mxfp8_prequant_static_enabled", "mega_gate_supported"):
+                if hasattr(type(mlp), prop_name):
+                    getattr(mlp, prop_name)
         if attn is not None and hasattr(attn, "freqs_cis"):
             dev = attn.attn_sink.device
             device = dev

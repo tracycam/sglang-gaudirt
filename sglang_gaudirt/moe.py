@@ -66,12 +66,18 @@ def _run_gaudirt_fused_moe(
         raise ValueError(f"GaudiRT FusedMoE does not support activation={cfg.activation!r}")
 
     topk_output = dispatch_output.topk_output
+    topk_ids = topk_output.topk_ids
+    dp_state = getattr(layer, "_gaudirt_dp_moe_state", None)
+    if dp_state is not None and dp_state.valid_mask is not None:
+        vm = dp_state.valid_mask
+        if topk_ids.shape[0] == vm.shape[0]:
+            topk_ids = torch.where(vm, topk_ids, -1)
     out = torch.ops.gaudirt._fused_moe_validated(
         dispatch_output.hidden_states,
         w13_w,
         w2_w,
         topk_output.topk_weights,
-        topk_output.topk_ids,
+        topk_ids,
         w13_s,
         w2_s,
         int(quant_mode),
@@ -100,10 +106,22 @@ def _stage_mxfp4_col_exponents(layer: torch.nn.Module, s13_name: str, s2_name: s
 
 def _transpose_moe_param_to_kn(layer: torch.nn.Module, name: str) -> None:
     p = getattr(layer, name)
+    p_bytes = p.numel() * p.element_size()
+    if gaudirt.mem_get_info()[0] < max(p_bytes * 2, 4 * 1024**3):
+        gaudirt.empty_cache()
     kn_dev = torch.ops.gaudirt.transpose_3d_kn(p.detach().contiguous())
-    del p
-    setattr(layer, name, None)
-    setattr(layer, name, Parameter(gaudirt.mark_static(kn_dev), requires_grad=False))
+    if p.is_contiguous():
+        with torch.no_grad():
+            dst = p.detach().view(kn_dev.shape)
+            dst.copy_(kn_dev)
+        del kn_dev
+        gaudirt.synchronize()
+        setattr(layer, name, Parameter(gaudirt.mark_static(dst), requires_grad=False))
+    else:
+        del p
+        setattr(layer, name, None)
+        gaudirt.synchronize()
+        setattr(layer, name, Parameter(gaudirt.mark_static(kn_dev), requires_grad=False))
 
 
 def _ensure_unquant_moe_kn_layout(layer: torch.nn.Module) -> None:
@@ -677,19 +695,85 @@ def _gaudirt_fused_gate_sigmoid_mul_add(
     final_hidden_states.add_(scaled)
 
 
-def prepare_model_moe_static_bindings(model: torch.nn.Module) -> None:
+class DpMoeValidMaskState:
+    """Pre-forward valid-row mask stager for DP MAX_LEN padded MoE batches.
+
+    Masks IDLE and DP-padded rows' router topk_ids to -1 inside the MoE
+    BucketProgram so routed experts only execute real active tokens (e.g.
+    1 active token instead of W tokens during live-1 on DP+EP).
+    """
+
+    def __init__(self) -> None:
+        self.valid_mask: torch.Tensor | None = None
+        self._world_size: int = 0
+        self._device: torch.device | None = None
+        self._all_valid: torch.Tensor | None = None
+        self._live1_masks: list[torch.Tensor] | None = None
+
+    def stage_for_batch(self, input_ids: torch.Tensor, forward_batch) -> None:
+        orig_global = getattr(forward_batch, "original_global_num_tokens_cpu", None)
+        dp_mode = getattr(forward_batch, "dp_padding_mode", None)
+        if (
+            orig_global is None
+            or len(orig_global) <= 1
+            or dp_mode is None
+            or not dp_mode.is_max_len()
+            or input_ids is None
+            or input_ids.ndim < 1
+        ):
+            self.valid_mask = None
+            return
+
+        w = len(orig_global)
+        b_local = int(input_ids.shape[0])
+        total = w * b_local
+        dev = input_ids.device
+        if self._world_size != w or self._device != dev or self._all_valid is None:
+            self._world_size = w
+            self._device = dev
+            max_rows = max(total, w * int(gaudirt.MAX_BUCKET_ROWS))
+            self._all_valid = torch.ones((max_rows, 1), dtype=torch.bool, device=dev)
+            self._live1_masks = [
+                torch.tensor([[i == r] for i in range(w)], dtype=torch.bool, device=dev)
+                for r in range(w)
+            ]
+
+        if all(int(n) >= b_local for n in orig_global):
+            self.valid_mask = self._all_valid[:total]
+            return
+        if b_local == 1:
+            active_ranks = [i for i, n in enumerate(orig_global) if int(n) > 0]
+            if len(active_ranks) == 1:
+                self.valid_mask = self._live1_masks[active_ranks[0]]
+                return
+
+        mask_cpu = torch.zeros((w, b_local), dtype=torch.bool)
+        for r, n in enumerate(orig_global):
+            k = min(max(int(n), 0), b_local)
+            if k > 0:
+                mask_cpu[r, :k] = True
+        self.valid_mask = mask_cpu.reshape(-1, 1).to(device=dev, non_blocking=False)
+
+
+def prepare_model_moe_static_bindings(model: torch.nn.Module) -> DpMoeValidMaskState | None:
     """Eagerly stage canonical [E, K, N] MoE weights and static FP32 router biases before FX capture."""
     from sglang.srt.layers.moe.fused_moe_triton import FusedMoE
     from sglang.srt.layers.moe.topk import TopK
 
+    dp_moe_state = DpMoeValidMaskState()
+    has_moe = False
     for module in model.modules():
-        if isinstance(module, FusedMoE) and not getattr(module, "_gaudirt_moe_kn", False):
-            _ensure_unquant_moe_kn_layout(module)
+        if isinstance(module, FusedMoE):
+            has_moe = True
+            if not getattr(module, "_gaudirt_moe_kn", False):
+                _ensure_unquant_moe_kn_layout(module)
+            module._gaudirt_dp_moe_state = dp_moe_state
         if isinstance(module, TopK) and module.topk_config.correction_bias is not None:
             cb = module.topk_config.correction_bias
             module._gaudirt_cb_f32 = gaudirt.mark_static(
                 cb.detach().to(dtype=torch.float32).contiguous()
             )
+    return dp_moe_state if has_moe else None
 
 
 def register_early_quant():

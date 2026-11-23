@@ -22,6 +22,8 @@ def prepare_dense_block32_weight(layer, scale_name):
             f"GaudiRT FP8 block32: shape mismatch weight={tuple(weight.shape)} scales={tuple(scales.shape)}"
         )
     if scales.dtype in (torch.float8_e8m0fnu, torch.uint8) and weight.device.type == "gaudirt":
+        if gaudirt.mem_get_info()[0] < max(n * k * 4, 4 * 1024**3):
+            gaudirt.empty_cache()
         bf16_w = torch.ops.gaudirt.dequant_fp8_g32_to_bf16(
             weight.detach().contiguous(), scales.detach().contiguous()
         )

@@ -284,7 +284,12 @@ class GaudiRTSRTPlatform(SRTPlatform):
                     if getattr(server_args, "attention_backend", None) in (None, "gaudirt"):
                         server_args.attention_backend = "dsv4"
                     os.environ.setdefault("SGLANG_ENABLE_DSV41_ENGRAM_HOST_TABLE", "1")
-                    os.environ.setdefault("SGLANG_DSV41_ENGRAM_HOST_TABLE_LAYOUT", "shared")
+                    engram_layout = (
+                        "shared"
+                        if getattr(server_args, "load_format", "auto") == "dummy"
+                        else "mmap"
+                    )
+                    os.environ.setdefault("SGLANG_DSV41_ENGRAM_HOST_TABLE_LAYOUT", engram_layout)
         if getattr(server_args, "enable_dp_attention", False):
             server_args.enable_dp_lm_head = True
             os.environ.setdefault("SGLANG_DP_USE_REDUCE_SCATTER", "1")
@@ -327,8 +332,9 @@ class GaudiRTSRTPlatform(SRTPlatform):
         bound_model = getattr(forward, "__self__", None)
         ple_layers = []
         dsv4_engram_state = None
+        dp_moe_state = None
         if isinstance(bound_model, torch.nn.Module):
-            prepare_model_moe_static_bindings(bound_model)
+            dp_moe_state = prepare_model_moe_static_bindings(bound_model)
             prepare_model_hybrid_static_bindings(bound_model)
             ple_layers = prepare_model_ple_static_bindings(bound_model)
             dsv4_engram_state = prepare_model_dsv4_static_bindings(bound_model)
@@ -341,6 +347,8 @@ class GaudiRTSRTPlatform(SRTPlatform):
                 mark_fn = getattr(sub, "mark_capture_inputs", None)
                 if mark_fn is not None:
                     mark_fn()
+            if dp_moe_state is not None and dp_moe_state.valid_mask is not None:
+                torch._dynamo.mark_dynamic(dp_moe_state.valid_mask, 0)
             if active_engram_rows[0] is not None:
                 for t in active_engram_rows[0]:
                     if isinstance(t, torch.Tensor):
@@ -362,6 +370,8 @@ class GaudiRTSRTPlatform(SRTPlatform):
         def _wrapped_forward(input_ids, positions, forward_batch, *args, **kwargs):
             if ple_layers:
                 run_ple_pre_forward(ple_layers, input_ids, forward_batch)
+            if dp_moe_state is not None:
+                dp_moe_state.stage_for_batch(input_ids, forward_batch)
             if dsv4_engram_state is not None:
                 staged = dsv4_engram_state.stage_for_batch(input_ids, forward_batch)
                 forward_batch.engram_staged_rows = staged
@@ -375,9 +385,15 @@ class GaudiRTSRTPlatform(SRTPlatform):
             ):
                 saved.append(("mm_inputs", mm_inputs))
                 forward_batch.mm_inputs = None
-            if not getattr(forward_batch, "return_logprob", False) and not getattr(
-                forward_batch, "is_prefill_only", False
-            ):
+            orig_mode = getattr(forward_batch, "_original_forward_mode", None)
+            if orig_mode is not None and not orig_mode.is_idle():
+                # Inside compiled forward, logits_processor only tests
+                # `_original_forward_mode == ForwardMode.IDLE`; any non-IDLE
+                # value is semantically identical to None, so normalize to avoid
+                # a spurious DP-padded DECODE/EXTEND recompile.
+                saved.append(("_original_forward_mode", orig_mode))
+                forward_batch._original_forward_mode = None
+            if not getattr(forward_batch, "return_logprob", False):
                 for attr in (
                     "extend_seq_lens_cpu",
                     "extend_logprob_start_lens_cpu",
