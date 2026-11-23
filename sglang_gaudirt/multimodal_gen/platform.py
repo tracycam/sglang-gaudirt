@@ -317,6 +317,20 @@ class GaudiRTMultimodalPlatform(Platform):
         return False
 
     @classmethod
+    def prepare_packed_attention_context(
+        cls,
+        *,
+        seq_len: int,
+        sink_ranges: tuple[tuple[int, int], ...] | list[tuple[int, int]] | None,
+        dtype: torch.dtype,
+        device: torch.device,
+    ) -> None:
+        """Pre-populate block-sparse prior bias with conditioning sink ranges."""
+        from .attention import prewarm_sparse_prior
+
+        prewarm_sparse_prior(int(seq_len), dtype, device, sink_ranges=sink_ranges)
+
+    @classmethod
     def apply_rotary_embedding_qk(
         cls,
         q: torch.Tensor,
@@ -622,24 +636,139 @@ def optimize_minimax_h3_pipeline(
                     )
                     c_ref._gaudirt_compiled = True
                     dit.token_refiner.blocks[i] = c_ref
-            if not getattr(dit, "_gaudirt_sparse_prewarm_wrapped", False):
-                from .attention import prewarm_sparse_prior
+        if not getattr(dit, "_gaudirt_sparse_prewarm_wrapped", False):
+            from .attention import prewarm_sparse_prior
 
-                orig_dit_fwd = dit.forward
+            orig_dit_fwd = dit.forward
+            sink_cache: dict[str, Any] = {"key": None, "ranges": ()}
 
-                def _prewarm_dit_fwd(*args, **kwargs):
-                    psp = kwargs.get("packed_seq_params")
-                    if isinstance(psp, dict):
-                        used_len = psp.get("max_seqlen_q")
-                        if used_len is not None:
-                            prewarm_sparse_prior(int(used_len), torch.bfloat16, dev)
-                        host_bounds = psp.get("cu_seqlens_q_host")
-                        if host_bounds and len(host_bounds) >= 2:
-                            prewarm_sparse_prior(int(host_bounds[-1]), torch.bfloat16, dev)
-                    return orig_dit_fwd(*args, **kwargs)
+            def _pos_ids(info: Any) -> torch.Tensor | None:
+                if info is None:
+                    return None
+                ids = (
+                    info.get("position_ids")
+                    if isinstance(info, dict)
+                    else getattr(info, "position_ids", None)
+                )
+                return ids if isinstance(ids, torch.Tensor) else None
 
-                dit.forward = _prewarm_dit_fwd
-                dit._gaudirt_sparse_prewarm_wrapped = True
+            def _psp_get(psp_obj: Any, field: str) -> Any:
+                if psp_obj is None:
+                    return None
+                return (
+                    psp_obj.get(field)
+                    if isinstance(psp_obj, dict)
+                    else getattr(psp_obj, field, None)
+                )
+
+            def _contiguous_runs(ids_1d: torch.Tensor) -> list[tuple[int, int]]:
+                if ids_1d.numel() == 0:
+                    return []
+                vals = ids_1d.detach().cpu().to(torch.long).view(-1)
+                if vals.numel() == 1:
+                    v0 = int(vals[0].item())
+                    return [(v0, v0 + 1)]
+                # Fast path: contiguous increasing sequence (standard T2VA/FL2VA).
+                v0 = int(vals[0].item())
+                v1 = int(vals[-1].item())
+                if v1 - v0 + 1 == int(vals.numel()) and bool(
+                    (vals[1:] == vals[:-1] + 1).all().item()
+                ):
+                    return [(v0, v1 + 1)]
+                sorted_vals = torch.unique(vals, sorted=True).tolist()
+                runs: list[tuple[int, int]] = []
+                run_s = run_e = int(sorted_vals[0])
+                for v in sorted_vals[1:]:
+                    vi = int(v)
+                    if vi == run_e + 1:
+                        run_e = vi
+                    else:
+                        runs.append((run_s, run_e + 1))
+                        run_s = run_e = vi
+                runs.append((run_s, run_e + 1))
+                return runs
+
+            def _resolve_sink_ranges(
+                kw: dict[str, Any], seq_limit: int
+            ) -> tuple[tuple[int, int], ...]:
+                target_img_ids = _pos_ids(kw.get("img_pos_for_infer_output_info"))
+                img_ids = target_img_ids if target_img_ids is not None else _pos_ids(kw.get("img_pos_info"))
+                audio_ids = _pos_ids(kw.get("audio_pos_info"))
+                text_ids = _pos_ids(kw.get("text_pos_info"))
+                raw_tlen = kw.get("refined_prompt_embeds_length")
+                live_tlen: int | None = None
+                if isinstance(raw_tlen, int):
+                    live_tlen = raw_tlen
+                elif isinstance(raw_tlen, torch.Tensor) and raw_tlen.numel() == 1:
+                    live_tlen = int(raw_tlen.item())
+                else:
+                    rpsp = kw.get("refiner_packed_seq_params")
+                    rcu = _psp_get(rpsp, "cu_seqlens_q_host")
+                    if rcu is not None and len(rcu) >= 2:
+                        live_tlen = int(rcu[1])
+                    else:
+                        rcu_t = _psp_get(rpsp, "cu_seqlens_q")
+                        if isinstance(rcu_t, torch.Tensor) and rcu_t.numel() >= 2:
+                            live_tlen = int(rcu_t[1].item())
+                ckey = (
+                    int(seq_limit),
+                    live_tlen,
+                    (img_ids.data_ptr(), int(img_ids.numel())) if img_ids is not None else None,
+                    (audio_ids.data_ptr(), int(audio_ids.numel())) if audio_ids is not None else None,
+                    (text_ids.data_ptr(), int(text_ids.numel())) if text_ids is not None else None,
+                )
+                if sink_cache["key"] == ckey:
+                    return sink_cache["ranges"]
+                ranges: list[tuple[int, int]] = []
+                if text_ids is not None and text_ids.numel() > 0:
+                    t_flat = text_ids.view(-1)
+                    if live_tlen is not None and live_tlen < int(t_flat.numel()):
+                        t_flat = t_flat[:live_tlen]
+                    ranges.extend(_contiguous_runs(t_flat))
+                if audio_ids is not None and audio_ids.numel() > 0:
+                    ranges.extend(_contiguous_runs(audio_ids))
+                if img_ids is not None and img_ids.numel() > 0:
+                    i_flat = img_ids.detach().cpu().view(-1)
+                    v_start = int(i_flat.min().item())
+                    v_end = int(i_flat.max().item()) + 1
+                    if v_start > 0:
+                        ranges.append((0, v_start))
+                    if v_end < seq_limit:
+                        ranges.append((v_end, seq_limit))
+                result = tuple(ranges)
+                sink_cache["key"] = ckey
+                sink_cache["ranges"] = result
+                return result
+
+            def _prewarm_dit_fwd(*args, **kwargs):
+                psp = kwargs.get("packed_seq_params")
+                if psp is not None:
+                    used_len = _psp_get(psp, "max_seqlen_q")
+                    host_bounds = _psp_get(psp, "cu_seqlens_q_host")
+                    active_len = (
+                        int(used_len)
+                        if used_len is not None
+                        else (int(host_bounds[1]) if host_bounds and len(host_bounds) >= 2 else None)
+                    )
+                    sinks = (
+                        _resolve_sink_ranges(kwargs, active_len)
+                        if active_len is not None
+                        else ()
+                    )
+                    if used_len is not None:
+                        prewarm_sparse_prior(
+                            int(used_len), torch.bfloat16, dev, sink_ranges=sinks
+                        )
+                    if host_bounds and len(host_bounds) >= 2:
+                        total_len = int(host_bounds[-1])
+                        if used_len is None or total_len != int(used_len):
+                            prewarm_sparse_prior(
+                                total_len, torch.bfloat16, dev, sink_ranges=sinks
+                            )
+                return orig_dit_fwd(*args, **kwargs)
+
+            dit.forward = _prewarm_dit_fwd
+            dit._gaudirt_sparse_prewarm_wrapped = True
 
     for vae_name in ("video_vae", "audio_vae"):
         vae = pipeline.get_module(vae_name)

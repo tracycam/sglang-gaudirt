@@ -580,6 +580,11 @@ class MiniMaxH3ImageRunner:
 
         # 3. 6-step PDD denoising loop through upstream MiniMaxH3DiTModel blocks + PDD heads
         from sglang.multimodal_gen.runtime.managers.forward_context import set_forward_context
+        from .attention import prewarm_sparse_prior
+
+        prewarm_sparse_prior(
+            used, torch.bfloat16, self.device, sink_ranges=((0, l_txt),)
+        )
 
         pdd_w = self._pdd_heads["video_out.weight"].to(device=self.device, dtype=torch.float32)
         pdd_b = self._pdd_heads["video_out.bias"].to(device=self.device, dtype=torch.float32)

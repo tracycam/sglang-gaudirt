@@ -41,39 +41,140 @@ def _sdpa_fp8_enabled() -> bool:
     )
 
 
-_SHARED_POOLED_ROUTERS: dict[tuple[int, float, int], Any] = {}
 _SHARED_POOLED_PRIORS: dict[tuple[int, int, int, torch.dtype, str], torch.Tensor] = {}
+_SHARED_POOLED_PRIOR_SINKS: dict[
+    tuple[int, int, int, torch.dtype, str], tuple[tuple[int, int], ...]
+] = {}
+_SHARED_POOLED_PRIOR_KSEL: dict[tuple[int, int, int, torch.dtype, str], int] = {}
+_SHARED_POOLED_DENSE_PREFIX: dict[tuple[int, int, int, torch.dtype, str], int] = {}
+
+
+def _normalize_sink_ranges(
+    sink_ranges: tuple[tuple[int, int], ...] | list[tuple[int, int]] | None,
+    seq_len: int,
+) -> tuple[tuple[int, int], ...]:
+    if not sink_ranges:
+        return ()
+    cleaned = sorted(
+        (max(0, int(s)), min(int(seq_len), int(e)))
+        for s, e in sink_ranges
+        if min(int(seq_len), int(e)) > max(0, int(s))
+    )
+    if not cleaned:
+        return ()
+    merged: list[tuple[int, int]] = [cleaned[0]]
+    for s, e in cleaned[1:]:
+        ps, pe = merged[-1]
+        if s <= pe:
+            merged[-1] = (ps, max(pe, e))
+        else:
+            merged.append((s, e))
+    return tuple(merged)
+
+
+def _resolve_dense_prefix_len(
+    seq_len: int,
+    block_size: int,
+    sink_ranges: tuple[tuple[int, int], ...],
+) -> int:
+    """Block-aligned leading conditioning prefix ``[0, dense_prefix)``.
+
+    Non-video conditioning queries (text, keyframe images, audio) run exact
+    dense attention over all KV tokens while video queries run block-sparse
+    attention with all sink KV blocks forced into Top-K.
+    """
+    if not sink_ranges or sink_ranges[0][0] != 0:
+        return 0
+    prefix_end = sink_ranges[0][1]
+    n_prefix_blks = (prefix_end + block_size - 1) // block_size
+    return min(int(seq_len), n_prefix_blks * block_size)
+
+
+def _resolve_min_k_sel(
+    seq_len: int,
+    block_size: int,
+    keep_ratio: float,
+    local_win: int,
+    sink_ranges: tuple[tuple[int, int], ...],
+) -> int:
+    """Return explicit k_sel override (or 0 to use keep_ratio default).
+
+    Guarantees sink conditioning blocks + diagonal + local window are never
+    truncated by Top-K when a short sequence has many conditioning blocks.
+    """
+    if not sink_ranges:
+        return 0
+    from gaudirt.sparse_attn import _sink_block_flags
+
+    n_kv = (int(seq_len) + block_size - 1) // block_size
+    n_sink = sum(_sink_block_flags(int(seq_len), block_size, sink_ranges))
+    default_k = max(1, min(n_kv, int(round(n_kv * keep_ratio))))
+    min_k = min(n_kv, n_sink + max(1, 2 * max(0, int(local_win)) + 1))
+    return min_k if min_k > default_k else 0
 
 
 def prewarm_sparse_prior(
     seq_len: int,
     dtype: torch.dtype,
     device: torch.device,
+    sink_ranges: tuple[tuple[int, int], ...] | list[tuple[int, int]] | None = None,
 ) -> None:
     """Pre-populate the shared PooledKVTopK prior bias outside Dynamo tracing.
 
     Calling this once per request shape eliminates Dynamo graph breaks inside
-    all 50 compiled DiT blocks from step 0 onward.
+    all compiled DiT blocks from step 0 onward, runs leading non-video
+    conditioning queries (text/keyframe/audio) via exact dense SDPA, and
+    preserves all conditioning KV blocks (``sink_ranges``) with ``+1.5e4``
+    prior bias for every video query block. When ``sink_ranges`` changes within
+    the same ``(seq_len, dense_prefix)``, the pre-allocated device prior buffer
+    is updated in-place so compiled blocks keep the exact same tensor identity
+    with zero recompiles.
     """
     mode, keep_ratio, block_size, min_seq, local_win = _sparse_config()
     if mode != "pooled_topk" or seq_len < min_seq or device.type != "gaudirt":
         return
+
     from gaudirt.sparse_attn import PooledKVTopKRouter
 
-    rkey = (block_size, keep_ratio, local_win)
-    router = _SHARED_POOLED_ROUTERS.get(rkey)
-    if router is None:
-        router = PooledKVTopKRouter(
-            block_size=block_size,
-            keep_ratio=keep_ratio,
-            local_window_blocks=local_win,
-        )
-        _SHARED_POOLED_ROUTERS[rkey] = router
-    pkey = (int(seq_len), block_size, local_win, dtype, str(device))
-    if pkey not in _SHARED_POOLED_PRIORS:
-        _SHARED_POOLED_PRIORS[pkey] = router.build_prior_bias(
-            int(seq_len), int(seq_len), dtype, torch.device("cpu")
-        ).to(device)
+    seq_i = int(seq_len)
+    norm_sinks = _normalize_sink_ranges(sink_ranges, seq_i)
+    dense_prefix = _resolve_dense_prefix_len(seq_i, block_size, norm_sinks)
+    k_sel = _resolve_min_k_sel(seq_i, block_size, keep_ratio, local_win, norm_sinks)
+    pkey = (seq_i, block_size, local_win, dtype, str(device))
+    _SHARED_POOLED_PRIOR_KSEL[pkey] = k_sel
+    _SHARED_POOLED_DENSE_PREFIX[pkey] = dense_prefix
+    if dense_prefix >= seq_i:
+        _SHARED_POOLED_PRIOR_SINKS[pkey] = norm_sinks
+        return
+
+    n_prefix_blks = dense_prefix // block_size
+    existing = _SHARED_POOLED_PRIORS.get(pkey)
+    need_rebuild = (
+        existing is None
+        or _SHARED_POOLED_PRIOR_SINKS.get(pkey) != norm_sinks
+        or int(existing.shape[-2]) != ((seq_i - dense_prefix + block_size - 1) // block_size)
+    )
+    if not need_rebuild:
+        return
+
+    router = PooledKVTopKRouter(
+        block_size=block_size,
+        keep_ratio=keep_ratio,
+        num_selected_blocks=k_sel or None,
+        local_window_blocks=local_win,
+        sink_ranges=norm_sinks,
+    )
+    full_prior = router.build_prior_bias(seq_i, seq_i, dtype, torch.device("cpu"))
+    vid_prior = (
+        full_prior[:, n_prefix_blks:, :].contiguous()
+        if n_prefix_blks > 0
+        else full_prior
+    )
+    if existing is not None and tuple(existing.shape) == tuple(vid_prior.shape):
+        existing.copy_(vid_prior)
+    else:
+        _SHARED_POOLED_PRIORS[pkey] = vid_prior.to(device)
+    _SHARED_POOLED_PRIOR_SINKS[pkey] = norm_sinks
 
 
 class GaudiRTSDPABackend(AttentionBackend):
@@ -136,31 +237,50 @@ class GaudiRTSDPAImpl(AttentionImpl):
     @torch._dynamo.disable
     def _build_pooled_prior(
         self,
-        router: Any,
         pkey: tuple[int, int, int, torch.dtype, str],
         seq_len: int,
-        dtype: torch.dtype,
-        device: torch.device,
-    ) -> torch.Tensor:
-        prior = router.build_prior_bias(
-            seq_len, seq_len, dtype, torch.device("cpu")
-        ).to(device)
-        _SHARED_POOLED_PRIORS[pkey] = prior
-        return prior
-
-    def _get_pooled_prior(
-        self,
-        router: Any,
-        seq_len: int,
         block_size: int,
+        keep_ratio: float,
         local_win: int,
         dtype: torch.dtype,
         device: torch.device,
     ) -> torch.Tensor:
+        from gaudirt.sparse_attn import PooledKVTopKRouter
+
+        router = PooledKVTopKRouter(
+            block_size=block_size,
+            keep_ratio=keep_ratio,
+            local_window_blocks=local_win,
+        )
+        prior = router.build_prior_bias(
+            seq_len, seq_len, dtype, torch.device("cpu")
+        ).to(device)
+        _SHARED_POOLED_PRIORS[pkey] = prior
+        _SHARED_POOLED_PRIOR_SINKS[pkey] = ()
+        _SHARED_POOLED_PRIOR_KSEL.setdefault(pkey, 0)
+        return prior
+
+    def _get_pooled_prior(
+        self,
+        seq_len: int,
+        block_size: int,
+        keep_ratio: float,
+        local_win: int,
+        dtype: torch.dtype,
+        device: torch.device,
+    ) -> tuple[torch.Tensor, int, int]:
         pkey = (seq_len, block_size, local_win, dtype, str(device))
+        dense_prefix = _SHARED_POOLED_DENSE_PREFIX.get(pkey, 0)
         if pkey in _SHARED_POOLED_PRIORS:
-            return _SHARED_POOLED_PRIORS[pkey]
-        return self._build_pooled_prior(router, pkey, seq_len, dtype, device)
+            return (
+                _SHARED_POOLED_PRIORS[pkey],
+                _SHARED_POOLED_PRIOR_KSEL.get(pkey, 0),
+                dense_prefix,
+            )
+        prior = self._build_pooled_prior(
+            pkey, seq_len, block_size, keep_ratio, local_win, dtype, device
+        )
+        return prior, _SHARED_POOLED_PRIOR_KSEL.get(pkey, 0), dense_prefix
 
     def _run_dense_4d(
         self,
@@ -204,23 +324,46 @@ class GaudiRTSDPAImpl(AttentionImpl):
         seq_len = int(q_bhsd.shape[-2])
         if not mode or seq_len < min_seq:
             return None
-        from gaudirt.sparse_attn import PooledKVTopKRouter, block_sparse_sdpa
+        from gaudirt.sparse_attn import block_sparse_sdpa, pooled_kv_topk
 
         use_fp8 = _sdpa_fp8_enabled()
         if mode == "pooled_topk":
-            rkey = (block_size, keep_ratio, local_win)
-            router = _SHARED_POOLED_ROUTERS.get(rkey)
-            if router is None:
-                router = PooledKVTopKRouter(
-                    block_size=block_size,
-                    keep_ratio=keep_ratio,
-                    local_window_blocks=local_win,
-                )
-                _SHARED_POOLED_ROUTERS[rkey] = router
-            prior = self._get_pooled_prior(
-                router, seq_len, block_size, local_win, q_bhsd.dtype, q_bhsd.device
+            pkey = (seq_len, block_size, local_win, q_bhsd.dtype, str(q_bhsd.device))
+            if _SHARED_POOLED_DENSE_PREFIX.get(pkey, 0) >= seq_len:
+                return None
+            prior, k_sel, dense_prefix = self._get_pooled_prior(
+                seq_len, block_size, keep_ratio, local_win, q_bhsd.dtype, q_bhsd.device
             )
-            indices = router.select_blocks(q_bhsd, k_bhsd, prior_bias=prior)
+            if dense_prefix > 0:
+                q_prefix = q_bhsd[:, :, :dense_prefix, :]
+                q_vid = q_bhsd[:, :, dense_prefix:, :]
+                out_prefix = self._run_dense_4d(q_prefix, k_bhsd, v_bhsd)
+                indices = pooled_kv_topk(
+                    q_vid,
+                    k_bhsd,
+                    prior_bias=prior,
+                    block_size=block_size,
+                    k_sel=k_sel,
+                    keep_ratio=keep_ratio,
+                )
+                out_vid = block_sparse_sdpa(
+                    q_vid,
+                    k_bhsd,
+                    v_bhsd,
+                    indices,
+                    block_size=block_size,
+                    scale=self.softmax_scale,
+                    use_fp8=use_fp8,
+                )
+                return torch.cat((out_prefix, out_vid), dim=-2)
+            indices = pooled_kv_topk(
+                q_bhsd,
+                k_bhsd,
+                prior_bias=prior,
+                block_size=block_size,
+                k_sel=k_sel,
+                keep_ratio=keep_ratio,
+            )
             return block_sparse_sdpa(
                 q_bhsd,
                 k_bhsd,
