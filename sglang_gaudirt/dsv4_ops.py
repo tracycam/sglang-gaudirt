@@ -106,9 +106,8 @@ def apply_dsv4_rope_tail(
         table, pairs = build_rope_tables_from_freqs_cis(layer.freqs_cis, x.device)
         layer._gaudirt_rope_table = table
         layer._gaudirt_rope_pairs = pairs
-    pos_i32 = positions if positions.dtype == torch.int32 else positions.to(dtype=torch.int32)
     out = torch.ops.gaudirt.rope_tail(
-        x, table, pos_i32, int(layer.qk_rope_head_dim), bool(inverse)
+        x, table, positions, int(layer.qk_rope_head_dim), bool(inverse)
     )
     if quant_fp8_g32:
         out = torch.ops.gaudirt.act_qdq_fp8_g32(out)
@@ -181,19 +180,7 @@ class Dsv4EngramState:
                 for layer in self.engram_layers
             ]
 
-        ids_cpu = input_ids.detach().to(device="cpu", dtype=torch.int64)
-        pos_cpu = forward_batch.positions.detach().to(device="cpu", dtype=torch.int64)
-        req_slots_cpu = forward_batch.req_pool_indices.detach().to(device="cpu", dtype=torch.int64)
         mode = forward_batch.forward_mode
-        bs = int(req_slots_cpu.shape[0])
-        n = int(self.hasher.max_ngram_size)
-
-        from sglang.kernels.ops.embeddings.engram_hash import MODE_DECODE, MODE_EXTEND, MODE_VERIFY
-
-        if self.hasher.history is not None and self.hasher.history.device.type != "cpu":
-            self.hasher.history = self.hasher.history.detach().to(device="cpu").contiguous()
-        history = self.hasher.history
-        hist_via_slots = True
         orig_mode = getattr(forward_batch, "_original_forward_mode", None)
         is_idle = mode.is_idle() or (orig_mode is not None and orig_mode.is_idle())
         if is_idle:
@@ -205,6 +192,27 @@ class Dsv4EngramState:
                 )
                 for layer in self.engram_layers
             ]
+
+        ids_cpu = input_ids.detach().to(device="cpu", dtype=torch.int64)
+        seq_lens_cpu = getattr(forward_batch, "seq_lens_cpu", None)
+        if mode.is_decode() and seq_lens_cpu is not None and int(seq_lens_cpu.shape[0]) == num_tokens:
+            pos_cpu = seq_lens_cpu.to(dtype=torch.int64).clamp_min(0)
+        else:
+            pos_cpu = forward_batch.positions.detach().to(device="cpu", dtype=torch.int64)
+        req_slots_mirror = getattr(forward_batch, "req_pool_indices_cpu", None)
+        if req_slots_mirror is not None and int(req_slots_mirror.shape[0]) == int(forward_batch.req_pool_indices.shape[0]):
+            req_slots_cpu = req_slots_mirror.to(dtype=torch.int64)
+        else:
+            req_slots_cpu = forward_batch.req_pool_indices.detach().to(device="cpu", dtype=torch.int64)
+        bs = int(req_slots_cpu.shape[0])
+        n = int(self.hasher.max_ngram_size)
+
+        from sglang.kernels.ops.embeddings.engram_hash import MODE_DECODE, MODE_EXTEND, MODE_VERIFY
+
+        if self.hasher.history is not None and self.hasher.history.device.type != "cpu":
+            self.hasher.history = self.hasher.history.detach().to(device="cpu").contiguous()
+        history = self.hasher.history
+        hist_via_slots = True
         orig_num = getattr(forward_batch, "_original_num_tokens", None)
         real_tokens = min(int(orig_num), num_tokens) if orig_num is not None else num_tokens
 
@@ -212,13 +220,12 @@ class Dsv4EngramState:
         req_slots_hist = req_slots_cpu
         if mode.is_decode():
             kmode = MODE_DECODE
-            if is_idle:
-                commit_rows = commit_last = None
-            else:
+            if real_tokens < bs:
                 commit_rows = req_slots_cpu.clone()
-                if real_tokens < bs:
-                    commit_rows[real_tokens:] = self.hasher.pad_row
-                commit_last = None
+                commit_rows[real_tokens:] = self.hasher.pad_row
+            else:
+                commit_rows = req_slots_cpu
+            commit_last = None
         elif mode.is_target_verify():
             block = int(forward_batch.spec_info.draft_token_num)
             kmode = MODE_VERIFY
@@ -230,23 +237,28 @@ class Dsv4EngramState:
             else:
                 lens = forward_batch.extend_seq_lens.detach().to(device="cpu", dtype=torch.int64)
             bs_eff = int(lens.shape[0])
+            orig_bs = getattr(forward_batch, "_original_batch_size", None)
+            if orig_bs is not None:
+                bs_eff = min(bs_eff, int(orig_bs))
+                lens = lens[:bs_eff]
+            if forward_batch.engram_history is not None:
+                history = forward_batch.engram_history.detach().to(device="cpu")
+                hist_via_slots = False
+                if int(history.shape[0]) < bs_eff:
+                    bs_eff = int(history.shape[0])
+                    lens = lens[:bs_eff]
             req_slots_hist = req_slots_cpu[:bs_eff]
             starts = torch.zeros_like(lens)
             if bs_eff > 1:
                 starts[1:] = torch.cumsum(lens[:-1], dim=0)
             row = torch.repeat_interleave(torch.arange(bs_eff, dtype=torch.int64), lens)
-            num_real = 0 if is_idle else min(real_tokens, int(row.shape[0]))
+            num_real = min(real_tokens, int(row.shape[0]))
+            row = row[:num_real]
             kmode = MODE_EXTEND
-            if forward_batch.engram_history is not None:
-                history = forward_batch.engram_history.detach().to(device="cpu")
-                hist_via_slots = False
-            if is_idle:
-                commit_rows = commit_last = None
-            else:
-                commit_rows = torch.where(
-                    lens > 0, req_slots_hist, torch.tensor(self.hasher.pad_row, dtype=torch.int64)
-                )
-                commit_last = (starts + lens - 1).clamp(0, num_tokens - 1)
+            commit_rows = torch.where(
+                lens > 0, req_slots_hist, torch.tensor(self.hasher.pad_row, dtype=torch.int64)
+            )
+            commit_last = (starts + lens - 1).clamp(0, num_tokens - 1)
 
         hash_ids, tokens = self.hasher._torch_hash_ids(
             ids_cpu,
@@ -260,21 +272,22 @@ class Dsv4EngramState:
         )
         if commit_rows is not None:
             last_tokens = tokens if commit_last is None else tokens[commit_last]
-            out_loc = forward_batch.out_cache_loc
-            if out_loc is not None:
-                out_loc_cpu = out_loc.detach().to(device="cpu")
-                if commit_last is not None:
-                    out_loc_cpu = out_loc_cpu[commit_last]
-                commit_rows = torch.where(
-                    out_loc_cpu == 0,
-                    torch.tensor(self.hasher.pad_row, dtype=torch.int64),
-                    commit_rows,
-                )
+            if not mode.is_decode():
+                out_loc = forward_batch.out_cache_loc
+                if out_loc is not None:
+                    out_loc_cpu = out_loc.detach().to(device="cpu")
+                    if commit_last is not None:
+                        out_loc_cpu = out_loc_cpu[commit_last]
+                    commit_rows = torch.where(
+                        out_loc_cpu == 0,
+                        torch.tensor(self.hasher.pad_row, dtype=torch.int64),
+                        commit_rows,
+                    )
             self.hasher.history[commit_rows] = (
                 last_tokens[:, : n - 1].flip(-1).to(self.hasher.history.dtype)
             )
 
-        staged: list[torch.Tensor] = []
+        cpu_vals: list[torch.Tensor] = []
         for layer in self.engram_layers:
             emb = layer.embed
             idx = hash_ids[:, layer.layer_hash_index]  # [T, n_hash_cols] on CPU
@@ -302,9 +315,13 @@ class Dsv4EngramState:
                     * s_rows.to(torch.float32).unsqueeze(-1)
                 ).flatten(-2).to(torch.bfloat16)
                 vals.masked_fill_(~owned.unsqueeze(-1), 0)
-            vals = vals.view(*idx.shape, emb.dim).contiguous()
-            staged.append(vals.to(device=self.device, non_blocking=False))
-        return staged
+            cpu_vals.append(vals.view(*idx.shape, emb.dim))
+        if len(cpu_vals) == 1:
+            return [cpu_vals[0].contiguous().to(device=self.device, non_blocking=False)]
+        if all(v.shape == cpu_vals[0].shape for v in cpu_vals):
+            packed = torch.stack(cpu_vals, dim=0).contiguous().to(device=self.device, non_blocking=False)
+            return list(packed.unbind(0))
+        return [v.contiguous().to(device=self.device, non_blocking=False) for v in cpu_vals]
 
 
 def prepare_model_dsv4_static_bindings(model: torch.nn.Module) -> Dsv4EngramState | None:
@@ -341,8 +358,15 @@ def prepare_model_dsv4_static_bindings(model: torch.nn.Module) -> Dsv4EngramStat
                 t = getattr(layer, name, None)
                 if t is not None:
                     gaudirt.mark_static(t)
+        # Pre-populate @cached_property attributes before first Dynamo capture so
+        # the first forward does not mutate layer.__dict__ and force a recompile.
+        for prop_name in ("_can_fuse_attn_mhc", "_can_fuse_ffn_mhc"):
+            if hasattr(type(layer), prop_name):
+                getattr(layer, prop_name)
 
         attn = getattr(layer, "self_attn", None)
+        if attn is not None and hasattr(type(attn), "use_flashinfer_mxfp8_wo_b"):
+            getattr(attn, "use_flashinfer_mxfp8_wo_b")
         if attn is not None and hasattr(attn, "freqs_cis"):
             dev = attn.attn_sink.device
             device = dev

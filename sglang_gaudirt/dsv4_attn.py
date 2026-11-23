@@ -210,12 +210,26 @@ class GaudiRTDSV4AttnBackend(AttentionBackend):
                     self._kv_source_of[lid] = kv_cands[-1]
                 if idx_cands:
                     self._index_source_of[lid] = idx_cands[-1]
+        self._last_consumer_of_idx_src: dict[int, int] = {}
+        for lid, idx_src in self._index_source_of.items():
+            self._last_consumer_of_idx_src[idx_src] = max(
+                self._last_consumer_of_idx_src.get(idx_src, -1), lid
+            )
 
         self.tail_forward_metadata = SimpleNamespace(late_layer_tail=None)
         self.forward_metadata = SimpleNamespace(late_layer_tail=None)
         self._seq_slot: Optional[torch.Tensor] = None
         self._first_pos: Optional[torch.Tensor] = None
-        self._bucket_meta_by_ratio: dict[int, torch.Tensor] = {}
+        max_bucket = int(gaudirt.MAX_BUCKET_ROWS)
+        self._arange_buf = torch.arange(max_bucket, dtype=torch.int32, device=self.device)
+        self._idle_seq_slot_i64 = torch.full((max_bucket,), -1, dtype=torch.int64, device=self.device)
+        self._idle_first_pos_i64 = torch.zeros((max_bucket,), dtype=torch.int64, device=self.device)
+        self._idle_seq_slot_i32 = torch.full((max_bucket,), -1, dtype=torch.int32, device=self.device)
+        self._idle_first_pos_i32 = torch.zeros((max_bucket,), dtype=torch.int32, device=self.device)
+        self._bucket_meta_by_ratio: dict[int, torch.Tensor] = {
+            1: torch.tensor([128], dtype=torch.int32, device="cpu"),
+            2: torch.tensor([128], dtype=torch.int32, device="cpu"),
+        }
         self._selections: dict[int, torch.Tensor] = {}
         self.last_token_indices: Optional[torch.Tensor] = None
 
@@ -240,22 +254,24 @@ class GaudiRTDSV4AttnBackend(AttentionBackend):
         real_tokens = 0 if is_idle else (min(int(orig_num), num_tokens) if orig_num is not None else num_tokens)
 
         if mode.is_idle():
-            self._seq_slot = torch.full((num_tokens,), -1, dtype=torch.int32, device=self.device)
-            self._first_pos = torch.zeros((num_tokens,), dtype=torch.int32, device=self.device)
-            self.last_token_indices = torch.arange(num_tokens, dtype=torch.int32, device=self.device)
+            if req_pool_indices.dtype == torch.int64:
+                self._seq_slot = self._idle_seq_slot_i64[:num_tokens]
+            else:
+                self._seq_slot = self._idle_seq_slot_i32[:num_tokens]
+            if forward_batch.positions.dtype == torch.int64:
+                self._first_pos = self._idle_first_pos_i64[:num_tokens]
+            else:
+                self._first_pos = self._idle_first_pos_i32[:num_tokens]
+            self.last_token_indices = self._arange_buf[:num_tokens]
             max_pos = 1
         elif mode.is_decode():
             seq_slot = (
                 req_pool_indices
-                if req_pool_indices.device == self.device and req_pool_indices.dtype == torch.int32
-                else req_pool_indices.to(device=self.device, dtype=torch.int32)
+                if req_pool_indices.device == self.device
+                else req_pool_indices.to(device=self.device)
             )
             pos = forward_batch.positions
-            first_pos = (
-                pos
-                if pos.device == self.device and pos.dtype == torch.int32
-                else pos.to(device=self.device, dtype=torch.int32)
-            )
+            first_pos = pos if pos.device == self.device else pos.to(device=self.device)
             if real_tokens < num_tokens:
                 seq_slot = seq_slot.clone()
                 seq_slot[real_tokens:] = -1
@@ -268,7 +284,7 @@ class GaudiRTDSV4AttnBackend(AttentionBackend):
                 max_pos = int(max(seq_lens_cpu))
             else:
                 max_pos = int(pos.detach().cpu().max().item()) + 1 if num_tokens > 0 else 1
-            self.last_token_indices = torch.arange(num_tokens, dtype=torch.int32, device=self.device)
+            self.last_token_indices = self._arange_buf[:num_tokens]
         elif mode.is_target_verify():
             req_cpu = req_pool_indices.detach().to(device="cpu", dtype=torch.int32)
             block = int(forward_batch.spec_info.draft_token_num)
@@ -286,7 +302,7 @@ class GaudiRTDSV4AttnBackend(AttentionBackend):
                 first_pos_cpu[real_tokens:] = 0
             self._seq_slot = seq_slot_cpu.to(device=self.device, non_blocking=False)
             self._first_pos = first_pos_cpu.to(device=self.device, non_blocking=False)
-            self.last_token_indices = torch.arange(num_tokens, dtype=torch.int32, device=self.device)
+            self.last_token_indices = self._arange_buf[:num_tokens]
         else:
             req_cpu = req_pool_indices.detach().to(device="cpu", dtype=torch.int32)
             lens_list = forward_batch.extend_seq_lens_cpu
@@ -341,11 +357,10 @@ class GaudiRTDSV4AttnBackend(AttentionBackend):
             forward_batch.input_ids._gaudirt_validated_vocab = self.vocabulary
 
         pool = self._pool()
-        self._bucket_meta_by_ratio = {}
         for r in (1, 2):
             need_blocks = max(1, (max_pos + r - 1) // r + 1)
             ib = min(pool.slot_capacity, _round_up_128(need_blocks))
-            self._bucket_meta_by_ratio[r] = torch.tensor([ib], dtype=torch.int32, device="cpu")
+            self._bucket_meta_by_ratio[r][0] = ib
         self._selections = {}
 
     def mark_capture_inputs(self):
@@ -385,7 +400,6 @@ class GaudiRTDSV4AttnBackend(AttentionBackend):
         ratio = int(layer.compress_ratio)
         kv_src = self._kv_source_of[lid]
         bucket_meta = self._bucket_meta_by_ratio[ratio]
-        pos_i32 = positions if positions.dtype == torch.int32 else positions.to(dtype=torch.int32)
 
         idx = layer.indexer
         if idx is None:
@@ -425,7 +439,7 @@ class GaudiRTDSV4AttnBackend(AttentionBackend):
             x,
             q_lora,
             self._seq_slot,
-            pos_i32,
+            positions,
             self._first_pos,
             bucket_meta,
             wkv_comp,
@@ -465,7 +479,6 @@ class GaudiRTDSV4AttnBackend(AttentionBackend):
         pool = self._pool()
         lid = int(layer.layer_id)
         pos = forward_batch.positions
-        pos_i32 = pos if pos.dtype == torch.int32 else pos.to(dtype=torch.int32)
         kv_2d = k if k.ndim == 2 else k.reshape(-1, k.shape[-1])
         sink = attn_sink
         if sink is None:
@@ -477,7 +490,10 @@ class GaudiRTDSV4AttnBackend(AttentionBackend):
             kv_src = self._kv_source_of[lid]
             idx_src = self._index_source_of[lid]
             comp_cache = pool.compressed_caches[kv_src]
-            selection = self._selections[idx_src]
+            if lid == self._last_consumer_of_idx_src.get(idx_src):
+                selection = self._selections.pop(idx_src)
+            else:
+                selection = self._selections[idx_src]
         else:
             comp_cache = None
             selection = None
@@ -486,7 +502,7 @@ class GaudiRTDSV4AttnBackend(AttentionBackend):
             q,
             kv_2d,
             self._seq_slot,
-            pos_i32,
+            pos,
             self._first_pos,
             sink,
             pool.window_pools[lid],
