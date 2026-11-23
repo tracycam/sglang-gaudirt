@@ -543,9 +543,40 @@
                  caller = sys._getframe(1).f_globals.get("__name__", "")
                  if not caller.startswith(_EXEMPT_CALLERS):
                      _ALREADY_WARNED.add(name)
+--- a/python/sglang/srt/environ.py
++++ b/python/sglang/srt/environ.py
+@@ -47,6 +47,7 @@
+ 
+     def __init__(self, default: Any, secret: bool = False):
+         self.default = default
++        self._default_fn = (default,) if callable(default) else None
+         # NOTE: environ can only accept str values, so we need a flag to indicate
+         # whether the env var is explicitly set to None.
+         self._set_to_none = False
+@@ -62,7 +63,7 @@
+     def _resolve_default(self) -> Any:
+         # Support a callable default for lazily/platform-computed defaults
+         # (e.g. EnvBool(_default_hip)); evaluated only when the env is unset.
+-        return self.default() if callable(self.default) else self.default
++        return self._default_fn[0]() if self._default_fn is not None else self.default
+ 
+     def get(self) -> Any:
+         value = os.getenv(self.name)
 --- a/python/sglang/srt/layers/attention/attention_registry.py
 +++ b/python/sglang/srt/layers/attention/attention_registry.py
-@@ -486,12 +486,15 @@
+@@ -176,6 +176,11 @@
+ 
+ @register_attention_backend("dsv4")
+ def create_dsv4_backend(runner):
++    from sglang.srt.platforms import current_platform
++
++    oot_cls = current_platform.get_dsv4_attn_backend_cls()
++    if oot_cls is not None:
++        return oot_cls(runner)
+     if _is_npu:
+         from sglang.srt.hardware_backend.npu.attention.ascend_dsv4_backend import (
+             DeepseekV4AscendAttnBackend,
+@@ -486,12 +491,15 @@
              from sglang.srt.layers.attention.qsa.config import is_qwen_qsa
  
              if is_qwen_qsa(runner.model_config.hf_config):
@@ -567,7 +598,7 @@
          elif mamba2_config(runner.model_config) is not None:
              from sglang.srt.configs.lfm2 import Lfm2Config
              from sglang.srt.configs.lfm2_moe import Lfm2MoeConfig
-@@ -545,7 +548,9 @@
+@@ -545,7 +553,9 @@
              else:
                  linear_attn_backend = KDAAttnBackend(runner)
          elif glm5_next_config(runner.model_config) is not None:
@@ -578,6 +609,80 @@
          elif hybrid_lightning_config(runner.model_config) is not None:
              linear_attn_backend = LightningAttentionBackend(runner)
          else:
+--- a/python/sglang/srt/layers/dp_attention.py
++++ b/python/sglang/srt/layers/dp_attention.py
+@@ -165,6 +165,10 @@
+     def get_dp_padding_mode(
+         cls, is_extend_in_batch, global_num_tokens: List[int]
+     ) -> DpPaddingMode:
++        from sglang.srt.platforms import current_platform
++        if current_platform.prefers_dp_max_len_padding():
++            return DpPaddingMode.MAX_LEN
++
+         gather_width = dp_gather_width()
+ 
+         # (trangdough) pplx-kernels a2a is a symmetric collective: every EP rank
+--- a/python/sglang/srt/layers/engram.py
++++ b/python/sglang/srt/layers/engram.py
+@@ -726,10 +726,13 @@
+             # Every rank holds the fd before rank 0 continues; the /proc path only
+             # resolves while rank 0 keeps its descriptor.
+             group.barrier()
+-        err = torch.cuda.cudart().cudaHostRegister(self.bytes.data_ptr(), nbytes, 0)
+-        if int(err) != 0:
+-            raise RuntimeError(f"cudaHostRegister({nbytes} bytes) failed: {err}")
+-        self.device_ptr = _registered_device_ptr(self.bytes.data_ptr())
++        if is_cuda() or _is_hip:
++            err = torch.cuda.cudart().cudaHostRegister(self.bytes.data_ptr(), nbytes, 0)
++            if int(err) != 0:
++                raise RuntimeError(f"cudaHostRegister({nbytes} bytes) failed: {err}")
++            self.device_ptr = _registered_device_ptr(self.bytes.data_ptr())
++        else:
++            self.device_ptr = self.bytes.data_ptr()
+ 
+     def _open_shared_fd(self, nbytes: int, name: str) -> int:
+         owner = None
+@@ -1056,7 +1059,11 @@
+         self.scale = nn.Parameter(scale, requires_grad=False)
+         device_ptr = self.host_table.device_ptr
+         self._host_table_ptrs = (device_ptr, device_ptr + w_bytes)
+-        self._sort_host_reads = _sorted_host_reads(torch.cuda.current_device())
++        self._sort_host_reads = (
++            _sorted_host_reads(torch.cuda.current_device())
++            if (is_cuda() or _is_hip)
++            else False
++        )
+ 
+     @property
+     def _shared(self) -> bool:
+@@ -1265,6 +1272,13 @@
+     whose ``input_ids`` entry is ``image_token_id``, which keep ``x``."""
+     # ``kv`` is the wkv projection of the same tokens, so a shape mismatch is a
+     # caller bug that ``fused_engram_gate`` asserts on, not a reason to fall back.
++    from sglang.srt.platforms import current_platform
++
++    oot_out = current_platform.apply_engram_gate(
++        x, kv, q_weight, k_weight, eps, clamp_value, input_ids, image_token_id
++    )
++    if oot_out is not None:
++        return oot_out
+     if (
+         _cuda_kernels(x)
+         and x.ndim == 3
+@@ -1379,9 +1393,10 @@
+         """The rows the scheduler staged for this batch, else the table lookup."""
+         staged = None if forward_batch is None else forward_batch.engram_staged_rows
+         if staged is not None:
+-            return self.embed.dequant_staged(
+-                *staged[self.layer_hash_index], hash_ids.shape
+-            )
++            entry = staged[self.layer_hash_index]
++            if isinstance(entry, torch.Tensor):
++                return entry
++            return self.embed.dequant_staged(*entry, hash_ids.shape)
+         return self.embed(hash_ids, forward_batch, cp_all_tokens=cp_all_tokens)
+ 
+ 
 --- a/python/sglang/srt/layers/hyperconnection.py
 +++ b/python/sglang/srt/layers/hyperconnection.py
 @@ -61,6 +61,18 @@
@@ -753,6 +858,15 @@
  from torch import nn
  
  from sglang.kernels.ops.activation.softcap import (
+@@ -363,7 +364,7 @@
+         # graphs. It still has no real request whose last token needs logits.
+         forward_mode = forward_batch.forward_mode
+         if forward_batch._original_forward_mode == ForwardMode.IDLE:
+-            forward_mode = ForwardMode.IDLE
++            forward_mode = forward_batch._original_forward_mode
+         if (
+             forward_mode.is_extend()
+             and forward_batch.return_logprob
 @@ -719,7 +720,10 @@
              and not logits_metadata.extend_return_logprob
          ):
@@ -765,6 +879,121 @@
              pruned_states = hidden_states[last_index]
              if hidden_states_before_norm is not None:
                  pruned_states_before_norm = hidden_states_before_norm[last_index]
+--- a/python/sglang/srt/layers/moe/utils.py
++++ b/python/sglang/srt/layers/moe/utils.py
+@@ -739,6 +739,8 @@
+     valid only when each attention-DP shard has a single rank (attention TP=1).
+     Configurations with partial attention TP fall back to all-reduce + dp_scatter.
+     """
++    if getattr(get_parallel().tp_group, "pynccl_comm", None) is None:
++        return False
+     return (
+         not should_use_flashinfer_cutlass_moe_fp4_allgather()
+         and get_moe_a2a_backend().is_none()
+--- a/python/sglang/srt/mem_cache/allocator/paged.py
++++ b/python/sglang/srt/mem_cache/allocator/paged.py
+@@ -54,6 +54,19 @@
+     extend_num_tokens = out_indices.shape[0]
+     if extend_num_tokens == 0:
+         return
++    if out_indices.device.type != "cpu" and current_platform.is_out_of_tree():
++        out_cpu = torch.empty_like(out_indices, device="cpu")
++        alloc_extend_naive(
++            prefix_lens.cpu(),
++            seq_lens.cpu(),
++            last_loc.cpu(),
++            free_pages.cpu(),
++            out_cpu,
++            page_size,
++            torch.device("cpu"),
++        )
++        out_indices.copy_(out_cpu)
++        return
+ 
+     j = torch.arange(extend_num_tokens, device=device, dtype=torch.int64)
+     owner = torch.searchsorted(end_pos, j, right=True)
+@@ -122,6 +135,18 @@
+     page_size,
+     num_new_pages,
+ ):
++    if out_indices.device.type != "cpu" and current_platform.is_out_of_tree():
++        out_cpu = torch.empty_like(out_indices, device="cpu")
++        alloc_decode_naive(
++            seq_lens.cpu(),
++            last_loc.cpu(),
++            free_pages.cpu(),
++            out_cpu,
++            page_size,
++            num_new_pages,
++        )
++        out_indices.copy_(out_cpu)
++        return
+     if num_new_pages == 0:
+         out_indices.copy_(last_loc + 1)
+         return
+--- a/python/sglang/srt/mem_cache/kv_cache_configurator.py
++++ b/python/sglang/srt/mem_cache/kv_cache_configurator.py
+@@ -1819,9 +1819,10 @@
+             )
+ 
+         if is_dsv4_model:
+-            reject_out_of_tree_path(
+-                current_platform, subsystem="the DeepSeek-V4 KV pool"
+-            )
++            if current_platform.get_dsv4_kv_pool_cls() is None:
++                reject_out_of_tree_path(
++                    current_platform, subsystem="the DeepSeek-V4 KV pool"
++                )
+             token_to_kv_pool = self._build_dsv4_kv_pool(
+                 max_running_requests=sizes.max_running_requests,
+                 full_max_total_num_tokens=sizes.full_max_total_num_tokens,
+@@ -2086,7 +2087,13 @@
+         # follows the same fixed ring ownership as GPU. Do not replace the
+         # configurator's C4-SWA/C128-request budgets with a paged allocator
+         # estimate: Atlas A3 cache_mode=2 consumes explicit flat state_locs.
+-        if _is_npu:
++        from sglang.srt.platforms import current_platform
++
++        oot_pool_cls = current_platform.get_dsv4_kv_pool_cls()
++        if oot_pool_cls is not None:
++            pool_cls = oot_pool_cls
++            kv_layout_kwargs = {}
++        elif _is_npu:
+             from sglang.srt.hardware_backend.npu.dsv4.dsv4_memory_pool import (
+                 DSV4NPUTokenToKVPool,
+             )
+@@ -2854,14 +2861,23 @@
+                     isinstance(token_to_kv_pool, DeepSeekV4TokenToKVPool)
+                     and not token_to_kv_pool.needs_paged_swa_allocator
+                 ):
+-                    token_to_kv_pool_allocator = PagedTokenToKVPoolAllocator(
+-                        sizes.full_max_total_num_tokens,
+-                        page_size=get_schedule().page_size,
+-                        dtype=self.kv_cache_dtype,
+-                        device=self.device,
+-                        kvcache=token_to_kv_pool,
+-                        need_sort=need_sort,
+-                    )
++                    if get_schedule().page_size == 1:
++                        token_to_kv_pool_allocator = TokenToKVPoolAllocator(
++                            max(sizes.full_max_total_num_tokens, sizes.swa_max_total_num_tokens, 1),
++                            dtype=self.kv_cache_dtype,
++                            device=self.device,
++                            kvcache=token_to_kv_pool,
++                            need_sort=need_sort,
++                        )
++                    else:
++                        token_to_kv_pool_allocator = PagedTokenToKVPoolAllocator(
++                            sizes.full_max_total_num_tokens,
++                            page_size=get_schedule().page_size,
++                            dtype=self.kv_cache_dtype,
++                            device=self.device,
++                            kvcache=token_to_kv_pool,
++                            need_sort=need_sort,
++                        )
+                 elif self.is_hybrid_swa and sizes.full_max_total_num_tokens == 0:
+                     token_to_kv_pool_allocator = PureSWATokenToKVPoolAllocator(
+                         sizes.swa_max_total_num_tokens,
 --- a/python/sglang/srt/mem_cache/ple_state_pool.py
 +++ b/python/sglang/srt/mem_cache/ple_state_pool.py
 @@ -178,7 +178,7 @@
@@ -848,20 +1077,113 @@
      # gfx1250: TileLang doesn't compile; the fused cross-layer path routes
      # entirely through the Triton mhc_post_pre (try_fused_hc_post_pre).
      # Gate only on SGLANG_OPT_FUSE_MHC_POST_PRE; TileLang switches don't apply.
+--- a/python/sglang/srt/models/deepseek_common/moe_transport.py
++++ b/python/sglang/srt/models/deepseek_common/moe_transport.py
+@@ -172,10 +172,23 @@
+                     f"got {moe_a2a_backend.value!r}."
+                 )
+         elif _use_tp_moe_gather:
+-            hidden_states, local_hidden_states = (
+-                get_global_dp_buffer(get_parallel().tp_group),
+-                hidden_states,
+-            )
++            local_hidden_states = hidden_states
++            if (
++                torch.compiler.is_compiling()
++                and forward_batch.dp_padding_mode is not None
++                and forward_batch.dp_padding_mode.is_max_len()
++                and get_parallel().tp_size == get_parallel().attn_dp_size
++            ):
++                hidden_states = torch.empty(
++                    (
++                        local_hidden_states.shape[0] * get_parallel().tp_size,
++                        local_hidden_states.shape[1],
++                    ),
++                    dtype=local_hidden_states.dtype,
++                    device=local_hidden_states.device,
++                )
++            else:
++                hidden_states = get_global_dp_buffer(get_parallel().tp_group)
+             if do_shared_local and local_hidden_states.shape[0] > 0:
+                 _shared_local = moe._forward_shared_experts(local_hidden_states)
+             # Pad rows are not refreshed during graph replay. Stale bf16-max
+@@ -235,10 +248,23 @@
+             else:
+                 hidden_states = attn_cp_interleave_reduce_scatter(hidden_states)
+         elif _use_tp_moe_gather:
+-            hidden_states, global_hidden_states = (
+-                get_local_dp_buffer(get_parallel().tp_group),
+-                hidden_states,
+-            )
++            global_hidden_states = hidden_states
++            if (
++                torch.compiler.is_compiling()
++                and forward_batch.dp_padding_mode is not None
++                and forward_batch.dp_padding_mode.is_max_len()
++                and get_parallel().tp_size == get_parallel().attn_dp_size
++            ):
++                hidden_states = torch.empty(
++                    (
++                        global_hidden_states.shape[0] // get_parallel().tp_size,
++                        global_hidden_states.shape[1],
++                    ),
++                    dtype=global_hidden_states.dtype,
++                    device=global_hidden_states.device,
++                )
++            else:
++                hidden_states = get_local_dp_buffer(get_parallel().tp_group)
+             if should_use_dp_reduce_scatterv() or _use_reduce_scatterv:
+                 get_parallel().tp_group.reduce_scatterv(
+                     global_hidden_states,
+@@ -250,8 +276,10 @@
+             else:
+                 dp_scatter(hidden_states, global_hidden_states, forward_batch)
+             if _shared_local is not None:
+-                n = hidden_states.shape[0]
+-                hidden_states = hidden_states + _shared_local[:n]
++                if _shared_local.shape[0] == hidden_states.shape[0]:
++                    hidden_states = hidden_states + _shared_local
++                else:
++                    hidden_states = hidden_states + _shared_local[: hidden_states.shape[0]]
+         if _use_tp_attn_a2a_scatter:
+             assert _a2a_scatter_chunks is not None
+             if _is_hip:
 --- a/python/sglang/srt/models/deepseek_v2.py
 +++ b/python/sglang/srt/models/deepseek_v2.py
-@@ -484,6 +484,10 @@
+@@ -484,6 +484,18 @@
                      bias=0,
                      interleaved=False,
                  )
 +            elif not _is_cuda:
-+                gate, up = gate_up.chunk(2, dim=-1)
-+                lim = float(self.swiglu_limit)
-+                x = F.silu(gate.clamp(max=lim)) * up.clamp(min=-lim, max=lim)
++                from sglang.srt.platforms import current_platform
++
++                oot_act = current_platform.apply_silu_and_mul_clamp(
++                    gate_up, float(self.swiglu_limit)
++                )
++                if oot_act is not None:
++                    x = oot_act
++                else:
++                    gate, up = gate_up.chunk(2, dim=-1)
++                    lim = float(self.swiglu_limit)
++                    x = F.silu(gate.clamp(max=lim)) * up.clamp(min=-lim, max=lim)
              else:
                  M, N = gate_up.shape
                  x = gate_up.new_empty((M, N // 2))
-@@ -1233,7 +1237,7 @@
+@@ -1069,8 +1081,11 @@
+             )
+ 
+         use_vision_topk = self.gate.e_score_correction_bias_vl is not None
+-        if use_vision_topk and _is_hip:
+-            use_vision_topk = _hip_moe.batch_has_images(forward_batch)
++        if use_vision_topk and not _is_cuda:
++            use_vision_topk = forward_batch is None or (
++                forward_batch.forward_mode.is_extend()
++                and forward_batch.contains_image_inputs()
++            )
+         if not self._enable_a2a_moe:
+             if self._can_dual_stream_graph(hidden_states):
+                 fwd = get_forward()
+@@ -1233,7 +1248,7 @@
          if (
              not _is_cuda
              and not _is_musa
@@ -870,7 +1192,7 @@
              or isinstance(self.experts.quant_method, KTEPWrapperMethod)
          ):
              final_hidden_states *= self.routed_scaling_factor
-@@ -1416,7 +1420,7 @@
+@@ -1416,7 +1431,7 @@
              not _is_cuda
              and not _is_musa
              and not _is_xpu
@@ -879,6 +1201,334 @@
              or isinstance(self.experts.quant_method, KTEPWrapperMethod)
          ):
              final_hidden_states *= self.routed_scaling_factor
+--- a/python/sglang/srt/models/deepseek_v4.py
++++ b/python/sglang/srt/models/deepseek_v4.py
+@@ -512,6 +512,11 @@
+ ) -> torch.Tensor | Mxfp8SwizzledInput | Fp8GridActivation | Mxfp8Activation:
+     # o [T, G, D] @ wo_a [G, R, D] -> [T, G, R]; the fast paths below are gated
+     # on the exact validated TP4 shapes and write token-major output directly.
++    from sglang.srt.platforms import current_platform
++
++    oot_wo_a = current_platform.apply_dsv4_wo_a(o, wo_a)
++    if oot_wo_a is not None:
++        return oot_wo_a
+     global _wo_a_aiter_batched_gemm_disabled
+     # the gfx950 routes, like the CUDA ones, are V4.1's (fast_path); DSv4 keeps the
+     # aiter batched GEMM / einsum below
+@@ -1196,7 +1201,10 @@
+             beta_fast=scaling.get("beta_fast", 32),
+             beta_slow=scaling.get("beta_slow", 1),
+         )
+-        freqs_cis = precompute_freqs_cis(**self.rope_kwargs)
++        from sglang.srt.platforms import current_platform
++
++        with current_platform.rope_cache_initialization_context():
++            freqs_cis = precompute_freqs_cis(**self.rope_kwargs)
+         self.register_buffer("freqs_cis", freqs_cis, persistent=False)
+         self.freqs_cis: torch.Tensor
+ 
+@@ -1255,7 +1263,7 @@
+                     meta.q_pad_buffer = buf
+                 except (AttributeError, TypeError):
+                     pass
+-        if meta is not None and torch.cuda.is_current_stream_capturing():
++        if meta is not None and _is_cuda and torch.cuda.is_current_stream_capturing():
+             try:
+                 meta.q_pad_captured = True
+             except (AttributeError, TypeError):
+@@ -1807,12 +1815,19 @@
+                     positions,
+                 )
+                 return q_out
+-            fused_rope_inplace(
+-                q[..., -self.qk_rope_head_dim :],
+-                None,
+-                self.freqs_cis,
+-                positions=positions,
+-            )
++            from sglang.srt.platforms import current_platform
++
++            if current_platform.has_dsv4_rope_tail():
++                q = current_platform.apply_dsv4_rope_tail(
++                    q, self, positions, inverse=False
++                )
++            else:
++                fused_rope_inplace(
++                    q[..., -self.qk_rope_head_dim :],
++                    None,
++                    self.freqs_cis,
++                    positions=positions,
++                )
+             if q_out is None:
+                 return q
+             q_out.copy_(q)
+@@ -1878,6 +1893,13 @@
+             kv = qkv_a[..., self.q_lora_rank :]
+         else:
+             kv, _ = self.wkv(x)
++        from sglang.srt.platforms import current_platform
++
++        if current_platform.has_dsv4_rope_tail():
++            kv = self.kv_norm(kv)
++            return current_platform.apply_dsv4_rope_tail(
++                kv, self, positions, inverse=False, quant_fp8_g32=True
++            )
+         kv = kv.contiguous()
+         fused_norm_rope_inplace(
+             kv,
+@@ -2479,7 +2501,9 @@
+             else:
+                 q = self._compute_q_b(q_for_wqb, positions, q_out)
+                 fuse_q_rope = False
+-            if unified:
++            if getattr(attn_backend, "fuses_swa_kv_write", False):
++                kv = self._compute_kv_bf16(x_linear, positions, qkv_a=qkv_a)
++            elif unified:
+                 # unified_kv prefill: keep bf16 kv; the backend writes
+                 # the ring AFTER attention (2-source path).
+                 kv = self._compute_kv_bf16(x_linear, positions, qkv_a=qkv_a)
+@@ -2951,13 +2975,20 @@
+                 )
+             elif inv_rope is None and not fuse_rope_wo_a:
+                 # The fused path folds this in; it must not run twice.
+-                fused_rope_inplace(
+-                    o[..., -self.qk_rope_head_dim :],
+-                    None,
+-                    self.freqs_cis,
+-                    positions=positions,
+-                    inverse=True,
+-                )
++                from sglang.srt.platforms import current_platform
++
++                if current_platform.has_dsv4_rope_tail():
++                    o = current_platform.apply_dsv4_rope_tail(
++                        o, self, positions, inverse=True
++                    )
++                else:
++                    fused_rope_inplace(
++                        o[..., -self.qk_rope_head_dim :],
++                        None,
++                        self.freqs_cis,
++                        positions=positions,
++                        inverse=True,
++                    )
+ 
+             o = o.view(o.shape[0], self.n_local_groups, -1)
+ 
+@@ -3990,7 +4021,12 @@
+         cp_extend = (
+             is_cp_active(forward_batch) and forward_batch.forward_mode.is_extend()
+         )
+-        if self.engram_hasher is not None:
++        _pre_staged_engram = (
++            forward_batch.engram_staged_rows is not None
++            and len(forward_batch.engram_staged_rows) > 0
++            and isinstance(forward_batch.engram_staged_rows[0], torch.Tensor)
++        )
++        if self.engram_hasher is not None and not _pre_staged_engram:
+             if cp_extend:
+                 # n-gram hashing needs each token's predecessors: hash the whole prompt
+                 total = int(forward_batch.attn_cp_metadata.total_seq_lens)
+@@ -4192,7 +4228,7 @@
+                 # until the next Engram layer.
+                 hidden_states = engram(
+                     state.residual,
+-                    hash_ids[:, engram.layer_hash_index],
++                    None if hash_ids is None else hash_ids[:, engram.layer_hash_index],
+                     forward_batch,
+                     input_ids=input_ids,
+                     cp_all_tokens=cp_extend,
+@@ -4444,7 +4480,18 @@
+                     hidden_states.shape[0], self.hc_mult, self.hidden_size
+                 )
+ 
+-        if get_parallel().attn_dp_size > 1 and get_moe_a2a_backend().is_none():
++        _needs_global_input_ids = any(
++            getattr(getattr(layer, "mlp", None), "is_hash", False)
++            for layer in self.layers
++        ) or (
++            forward_batch.forward_mode.is_extend()
++            and forward_batch.contains_image_inputs()
++        )
++        if (
++            _needs_global_input_ids
++            and get_parallel().attn_dp_size > 1
++            and get_moe_a2a_backend().is_none()
++        ):
+             input_ids_global = torch.empty(
+                 (get_global_dp_buffer_len(), 1),
+                 dtype=input_ids.dtype,
+@@ -4478,9 +4525,10 @@
+                 forward_batch.positions = positions
+ 
+         # Reset Compressor's per-step freqs_cis cache from any previous step.
+-        for _attr in ("freqs_cis_c4", "freqs_cis_c128"):
+-            if hasattr(forward_batch, _attr):
+-                delattr(forward_batch, _attr)
++        if not torch.compiler.is_compiling():
++            for _attr in ("freqs_cis_c4", "freqs_cis_c128"):
++                if hasattr(forward_batch, _attr):
++                    delattr(forward_batch, _attr)
+ 
+         run_tbo = self._can_run_tbo(forward_batch) and not capture_dspark
+ 
+@@ -4588,12 +4636,18 @@
+         pre_hc_head = hidden_states.flatten(1)
+ 
+         if self.hc_pre_from_prev_sublayer:
+-            from sglang.kernels.ops.layernorm.mhc import mhc_combine
++            from sglang.srt.platforms import current_platform
+ 
+-            # The kernel widens each element to fp32 as it loads it.
+-            hidden_states = mhc_combine(
+-                pre_hc_head, last_pre, self.hc_mult, hidden_states.dtype
+-            )
++            oot_mhc = current_platform.get_mhc_ops()
++            if oot_mhc is not None:
++                hidden_states = oot_mhc.combine(pre_hc_head, last_pre)
++            else:
++                from sglang.kernels.ops.layernorm.mhc import mhc_combine
++
++                # The kernel widens each element to fp32 as it loads it.
++                hidden_states = mhc_combine(
++                    pre_hc_head, last_pre, self.hc_mult, hidden_states.dtype
++                )
+         else:
+             hidden_states = self.hc_head(
+                 hidden_states, self.hc_head_fn, self.hc_head_scale, self.hc_head_base
+@@ -4915,9 +4969,13 @@
+             if input_embeds is not None:
+                 raise ValueError("Cannot combine input_embeds and image inputs")
+             input_embeds = self._prepare_mm_embeddings(input_ids, forward_batch)
+-        if getattr(self, "vision", None) is not None and not (
+-            forward_batch.forward_mode.is_decode_or_idle()
+-            or forward_batch.forward_mode.is_target_verify()
++        if (
++            getattr(self, "vision", None) is not None
++            and forward_batch.mm_inputs is not None
++            and not (
++                forward_batch.forward_mode.is_decode_or_idle()
++                or forward_batch.forward_mode.is_target_verify()
++            )
+         ):
+             # Decode/verify IDs are already vocabulary IDs; remap prompt image
+             # hashes for Engram and routing.
+@@ -5190,7 +5248,12 @@
+         if self._mhc_prewarmed_at_load:
+             return
+         self._mhc_prewarmed_at_load = True
+-        if _is_npu or _is_xpu or not envs.SGLANG_OPT_USE_TILELANG_MHC_PRE.get():
++        if (
++            _is_npu
++            or _is_xpu
++            or not (_is_cuda or _is_hip)
++            or not envs.SGLANG_OPT_USE_TILELANG_MHC_PRE.get()
++        ):
+             return
+         layer = next(
+             (m for m in self.model.layers if isinstance(m, DeepseekV4DecoderLayer)),
+--- a/python/sglang/srt/models/deepseek_v4_mhc.py
++++ b/python/sglang/srt/models/deepseek_v4_mhc.py
+@@ -22,6 +22,7 @@
+ 
+ from __future__ import annotations
+ 
++from dataclasses import dataclass
+ from functools import partial
+ from typing import Any, Callable, NamedTuple, Optional, Tuple, TypeAlias, Union
+ 
+@@ -173,7 +174,8 @@
+     comb: torch.Tensor
+ 
+ 
+-class HcState(msgspec.Struct):
++@dataclass(slots=True)
++class HcState:
+     """The mHC state of the stream between two hyper-connections.
+ 
+     ``streams`` is the residual ``R``, or -- out of the HIP fused boundary -- the
+@@ -302,7 +304,9 @@
+ 
+ 
+ def use_stats_stream(cfg: HcConfig, forward_batch: ForwardBatch, x: torch.Tensor):
+-    if not cfg.pre_from_prev:
++    from sglang.srt.platforms import current_platform
++
++    if not cfg.pre_from_prev or not (current_platform.is_cuda() or _is_hip):
+         return False
+     decode_like = forward_batch.forward_mode.is_decode() or (
+         forward_batch.forward_mode.is_target_verify() and x.shape[0] > 0
+@@ -330,6 +334,11 @@
+ 
+ 
+ def _mix_stats_impl(hc: HcSubLayer, x: torch.Tensor) -> HcTriplet:
++    from sglang.srt.platforms import current_platform
++
++    oot_mhc = current_platform.get_mhc_ops()
++    if oot_mhc is not None:
++        return oot_mhc.mix_stats(hc, x)
+     from sglang.kernels.ops.layernorm.mhc import (
+         hc_mix_stats,
+         hc_mix_stats_sinkhorn,
+@@ -479,6 +488,11 @@
+ 
+     if apply_pre is None:
+         return norm(x[:, 0, :])
++    from sglang.srt.platforms import current_platform
++
++    oot_mhc = current_platform.get_mhc_ops()
++    if oot_mhc is not None:
++        return norm(oot_mhc.combine(x_flat, apply_pre))
+     from sglang.srt.batch_invariant_ops import is_batch_invariant_mode_enabled
+ 
+     hopper_fused = (
+@@ -514,6 +528,11 @@
+         from sglang.kernels.ops.layernorm.hc_combine_norm import hc_combine_norm
+ 
+         return hc_combine_norm(x_flat, apply_pre, norm.weight, norm.variance_epsilon)
++    from sglang.srt.platforms import current_platform
++
++    oot_mhc = current_platform.get_mhc_ops()
++    if oot_mhc is not None:
++        return norm(oot_mhc.combine(x_flat, apply_pre))
+     return norm(mhc_combine(x_flat, apply_pre, cfg.mult, x.dtype))
+ 
+ 
+@@ -533,6 +552,12 @@
+     if x.shape[0] == 0:
+         return torch.empty((0, cfg.mult, x.shape[-1]), dtype=x.dtype, device=x.device)
+ 
++    from sglang.srt.platforms import current_platform
++
++    oot_mhc = current_platform.get_mhc_ops()
++    if oot_mhc is not None:
++        return oot_mhc.post(x, residual, post_mix, comb)
++
+     if _is_npu:
+         if not is_npu_arch35():
+             return torch.ops.custom.npu_hc_post(x, residual, post_mix, comb)
+@@ -614,6 +639,9 @@
+ 
+ 
+ def can_fuse_post(cfg: HcConfig) -> bool:
++    from sglang.srt.platforms import current_platform
++    if current_platform.get_mhc_ops() is not None:
++        return False
+     """Whether a fused post is expressible at all for this model, device and
+     parallel layout.
+ 
+@@ -671,6 +699,11 @@
+     combine computes itself."""
+     cfg = hc.cfg
+     pre, post_mix, comb = coefficients
++    from sglang.srt.platforms import current_platform
++
++    oot_mhc = current_platform.get_mhc_ops()
++    if oot_mhc is not None:
++        return HcState(oot_mhc.post(y, residual, post_mix, comb), pre)
+     if (
+         next is not None
+         and next.norm_fusable
 --- a/python/sglang/srt/models/qwen3_5.py
 +++ b/python/sglang/srt/models/qwen3_5.py
 @@ -1052,16 +1052,17 @@
@@ -1107,3 +1757,59 @@
  
      numel = 1
      for d in shape:
+--- a/python/sglang/srt/platforms/interface.py
++++ b/python/sglang/srt/platforms/interface.py
+@@ -282,6 +282,53 @@
+         """
+         return "native"
+ 
++    def get_dsv4_attn_backend_cls(self):
++        """Optional out-of-tree compressed-attention backend class."""
++        return None
++
++    def get_dsv4_kv_pool_cls(self):
++        """Optional out-of-tree compressed-attention KV pool class."""
++        return None
++
++    def prefers_dp_max_len_padding(self) -> bool:
++        return False
++
++    def get_mhc_ops(self):
++        """Optional out-of-tree hyper-connection op bundle (mix_stats, combine, post)."""
++        return None
++
++    def has_dsv4_rope_tail(self) -> bool:
++        """Whether this platform overrides tail-slice RoPE in compressed attention."""
++        return False
++
++    def apply_dsv4_rope_tail(
++        self, x, layer, positions, *, inverse: bool = False, quant_fp8_g32: bool = False
++    ):
++        """Apply out-of-tree tail-slice RoPE (and optional FP8 group-32 QDQ)."""
++        return None
++
++    def apply_dsv4_wo_a(self, o, wo_a):
++        """Optional out-of-tree grouped output projection (wo_a)."""
++        return None
++
++    def apply_silu_and_mul_clamp(self, gate_up, limit: float):
++        """Optional out-of-tree clamped SiLU-and-mul activation."""
++        return None
++
++    def apply_engram_gate(
++        self,
++        x,
++        kv,
++        q_weight,
++        k_weight,
++        eps: float,
++        clamp_value: float,
++        input_ids=None,
++        image_token_id=None,
++    ):
++        """Optional out-of-tree gated Engram residual update."""
++        return None
++
+ 
+ def require_out_of_tree_impl(
+     platform: SRTPlatform, *, hook: str, subsystem: str
