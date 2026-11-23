@@ -160,6 +160,17 @@ class GaudiRTSRTPlatform(SRTPlatform):
                 f"GaudiRT paged KV supports at most {max_kv_slots} tokens (page_size={server_args.page_size}), "
                 f"got max_total_tokens={server_args.max_total_tokens}"
             )
+        max_bucket = int(gaudirt.MAX_BUCKET_ROWS)
+        chunked_prefill = getattr(server_args, "chunked_prefill_size", None)
+        if chunked_prefill is None:
+            server_args.chunked_prefill_size = min(4096, max_bucket)
+        elif chunked_prefill < 0:
+            server_args.chunked_prefill_size = min(4096, max_bucket)
+        elif chunked_prefill > max_bucket:
+            raise ValueError(
+                f"GaudiRT supports chunked_prefill_size <= {max_bucket} (MAX_BUCKET_ROWS), "
+                f"got {chunked_prefill}"
+            )
         if getattr(server_args, "attention_backend", None) is None:
             server_args.attention_backend = "gaudirt"
         if getattr(server_args, "sampling_backend", None) is None:
