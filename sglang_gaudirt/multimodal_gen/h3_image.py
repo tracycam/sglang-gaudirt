@@ -53,6 +53,60 @@ _IMAGENET_MEAN = (0.485, 0.456, 0.406)
 _IMAGENET_STD = (0.229, 0.224, 0.225)
 
 
+class _ViTImageDecoderCore(nn.Module):
+    """Whole-graph compiled core for 2D ViT-VAE tile decoding.
+
+    Fuses 1x1 post_quant projection, x_embedder, register/cls concat, all 24
+    TransformerBlocks, norm_out, proj_out, and 5D-decomposed unpatchify into a
+    single SegmentedRunner with zero Python per-block overhead and zero 6D DMA.
+    """
+
+    def __init__(self, parent: MiniMaxH3ImageViTDecoder) -> None:
+        super().__init__()
+        self.post_quant_conv = parent.post_quant_conv
+        self.x_embedder = parent.x_embedder
+        self.register_tokens = parent.register_tokens
+        self.cls_token = parent.cls_token
+        self.transformer_blocks = parent.transformer_blocks
+        self.norm_out = parent.norm_out
+        self.proj_out = parent.proj_out
+        self.out_channels = parent.out_channels
+        self.patch_size = parent.patch_size
+
+    def forward(
+        self,
+        tokens: torch.Tensor,
+        cos: torch.Tensor,
+        sin: torch.Tensor,
+        h: int,
+        w: int,
+    ) -> torch.Tensor:
+        bsz = tokens.shape[0]
+        pq_w = self.post_quant_conv.weight.view(
+            self.post_quant_conv.out_channels, self.post_quant_conv.in_channels
+        )
+        tokens = F.linear(tokens, pq_w, self.post_quant_conv.bias)
+        hidden = self.x_embedder(tokens)
+        reg = self.register_tokens.expand(bsz, -1, -1)
+        cls_tok = self.cls_token.expand(bsz, -1, -1)
+        hidden = torch.cat((hidden, reg, cls_tok), dim=1)
+        rotary = (cos.expand(bsz, -1, -1, -1), sin.expand(bsz, -1, -1, -1))
+        for blk in self.transformer_blocks:
+            hidden = blk(hidden, rotary)
+        hidden = hidden[:, : h * w, :]
+        hidden = self.norm_out(hidden)
+        patches = self.proj_out(hidden)  # [B, h*w, C*p*p]
+        p = self.patch_size
+        patches = patches.view(bsz, h, w, self.out_channels, p * p)
+        patches = patches.permute(0, 3, 1, 2, 4).reshape(
+            bsz * self.out_channels, h, w, p, p
+        )
+        patches = patches.permute(0, 1, 3, 2, 4).reshape(
+            bsz, self.out_channels, h * p, w * p
+        )
+        return patches
+
+
 class MiniMaxH3ImageViTDecoder(nn.Module):
     """2D ViT decoder for MiniMax-H3-Image reusing upstream sglang TransformerBlock."""
 
@@ -106,6 +160,13 @@ class MiniMaxH3ImageViTDecoder(nn.Module):
         self.norm_out = nn.LayerNorm(dim, elementwise_affine=True, eps=eps)
         self.proj_out = nn.Linear(dim, out_channels * patch_size * patch_size)
         self._rope_cache: dict[tuple[int, int, str, torch.dtype], tuple[torch.Tensor, torch.Tensor]] = {}
+        self._compiled_core: Any = None
+
+    def compile_whole_graph(self, backend: str = "gaudirt_mmgen") -> None:
+        core = _ViTImageDecoderCore(self).eval()
+        self._compiled_core = torch.compile(
+            core, backend=backend, dynamic=False, fullgraph=True
+        )
 
     def _get_2d_rope(
         self, h: int, w: int, device: torch.device, dtype: torch.dtype
@@ -183,6 +244,15 @@ class MiniMaxH3ImageViTDecoder(nn.Module):
         bsz, c, h, w = z_batch.shape
         dev = self.register_tokens.device
         dtype = self.register_tokens.dtype
+        cos, sin = self._get_2d_rope(h, w, dev, dtype)
+        if self._compiled_core is not None:
+            tokens = (
+                z_batch.permute(0, 2, 3, 1)
+                .reshape(bsz, h * w, c)
+                .contiguous()
+                .to(device=dev, dtype=dtype)
+            )
+            return self._compiled_core(tokens, cos, sin, h, w)
         z5 = z_batch.unsqueeze(2).to(device=dev, dtype=dtype)
         z2 = self.post_quant_conv(z5).squeeze(2)  # [B, C, H, W]
         tokens = z2.permute(0, 2, 3, 1).reshape(bsz, h * w, c).contiguous()
@@ -190,7 +260,6 @@ class MiniMaxH3ImageViTDecoder(nn.Module):
         reg = self.register_tokens.expand(bsz, -1, -1)
         cls_tok = self.cls_token.expand(bsz, -1, -1)
         hidden = torch.cat((hidden, reg, cls_tok), dim=1)
-        cos, sin = self._get_2d_rope(h, w, dev, dtype)
         rotary = (cos.expand(bsz, -1, -1, -1), sin.expand(bsz, -1, -1, -1))
         for blk in self.transformer_blocks:
             hidden = blk(hidden, rotary)
@@ -198,8 +267,13 @@ class MiniMaxH3ImageViTDecoder(nn.Module):
         hidden = self.norm_out(hidden)
         patches = self.proj_out(hidden)  # [B, h*w, 3*16*16]
         p = self.patch_size
-        patches = patches.view(bsz, h, w, self.out_channels, p, p)
-        return patches.permute(0, 3, 1, 4, 2, 5).reshape(bsz, self.out_channels, h * p, w * p)
+        patches = patches.view(bsz, h, w, self.out_channels, p * p)
+        patches = patches.permute(0, 3, 1, 2, 4).reshape(
+            bsz * self.out_channels, h, w, p, p
+        )
+        return patches.permute(0, 1, 3, 2, 4).reshape(
+            bsz, self.out_channels, h * p, w * p
+        )
 
 
 def _split_tiles(size: int, tile_size: int = 256, overlap_min: int = 64, unit: int = 16):
@@ -417,13 +491,7 @@ class MiniMaxH3ImageRunner:
         vae.to(device=self.device, dtype=self.vae_dtype)
         # Keep pos_embed on CPU for FP32 trig table construction, then upload to device
         vae.pos_embed.inv_freq = vae.pos_embed.inv_freq.cpu()
-        # Use platform.optimize_vae wrapper for pointwise conv3d + compiled blocks
-        class _VaeWrap:
-            def __init__(self, dec):
-                self.decoder = dec
-                self.post_quant_conv = dec.post_quant_conv
-
-        current_platform.optimize_vae(_VaeWrap(vae))
+        vae.compile_whole_graph(backend=current_platform.get_compile_backend())
         print(f"[H3-Image VAE] loaded in {time.perf_counter()-t0:.2f}s", flush=True)
         return vae
 
@@ -559,7 +627,10 @@ class MiniMaxH3ImageRunner:
             current_platform.synchronize()
             step_times.append(time.perf_counter() - ts0)
 
-        # 4. 2D ViT-VAE tiled decode
+        # 4. 2D ViT-VAE tiled decode (tile-parallel across distributed ranks when world > 1,
+        # with single-rank D2H + CPU overlap blending on rank 0 to eliminate OpenMP thrashing).
+        import torch.distributed as dist
+
         t_vae0 = time.perf_counter()
         lat_out = lat_p.cpu().float()
         z = (
@@ -577,39 +648,78 @@ class MiniMaxH3ImageRunner:
                 tile_tensors.append(
                     z[:, :, yp // 16 : (yp + yl) // 16, xp // 16 : (xp + xl) // 16]
                 )
-        # Batch decode all tiles with uniform batch size (pad tail with dummy repeat
-        # to eliminate remainder recompiles and minimize per-block graph launches).
         n_tiles = len(tile_tensors)
-        batch_size = min(n_tiles, 31)
-        dev_batches = []
-        for i in range(0, n_tiles, batch_size):
-            chunk = tile_tensors[i : i + batch_size]
-            valid = len(chunk)
-            if valid < batch_size:
-                chunk = chunk + [chunk[-1]] * (batch_size - valid)
-            tb = torch.cat(chunk, dim=0)
-            dev_batches.append((self.vae.decode_tiles(tb), valid))
-        decoded_tiles = []
-        for out_dev, valid in dev_batches:
-            out_b = out_dev[:valid].cpu().float()
-            for j in range(valid):
-                decoded_tiles.append(out_b[j : j + 1])
-        current_platform.synchronize()
+        is_dist = dist.is_available() and dist.is_initialized() and dist.get_world_size() > 1
+        world = dist.get_world_size() if is_dist else 1
+        rank = dist.get_rank() if is_dist else 0
 
-        nx = len(x_starts)
-        row_imgs = []
-        for r_idx in range(len(y_starts)):
-            row_tiles = decoded_tiles[r_idx * nx : (r_idx + 1) * nx]
-            row_imgs.append(_blend_1d(row_tiles, x_starts, width, dim=3))
-        img_norm = _blend_1d(row_imgs, y_starts, height, dim=2)
-        p_mean = torch.tensor(_IMAGENET_MEAN, dtype=torch.float32).view(1, 3, 1, 1)
-        p_std = torch.tensor(_IMAGENET_STD, dtype=torch.float32).view(1, 3, 1, 1)
-        img = (img_norm * p_std + p_mean).clamp(0.0, 1.0)[0]
-        img_u8 = (img.permute(1, 2, 0).numpy() * 255.0).round().astype(np.uint8)
-        vae_s = time.perf_counter() - t_vae0
+        if is_dist:
+            per_rank = (n_tiles + world - 1) // world
+            padded_tiles = tile_tensors + [tile_tensors[-1]] * (world * per_rank - n_tiles)
+            my_tiles = padded_tiles[rank * per_rank : (rank + 1) * per_rank]
+            batch_size = min(per_rank, 31)
+            local_chunks = []
+            for i in range(0, per_rank, batch_size):
+                chunk = my_tiles[i : i + batch_size]
+                valid = len(chunk)
+                if valid < batch_size:
+                    chunk = chunk + [chunk[-1]] * (batch_size - valid)
+                local_chunks.append(self.vae.decode_tiles(torch.cat(chunk, dim=0))[:valid])
+            local_out = (
+                local_chunks[0] if len(local_chunks) == 1 else torch.cat(local_chunks, dim=0)
+            ).contiguous()
+            gathered_dev = torch.empty(
+                (world * per_rank, *local_out.shape[1:]),
+                dtype=local_out.dtype,
+                device=self.device,
+            )
+            dist.all_gather_into_tensor(gathered_dev, local_out)
+            current_platform.synchronize()
+            if rank == 0:
+                all_cpu = gathered_dev[:n_tiles].cpu().float()
+                decoded_tiles = [all_cpu[j : j + 1] for j in range(n_tiles)]
+            else:
+                decoded_tiles = []
+        else:
+            batch_size = min(n_tiles, 31)
+            dev_batches = []
+            for i in range(0, n_tiles, batch_size):
+                chunk = tile_tensors[i : i + batch_size]
+                valid = len(chunk)
+                if valid < batch_size:
+                    chunk = chunk + [chunk[-1]] * (batch_size - valid)
+                dev_batches.append((self.vae.decode_tiles(torch.cat(chunk, dim=0)), valid))
+            current_platform.synchronize()
+            decoded_tiles = []
+            for out_dev, valid in dev_batches:
+                out_b = out_dev[:valid].cpu().float()
+                for j in range(valid):
+                    decoded_tiles.append(out_b[j : j + 1])
 
-        if output_path is not None:
-            Image.fromarray(img_u8).save(str(output_path))
+        if rank == 0:
+            nx = len(x_starts)
+            row_imgs = []
+            for r_idx in range(len(y_starts)):
+                row_tiles = decoded_tiles[r_idx * nx : (r_idx + 1) * nx]
+                row_imgs.append(_blend_1d(row_tiles, x_starts, width, dim=3))
+            img_norm = _blend_1d(row_imgs, y_starts, height, dim=2)
+            p_mean = torch.tensor(_IMAGENET_MEAN, dtype=torch.float32).view(1, 3, 1, 1)
+            p_std = torch.tensor(_IMAGENET_STD, dtype=torch.float32).view(1, 3, 1, 1)
+            img = (img_norm * p_std + p_mean).clamp(0.0, 1.0)[0]
+            img_u8 = (img.permute(1, 2, 0).numpy() * 255.0).round().astype(np.uint8)
+            vae_s = time.perf_counter() - t_vae0
+            if output_path is not None:
+                Image.fromarray(img_u8).save(str(output_path))
+            img_shape = tuple(img_u8.shape)
+            img_mean = float(img_u8.mean())
+            img_std = float(img_u8.std())
+            img_finite = bool(np.isfinite(img_norm.numpy()).all())
+        else:
+            vae_s = time.perf_counter() - t_vae0
+            img_shape = (height, width, 3)
+            img_mean = 0.0
+            img_std = 0.0
+            img_finite = True
 
         steady = sum(step_times[1:]) / max(1, len(step_times) - 1)
         return {
@@ -620,11 +730,11 @@ class MiniMaxH3ImageRunner:
             "step_times_s": step_times,
             "dit_steady_s_per_step": steady,
             "vae_decode_s": vae_s,
-            "image_shape": tuple(img_u8.shape),
-            "image_mean": float(img_u8.mean()),
-            "image_std": float(img_u8.std()),
-            "finite": bool(np.isfinite(img_norm.numpy()).all()),
-            "output_path": str(output_path) if output_path is not None else None,
+            "image_shape": img_shape,
+            "image_mean": img_mean,
+            "image_std": img_std,
+            "finite": img_finite,
+            "output_path": str(output_path) if (output_path is not None and rank == 0) else None,
         }
 
 

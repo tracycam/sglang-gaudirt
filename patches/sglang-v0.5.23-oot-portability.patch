@@ -268,23 +268,6 @@
          out = attend(
              x,
              q,
-@@ -2988,11 +3007,12 @@
-                 )
-         block_combined = kwargs.get("block_combined_indices")
-         if block_combined is None:
--            block_combined = torch.add(
--                block_token_tags,
--                block_inverse,
--                alpha=MINIMAX_H3_ADALN_MODALITY_NUM,
-+            block_combined = (
-+                block_token_tags
-+                + block_inverse * MINIMAX_H3_ADALN_MODALITY_NUM
-             )
-+        if current_platform.is_out_of_tree() and block_combined.dtype != torch.int32:
-+            block_combined = block_combined.to(torch.int32)
- 
-         hidden = decoder_input
-         cu_seqlens = cu_seqlens.to(device)
 --- a/python/sglang/multimodal_gen/runtime/models/vaes/minimax_h3.py
 +++ b/python/sglang/multimodal_gen/runtime/models/vaes/minimax_h3.py
 @@ -1,5 +1,8 @@
@@ -441,20 +424,6 @@
          # rows that keep the video timestep each step: text, padding, and
          # video target rows — everything the three overwrite sets do not cover
          self.n_video_timestep_rows = (
-@@ -409,10 +409,9 @@
-             inverse_indices_by_pattern[pattern] = inverse_indices
-         block_combined = block_combined_by_pattern.get(pattern)
-         if block_combined is None:
--            block_combined = torch.add(
--                self.block_token_tags,
--                inverse_indices[self.local_row_slice],
--                alpha=MINIMAX_H3_ADALN_MODALITY_NUM,
-+            block_combined = (
-+                self.block_token_tags
-+                + inverse_indices[self.local_row_slice] * MINIMAX_H3_ADALN_MODALITY_NUM
-             )
-             block_combined_by_pattern[pattern] = block_combined
-         return unique_cpu.to(device), inverse_indices, block_combined
 --- a/python/sglang/multimodal_gen/runtime/pipelines_core/stages/model_specific_stages/minimax_h3/stages/decoding.py
 +++ b/python/sglang/multimodal_gen/runtime/pipelines_core/stages/model_specific_stages/minimax_h3/stages/decoding.py
 @@ -64,6 +64,9 @@
