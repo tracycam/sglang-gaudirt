@@ -52,9 +52,10 @@ class GaudiRTSRTPlatform(SRTPlatform):
         idx = int(local_rank)
         if not gaudirt.is_initialized():
             budget = _hbm_budget()
-            gaudirt.configure_default_runtime(hbm_bytes=budget)
+            pinned = 32 * 1024 * 1024
+            gaudirt.configure_default_runtime(hbm_bytes=budget, pinned_bytes=pinned)
             gaudirt.set_device(idx)
-            gaudirt.initialize_current_device(hbm_bytes=budget)
+            gaudirt.initialize_current_device(hbm_bytes=budget, pinned_bytes=pinned)
         return torch.device(f"gaudirt:{idx}")
 
     def supports_fp8(self):
@@ -280,7 +281,7 @@ class GaudiRTSRTPlatform(SRTPlatform):
                     server_args.disable_radix_cache = True
                     server_args.chunked_prefill_size = -1
                     if getattr(server_args, "max_running_requests", None) is None:
-                        server_args.max_running_requests = 64
+                        server_args.max_running_requests = 64 * max(1, int(getattr(server_args, "dp_size", 1)))
                     if getattr(server_args, "attention_backend", None) in (None, "gaudirt"):
                         server_args.attention_backend = "dsv4"
                     os.environ.setdefault("SGLANG_ENABLE_DSV41_ENGRAM_HOST_TABLE", "1")
@@ -294,6 +295,11 @@ class GaudiRTSRTPlatform(SRTPlatform):
             server_args.enable_dp_lm_head = True
             os.environ.setdefault("SGLANG_DP_USE_REDUCE_SCATTER", "1")
             os.environ.setdefault("SGLANG_DP_SHARED_EXPERT_LOCAL", "1")
+
+    def is_pin_memory_available(self, device=None) -> bool:
+        if device is not None and str(device) == "cpu":
+            return False
+        return True
 
     def prefers_dp_max_len_padding(self) -> bool:
         return True
@@ -621,7 +627,7 @@ class GaudiRTSRTPlatform(SRTPlatform):
     def init_backend(self):
         if self._registered:
             return
-        gaudirt.configure_default_runtime(hbm_bytes=_hbm_budget())
+        gaudirt.configure_default_runtime(hbm_bytes=_hbm_budget(), pinned_bytes=32 * 1024 * 1024)
 
         from sglang.srt.arg_groups.choices import ATTENTION_BACKEND_CHOICES
         from sglang.srt.layers.attention.attention_registry import register_attention_backend

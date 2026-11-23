@@ -268,13 +268,22 @@ class GaudiRTDSV4AttnBackend(AttentionBackend):
             seq_slot = (
                 req_pool_indices
                 if req_pool_indices.device == self.device
-                else req_pool_indices.to(device=self.device)
+                else req_pool_indices.to(device=self.device, non_blocking=True)
             )
             pos = forward_batch.positions
-            first_pos = pos if pos.device == self.device else pos.to(device=self.device)
-            if real_tokens < num_tokens:
+            first_pos = pos if pos.device == self.device else pos.to(device=self.device, non_blocking=True)
+            if int(seq_slot.shape[0]) < num_tokens:
+                pad_n = num_tokens - int(seq_slot.shape[0])
+                idle_ss = self._idle_seq_slot_i64 if seq_slot.dtype == torch.int64 else self._idle_seq_slot_i32
+                seq_slot = torch.cat((seq_slot, idle_ss[:pad_n]), dim=0)
+            elif real_tokens < num_tokens:
                 seq_slot = seq_slot.clone()
                 seq_slot[real_tokens:] = -1
+            if int(first_pos.shape[0]) < num_tokens:
+                pad_n = num_tokens - int(first_pos.shape[0])
+                idle_fp = self._idle_first_pos_i64 if first_pos.dtype == torch.int64 else self._idle_first_pos_i32
+                first_pos = torch.cat((first_pos, idle_fp[:pad_n]), dim=0)
+            elif real_tokens < num_tokens:
                 first_pos = first_pos.clone()
                 first_pos[real_tokens:] = 0
             self._seq_slot = seq_slot
@@ -300,8 +309,8 @@ class GaudiRTDSV4AttnBackend(AttentionBackend):
             if real_tokens < num_tokens:
                 seq_slot_cpu[real_tokens:] = -1
                 first_pos_cpu[real_tokens:] = 0
-            self._seq_slot = seq_slot_cpu.to(device=self.device, non_blocking=False)
-            self._first_pos = first_pos_cpu.to(device=self.device, non_blocking=False)
+            self._seq_slot = seq_slot_cpu.to(device=self.device, non_blocking=True)
+            self._first_pos = first_pos_cpu.to(device=self.device, non_blocking=True)
             self.last_token_indices = self._arange_buf[:num_tokens]
         else:
             req_cpu = req_pool_indices.detach().to(device="cpu", dtype=torch.int32)
@@ -341,9 +350,9 @@ class GaudiRTDSV4AttnBackend(AttentionBackend):
             else:
                 max_pos = int(lens.max().item()) if bs_eff > 0 else 1
             ends = (torch.cumsum(lens, dim=0) - 1).clamp(0, max(0, num_tokens - 1))
-            self._seq_slot = seq_slot_cpu.to(device=self.device, non_blocking=False)
-            self._first_pos = first_pos_cpu.to(device=self.device, non_blocking=False)
-            self.last_token_indices = ends.to(dtype=torch.int32, device=self.device)
+            self._seq_slot = seq_slot_cpu.to(device=self.device, non_blocking=True)
+            self._first_pos = first_pos_cpu.to(device=self.device, non_blocking=True)
+            self.last_token_indices = ends.to(dtype=torch.int32, device=self.device, non_blocking=True)
 
         self.last_token_indices._gaudirt_validated_rows = num_tokens
         if forward_batch.input_ids is not None:

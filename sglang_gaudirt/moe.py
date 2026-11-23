@@ -725,7 +725,10 @@ class DpMoeValidMaskState:
             return
 
         w = len(orig_global)
+        padded_global = getattr(forward_batch, "global_num_tokens_padded_cpu", None)
         b_local = int(input_ids.shape[0])
+        if padded_global is not None and len(padded_global) == w:
+            b_local = max(b_local, int(max(padded_global)))
         total = w * b_local
         dev = input_ids.device
         if self._world_size != w or self._device != dev or self._all_valid is None:
@@ -752,7 +755,7 @@ class DpMoeValidMaskState:
             k = min(max(int(n), 0), b_local)
             if k > 0:
                 mask_cpu[r, :k] = True
-        self.valid_mask = mask_cpu.reshape(-1, 1).to(device=dev, non_blocking=False)
+        self.valid_mask = mask_cpu.reshape(-1, 1).to(device=dev, non_blocking=True)
 
 
 def prepare_model_moe_static_bindings(model: torch.nn.Module) -> DpMoeValidMaskState | None:
