@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "sglang-gaudirt"
-version = "1.0.0rc2"
+version = "1.0.0"
 description = "SGLang v0.5.23 platform integration (SRT + multimodal_gen) for GaudiRT"
 requires-python = ">=3.10"
 
