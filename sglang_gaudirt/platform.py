@@ -35,6 +35,9 @@ class GaudiRTSRTPlatform(SRTPlatform):
 
     def __init__(self):
         self._registered = False
+        os.environ.setdefault("SGLANG_DP_USE_REDUCE_SCATTER", "1")
+        os.environ.setdefault("SGLANG_DP_SHARED_EXPERT_LOCAL", "1")
+        os.environ.setdefault("SGLANG_SHARED_EXPERT_TP1", "1")
         if not torch.cuda.is_available():
             torch.cuda.synchronize = lambda *args, **kwargs: None
             torch.cuda.empty_cache = lambda *args, **kwargs: None
@@ -106,6 +109,60 @@ class GaudiRTSRTPlatform(SRTPlatform):
     def get_default_attention_backend(self):
         return "gaudirt"
 
+    def get_dsv4_attn_backend_cls(self):
+        from .dsv4_attn import GaudiRTDSV4AttnBackend
+
+        return GaudiRTDSV4AttnBackend
+
+    def get_dsv4_kv_pool_cls(self):
+        from .dsv4_attn import GaudiRTDSV4TokenToKVPool
+
+        return GaudiRTDSV4TokenToKVPool
+
+    def get_mhc_ops(self):
+        from .dsv4_ops import get_mhc_ops
+
+        return get_mhc_ops()
+
+    def has_dsv4_rope_tail(self) -> bool:
+        return True
+
+    def apply_dsv4_rope_tail(
+        self, x, layer, positions, *, inverse: bool = False, quant_fp8_g32: bool = False
+    ):
+        from .dsv4_ops import apply_dsv4_rope_tail
+
+        return apply_dsv4_rope_tail(
+            x, layer, positions, inverse=inverse, quant_fp8_g32=quant_fp8_g32
+        )
+
+    def apply_dsv4_wo_a(self, o, wo_a):
+        from .dsv4_ops import apply_dsv4_wo_a
+
+        return apply_dsv4_wo_a(o, wo_a)
+
+    def apply_silu_and_mul_clamp(self, gate_up, limit: float):
+        from .dsv4_ops import apply_silu_and_mul_clamp
+
+        return apply_silu_and_mul_clamp(gate_up, limit)
+
+    def apply_engram_gate(
+        self,
+        x,
+        kv,
+        q_weight,
+        k_weight,
+        eps: float,
+        clamp_value: float,
+        input_ids=None,
+        image_token_id=None,
+    ):
+        from .dsv4_ops import apply_engram_gate
+
+        return apply_engram_gate(
+            x, kv, q_weight, k_weight, eps, clamp_value, input_ids, image_token_id
+        )
+
     def validate_input_token_ids(self, input_ids, vocabulary_size):
         if vocabulary_size <= 0 or any(sequence is None for sequence in input_ids) or any(
             token < 0 or token >= vocabulary_size
@@ -143,11 +200,19 @@ class GaudiRTSRTPlatform(SRTPlatform):
             raise ValueError(
                 f"GaudiRT requires ep_size in {{1,2,4,8}} dividing tp_size ({server_args.tp_size}), got {ep_size}"
             )
-        if any(getattr(server_args, name) != 1 for name in (
-            "pp_size", "dp_size", "nnodes",
+        dp_size = getattr(server_args, "dp_size", 1)
+        enable_dp_attn = bool(getattr(server_args, "enable_dp_attention", False))
+        dp_ok = (dp_size == 1) or (
+            enable_dp_attn and dp_size == server_args.tp_size and ep_size == server_args.tp_size
+        )
+        if not dp_ok or any(getattr(server_args, name) != 1 for name in (
+            "pp_size", "nnodes",
             "tokenizer_worker_num", "detokenizer_worker_num",
         )):
-            raise ValueError("GaudiRT currently requires pp=dp=nnodes=1 and one tokenizer/detokenizer worker")
+            raise ValueError(
+                "GaudiRT requires pp=nnodes=1, one tokenizer/detokenizer worker, and either dp=1 "
+                "or DP-attention with dp_size==ep_size==tp_size"
+            )
         if server_args.page_size is not None and (not isinstance(server_args.page_size, int) or server_args.page_size < 1):
             raise ValueError("GaudiRT supports positive integer KV page sizes")
         if server_args.page_size is None:
@@ -210,6 +275,23 @@ class GaudiRTSRTPlatform(SRTPlatform):
                     or "linear_attention" in (text_cfg.get("layer_types") or ())
                 ):
                     server_args.disable_radix_cache = True
+                model_type = str(cfg.get("model_type") or text_cfg.get("model_type") or "")
+                if model_type.startswith("deepseek_v4") or "compress_ratios" in text_cfg:
+                    server_args.disable_radix_cache = True
+                    server_args.chunked_prefill_size = -1
+                    if getattr(server_args, "max_running_requests", None) is None:
+                        server_args.max_running_requests = 64
+                    if getattr(server_args, "attention_backend", None) in (None, "gaudirt"):
+                        server_args.attention_backend = "dsv4"
+                    os.environ.setdefault("SGLANG_ENABLE_DSV41_ENGRAM_HOST_TABLE", "1")
+                    os.environ.setdefault("SGLANG_DSV41_ENGRAM_HOST_TABLE_LAYOUT", "shared")
+        if getattr(server_args, "enable_dp_attention", False):
+            server_args.enable_dp_lm_head = True
+            os.environ.setdefault("SGLANG_DP_USE_REDUCE_SCATTER", "1")
+            os.environ.setdefault("SGLANG_DP_SHARED_EXPERT_LOCAL", "1")
+
+    def prefers_dp_max_len_padding(self) -> bool:
+        return True
 
     @contextmanager
     def rope_cache_initialization_context(self):
@@ -237,16 +319,21 @@ class GaudiRTSRTPlatform(SRTPlatform):
             self.init_backend()
         from gaudirt.compiler import compile
         from sglang.srt.model_executor.forward_context import get_attn_backend
+        from .dsv4_ops import prepare_model_dsv4_static_bindings
         from .hybrid_attn import prepare_model_hybrid_static_bindings
         from .moe import prepare_model_moe_static_bindings
         from .ple import prepare_model_ple_static_bindings, run_ple_pre_forward
 
         bound_model = getattr(forward, "__self__", None)
         ple_layers = []
+        dsv4_engram_state = None
         if isinstance(bound_model, torch.nn.Module):
             prepare_model_moe_static_bindings(bound_model)
             prepare_model_hybrid_static_bindings(bound_model)
             ple_layers = prepare_model_ple_static_bindings(bound_model)
+            dsv4_engram_state = prepare_model_dsv4_static_bindings(bound_model)
+
+        active_engram_rows = [None]
 
         def _prepare_capture():
             be = get_attn_backend()
@@ -254,6 +341,10 @@ class GaudiRTSRTPlatform(SRTPlatform):
                 mark_fn = getattr(sub, "mark_capture_inputs", None)
                 if mark_fn is not None:
                     mark_fn()
+            if active_engram_rows[0] is not None:
+                for t in active_engram_rows[0]:
+                    if isinstance(t, torch.Tensor):
+                        torch._dynamo.mark_dynamic(t, 0)
             if ple_layers:
                 from sglang.srt.model_executor.forward_context import get_req_to_token_pool
 
@@ -271,6 +362,10 @@ class GaudiRTSRTPlatform(SRTPlatform):
         def _wrapped_forward(input_ids, positions, forward_batch, *args, **kwargs):
             if ple_layers:
                 run_ple_pre_forward(ple_layers, input_ids, forward_batch)
+            if dsv4_engram_state is not None:
+                staged = dsv4_engram_state.stage_for_batch(input_ids, forward_batch)
+                forward_batch.engram_staged_rows = staged
+                active_engram_rows[0] = staged
             # Mask batch-size-length Python lists that are dead inside compiled forward so
             # Dynamo does not install len(list) == B guards and recompile for every batch size.
             saved = []
@@ -313,8 +408,14 @@ class GaudiRTSRTPlatform(SRTPlatform):
         except ImportError:
             LazyValue = None
 
-        # Resolve module-global _forced_backend sentinel before Dynamo traces.
+        # Resolve module-global sentinels before Dynamo traces.
         get_fused_op_backend()
+        try:
+            from sglang.srt.layers.cp.cp_decode_attn_tp import get_cp_decode_attn_tp_ctx
+
+            get_cp_decode_attn_tp_ctx()
+        except Exception:
+            pass
 
         for mod in model.modules():
             attn_mha = getattr(mod, "attn_mha", None)

@@ -1,9 +1,53 @@
 """Load-time preparation and dispatch for the supported OCP block-FP8 scheme."""
 
+import gaudirt
 import torch
+import torch.nn.functional as F
 from torch.nn import Parameter
 
 from gaudirt.fp8_codec import reencode_e4m3fn_half
+
+
+def prepare_dense_block32_weight(layer, scale_name):
+    """Expand [32, 32] OCP FP8 + UE8M0/FP32 block scales into exact-operand BF16 weight."""
+    if getattr(layer, "input_scale", None) is not None:
+        raise ValueError("GaudiRT FP8 block32: static activation scales are not implemented")
+    weight = layer.weight
+    scales = getattr(layer, scale_name)
+    if weight.dtype != torch.float8_e4m3fn or weight.ndim != 2 or scales.ndim != 2:
+        raise ValueError("GaudiRT FP8 block32: expected 2D OCP FP8 weight and 2D block scales")
+    n, k = weight.shape
+    if n <= 0 or k <= 0 or n % 32 or k % 32 or tuple(scales.shape) != (n // 32, k // 32):
+        raise ValueError(
+            f"GaudiRT FP8 block32: shape mismatch weight={tuple(weight.shape)} scales={tuple(scales.shape)}"
+        )
+    if scales.dtype in (torch.float8_e8m0fnu, torch.uint8) and weight.device.type == "gaudirt":
+        bf16_w = torch.ops.gaudirt.dequant_fp8_g32_to_bf16(
+            weight.detach().contiguous(), scales.detach().contiguous()
+        )
+        del weight, scales
+        layer.weight = None
+        setattr(layer, scale_name, None)
+        layer.weight = Parameter(gaudirt.mark_static(bf16_w), requires_grad=False)
+        layer.input_scale = None
+        layer._gaudirt_fp8_g32_bf16 = True
+        return
+    device = weight.device
+    raw_w = weight.detach().cpu().contiguous()
+    raw_s = scales.detach().cpu().contiguous()
+    w_f32 = raw_w.to(torch.float32).reshape(n // 32, 32, k // 32, 32)
+    s_f32 = raw_s.to(torch.float32)
+    bf16_w = (w_f32 * s_f32[:, None, :, None]).reshape(n, k).to(torch.bfloat16).contiguous()
+    del weight, scales, raw_w, raw_s
+    layer.weight = None
+    setattr(layer, scale_name, None)
+    layer.weight = Parameter(gaudirt.mark_static(bf16_w.to(device)), requires_grad=False)
+    layer.input_scale = None
+    layer._gaudirt_fp8_g32_bf16 = True
+
+
+def dense_block32_linear(input, weight, bias=None):
+    return F.linear(torch.ops.gaudirt.act_qdq_fp8_g32(input), weight, bias)
 
 
 def prepare_block_weight(layer, scale_name):

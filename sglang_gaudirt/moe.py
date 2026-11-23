@@ -46,6 +46,8 @@ def _run_gaudirt_fused_moe(
     w13_s: torch.Tensor | None,
     w2_s: torch.Tensor | None,
     quant_mode: int,
+    w13_col_exp: torch.Tensor | None = None,
+    w2_col_exp: torch.Tensor | None = None,
 ):
     from sglang.srt.layers.moe.token_dispatcher import StandardCombineInput
 
@@ -77,6 +79,8 @@ def _run_gaudirt_fused_moe(
         int(layer.moe_ep_rank),
         int(layer.moe_ep_size),
         clamp_limit,
+        w13_col_exp,
+        w2_col_exp,
     )
     if (
         not getattr(layer, "should_fuse_routed_scaling_factor_in_topk", False)
@@ -86,20 +90,20 @@ def _run_gaudirt_fused_moe(
     return StandardCombineInput(hidden_states=out)
 
 
+def _stage_mxfp4_col_exponents(layer: torch.nn.Module, s13_name: str, s2_name: str) -> None:
+    """Precompute static per-column E8M0 exponent offsets [E, N] on TPC via gk_mxfp4_col_exp_u8_v1."""
+    for s_name, c_name in ((s13_name, "_gaudirt_w13_col_exp"), (s2_name, "_gaudirt_w2_col_exp")):
+        s = getattr(layer, s_name)
+        col_exp = torch.ops.gaudirt.mxfp4_col_exp(s.detach().contiguous())
+        setattr(layer, c_name, gaudirt.mark_static(col_exp))
+
+
 def _transpose_moe_param_to_kn(layer: torch.nn.Module, name: str) -> None:
     p = getattr(layer, name)
-    kn_cpu = p.detach().cpu().transpose(1, 2).contiguous()
-    if p.is_contiguous():
-        with torch.no_grad():
-            kn_dev = p.detach().view(kn_cpu.shape)
-            kn_dev.copy_(kn_cpu)
-        del kn_cpu
-        setattr(layer, name, Parameter(gaudirt.mark_static(kn_dev), requires_grad=False))
-        return
-    device = p.device
+    kn_dev = torch.ops.gaudirt.transpose_3d_kn(p.detach().contiguous())
     del p
     setattr(layer, name, None)
-    setattr(layer, name, Parameter(gaudirt.mark_static(kn_cpu.to(device)), requires_grad=False))
+    setattr(layer, name, Parameter(gaudirt.mark_static(kn_dev), requires_grad=False))
 
 
 def _ensure_unquant_moe_kn_layout(layer: torch.nn.Module) -> None:
@@ -183,13 +187,20 @@ class GaudiRTFp8MoEMethod(Fp8MoEMethod):
 
 
 class GaudiRTFp8LinearMethod(Fp8LinearMethod):
-    """OOT Block-FP8 (128x128) and channel/tensor FP8 linear method on GaudiRT."""
+    """OOT Block-FP8 (128x128 or 32x32) and channel/tensor FP8 linear method on GaudiRT."""
 
     def process_weights_after_loading(self, layer: torch.nn.Module) -> None:
-        from .fp8 import prepare_block_weight, prepare_channel_weight
+        from .fp8 import (
+            prepare_block_weight,
+            prepare_channel_weight,
+            prepare_dense_block32_weight,
+        )
 
         if self.block_quant:
-            prepare_block_weight(layer, "weight_scale_inv")
+            if tuple(self.weight_block_size) == (32, 32):
+                prepare_dense_block32_weight(layer, "weight_scale_inv")
+            else:
+                prepare_block_weight(layer, "weight_scale_inv")
         else:
             prepare_channel_weight(layer, "weight_scale")
 
@@ -199,9 +210,11 @@ class GaudiRTFp8LinearMethod(Fp8LinearMethod):
         x: torch.Tensor,
         bias: torch.Tensor | None = None,
     ) -> torch.Tensor:
-        from .fp8 import block_fp8_linear, fp8_linear
+        from .fp8 import block_fp8_linear, dense_block32_linear, fp8_linear
 
         if self.block_quant:
+            if getattr(layer, "_gaudirt_fp8_g32_bf16", False):
+                return dense_block32_linear(x, layer.weight, bias=bias)
             return block_fp8_linear(
                 x, layer.weight, self.weight_block_size, layer.weight_scale_inv, bias=bias
             )
@@ -209,7 +222,7 @@ class GaudiRTFp8LinearMethod(Fp8LinearMethod):
 
 
 class GaudiRTFp8Config(Fp8Config):
-    """OOT Fp8Config dispatching LinearBase and FusedMoE layers to GaudiRT FP8 methods."""
+    """OOT Fp8Config dispatching LinearBase and FusedMoE layers to GaudiRT FP8/MXFP4 methods."""
 
     def get_quant_method(self, layer: torch.nn.Module, prefix: str):
         from sglang.srt.layers.linear import LinearBase
@@ -233,7 +246,12 @@ class GaudiRTFp8Config(Fp8Config):
                     layer.use_triton_kernels, layer.use_flashinfer_trtllm_moe
                 )
             if getattr(self, "is_fp4_experts", False):
-                raise ValueError("GaudiRT FP8 MoE does not support FP4 experts")
+                return GaudiRTMxfp4MoEMethod(
+                    prefix=prefix,
+                    scale_param_suffix="_scale_inv",
+                    weight_dtype=torch.int8,
+                    scale_dtype=torch.float8_e8m0fnu,
+                )
             return GaudiRTFp8MoEMethod(self)
         return super().get_quant_method(layer, prefix)
 
@@ -295,10 +313,21 @@ class GaudiRTMxfp4MoEMethod(_load_fused_moe_method_base()):
 
     fuse_routed_scaling_factor_in_topk = True
 
-    def __init__(self, prefix: str = ""):
+    def __init__(
+        self,
+        prefix: str = "",
+        scale_param_suffix: str = "_scale",
+        weight_dtype: torch.dtype = torch.uint8,
+        scale_dtype: torch.dtype = torch.uint8,
+    ):
         super().__init__()
         self.prefix = prefix
         self.with_bias = False
+        self.scale_param_suffix = scale_param_suffix
+        self.w13_scale_name = f"w13_weight{scale_param_suffix}"
+        self.w2_scale_name = f"w2_weight{scale_param_suffix}"
+        self.weight_dtype = weight_dtype
+        self.scale_dtype = scale_dtype
 
     def create_weights(
         self,
@@ -330,41 +359,45 @@ class GaudiRTMxfp4MoEMethod(_load_fused_moe_method_base()):
         num_local = int(layer.num_local_experts)
         w13_rows = 2 * intermediate_size_per_partition
         w13_weight = Parameter(
-            torch.zeros(num_local, w13_rows, hidden_size // 2, dtype=torch.uint8),
+            torch.zeros(num_local, w13_rows, hidden_size // 2, dtype=torch.uint8).view(self.weight_dtype),
             requires_grad=False,
         )
         layer.register_parameter("w13_weight", w13_weight)
         set_weight_attrs(w13_weight, extra_weight_attrs)
 
         w13_weight_scale = Parameter(
-            torch.zeros(num_local, w13_rows, hidden_size // 32, dtype=torch.uint8),
+            torch.zeros(num_local, w13_rows, hidden_size // 32, dtype=torch.uint8).view(self.scale_dtype),
             requires_grad=False,
         )
-        layer.register_parameter("w13_weight_scale", w13_weight_scale)
+        layer.register_parameter(self.w13_scale_name, w13_weight_scale)
         set_weight_attrs(w13_weight_scale, extra_weight_attrs)
         w13_weight_scale.quant_method = "group"
 
         w2_weight = Parameter(
-            torch.zeros(num_local, hidden_size, intermediate_size_per_partition // 2, dtype=torch.uint8),
+            torch.zeros(num_local, hidden_size, intermediate_size_per_partition // 2, dtype=torch.uint8).view(self.weight_dtype),
             requires_grad=False,
         )
         layer.register_parameter("w2_weight", w2_weight)
         set_weight_attrs(w2_weight, extra_weight_attrs)
 
         w2_weight_scale = Parameter(
-            torch.zeros(num_local, hidden_size, intermediate_size_per_partition // 32, dtype=torch.uint8),
+            torch.zeros(num_local, hidden_size, intermediate_size_per_partition // 32, dtype=torch.uint8).view(self.scale_dtype),
             requires_grad=False,
         )
-        layer.register_parameter("w2_weight_scale", w2_weight_scale)
+        layer.register_parameter(self.w2_scale_name, w2_weight_scale)
         set_weight_attrs(w2_weight_scale, extra_weight_attrs)
         w2_weight_scale.quant_method = "group"
 
     def process_weights_after_loading(self, layer: torch.nn.Module) -> None:
-        for name in ("w13_weight", "w2_weight", "w13_weight_scale", "w2_weight_scale"):
+        for name in ("w13_weight", "w2_weight", self.w13_scale_name, self.w2_scale_name):
             tensor = getattr(layer, name)
+            if tensor.element_size() != 1:
+                raise ValueError(f"GaudiRT MXFP4 MoE expected 1-byte {name}, got {tensor.dtype}")
             if tensor.dtype != torch.uint8:
-                raise ValueError(f"GaudiRT MXFP4 MoE expected uint8 {name}, got {tensor.dtype}")
+                u8 = tensor.detach().view(torch.uint8)
+                setattr(layer, name, Parameter(u8, requires_grad=False))
             _transpose_moe_param_to_kn(layer, name)
+        _stage_mxfp4_col_exponents(layer, self.w13_scale_name, self.w2_scale_name)
         layer._gaudirt_moe_kn = True
 
     def create_moe_runner(self, layer: torch.nn.Module, moe_runner_config) -> None:
@@ -378,9 +411,11 @@ class GaudiRTMxfp4MoEMethod(_load_fused_moe_method_base()):
             dispatch_output,
             layer.w13_weight,
             layer.w2_weight,
-            layer.w13_weight_scale,
-            layer.w2_weight_scale,
+            getattr(layer, self.w13_scale_name),
+            getattr(layer, self.w2_scale_name),
             quant_mode=2,
+            w13_col_exp=getattr(layer, "_gaudirt_w13_col_exp", None),
+            w2_col_exp=getattr(layer, "_gaudirt_w2_col_exp", None),
         )
 
 
@@ -469,6 +504,7 @@ class GaudiRTQuarkW4A4MXFp4MoE(QuarkW4A4MXFp4MoE):
             if tensor.dtype != torch.uint8:
                 raise ValueError(f"GaudiRT Quark MXFP4 MoE expected uint8 {name}, got {tensor.dtype}")
             _transpose_moe_param_to_kn(layer, name)
+        _stage_mxfp4_col_exponents(layer, "w13_weight_scale", "w2_weight_scale")
         layer._gaudirt_moe_kn = True
 
     def create_moe_runner(self, layer: torch.nn.Module, moe_runner_config) -> None:
@@ -485,6 +521,8 @@ class GaudiRTQuarkW4A4MXFp4MoE(QuarkW4A4MXFp4MoE):
             layer.w13_weight_scale,
             layer.w2_weight_scale,
             quant_mode=2,
+            w13_col_exp=getattr(layer, "_gaudirt_w13_col_exp", None),
+            w2_col_exp=getattr(layer, "_gaudirt_w2_col_exp", None),
         )
 
 
@@ -559,14 +597,12 @@ def _gaudirt_topk_forward(
     )
     if num_fused_shared != 0:
         raise ValueError("GaudiRT TopK requires num_fused_shared_experts == 0")
-    if getattr(cfg, "sqrtsoftplus_log1p", False):
-        raise ValueError("GaudiRT TopK does not support sqrtsoftplus_log1p")
     if num_token_non_padded is not None:
         raise ValueError("GaudiRT TopK does not support num_token_non_padded")
     if expert_location_dispatch_info is not None:
         raise ValueError("GaudiRT TopK does not support expert_location_dispatch_info")
-    if dynamic_expert_bias is not None:
-        raise ValueError("GaudiRT TopK does not support dynamic_expert_bias")
+    if dynamic_expert_bias is not None and dynamic_expert_bias.ndim != 1:
+        raise ValueError("GaudiRT TopK does not support 2D dynamic_expert_bias")
     if router_logits_partials is not None:
         raise ValueError("GaudiRT TopK does not support router_logits_partials")
     if cfg.use_grouped_topk and not (
@@ -580,6 +616,8 @@ def _gaudirt_topk_forward(
         scoring_mode = 0
     elif cfg.scoring_func == "sigmoid":
         scoring_mode = 1
+    elif cfg.scoring_func == "sqrtsoftplus":
+        scoring_mode = 2
     else:
         raise ValueError(f"GaudiRT TopK does not support scoring_func={cfg.scoring_func!r}")
 
@@ -592,7 +630,9 @@ def _gaudirt_topk_forward(
     logits_2d = router_logits if router_logits.ndim == 2 else router_logits.reshape(-1, router_logits.shape[-1])
 
     cb_f32 = getattr(self, "_gaudirt_cb_f32", None)
-    if cb_f32 is None and cfg.correction_bias is not None:
+    if dynamic_expert_bias is not None:
+        cb_f32 = dynamic_expert_bias if dynamic_expert_bias.dtype == torch.float32 else dynamic_expert_bias.to(dtype=torch.float32)
+    elif cb_f32 is None and cfg.correction_bias is not None:
         cb = cfg.correction_bias
         cb_f32 = cb if cb.dtype == torch.float32 else cb.to(dtype=torch.float32)
 

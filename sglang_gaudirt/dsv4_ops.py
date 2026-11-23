@@ -1,0 +1,375 @@
+"""GaudiRT OOT primitives and load-time preparation for DeepSeek-V4 / V4.1."""
+
+from __future__ import annotations
+
+import gaudirt
+import torch
+
+
+def build_rope_tables_from_freqs_cis(freqs_cis: torch.Tensor, device: torch.device) -> tuple[torch.Tensor, torch.Tensor]:
+    """Build dual FP32 [max_pos, 128] RoPE tables from complex or real [max_pos, 32] freqs_cis.
+
+    Returns:
+      - rope_table: cos in cols [32..63], sin in cols [96..127] (for gk_rope_tail_bf16_v1).
+      - rope_pairs: duplicated pairs [c0,c0,...] in [0..63], [s0,s0,...] in [64..127]
+        (for gk_rope_last64_bf16_v1 used by indexer/key_source).
+    """
+    fc = freqs_cis.detach().cpu()
+    if torch.is_complex(fc):
+        cos_t = fc.real.to(torch.float32).contiguous()
+        sin_t = fc.imag.to(torch.float32).contiguous()
+    elif fc.ndim == 2 and fc.shape[1] == 64:
+        cos_t = fc[:, 0::2].to(torch.float32).contiguous()
+        sin_t = fc[:, 1::2].to(torch.float32).contiguous()
+    elif fc.ndim == 3 and fc.shape[-1] == 2:
+        cos_t = fc[..., 0].to(torch.float32).contiguous()
+        sin_t = fc[..., 1].to(torch.float32).contiguous()
+    else:
+        raise ValueError(f"GaudiRT DSV4: unsupported freqs_cis shape={tuple(fc.shape)} dtype={fc.dtype}")
+    max_pos, half = cos_t.shape
+    if half != 32:
+        raise ValueError(f"GaudiRT DSV4: expected rotary half-dim 32 (rope_dim=64), got {half}")
+
+    rope_table = torch.zeros((max_pos, 128), dtype=torch.float32)
+    rope_table[:, 32:64] = cos_t
+    rope_table[:, 96:128] = sin_t
+
+    rope_pairs = torch.zeros((max_pos, 128), dtype=torch.float32)
+    rope_pairs[:, 0:64:2] = cos_t
+    rope_pairs[:, 1:64:2] = cos_t
+    rope_pairs[:, 64:128:2] = sin_t
+    rope_pairs[:, 65:128:2] = sin_t
+
+    return (
+        gaudirt.mark_static(rope_table.to(device=device).contiguous()),
+        gaudirt.mark_static(rope_pairs.to(device=device).contiguous()),
+    )
+
+
+class GaudiRTMhcOps:
+    """Out-of-tree mHC ops backed by GaudiRT BucketProgram kernels."""
+
+    def mix_stats(self, hc, x: torch.Tensor):
+        cfg = hc.cfg
+        x_flat = x.flatten(1)
+        fn = getattr(hc.fn, "_gaudirt_hc_split_bf16", None)
+        if fn is None:
+            fn = hc.fn
+        return torch.ops.gaudirt.mhc_mix_stats(
+            x_flat,
+            fn,
+            hc.scale,
+            hc.base,
+            float(cfg.rms_eps),
+            float(cfg.eps),
+            float(cfg.eps),
+            2.0,
+            int(cfg.sinkhorn_iters),
+        )
+
+    def combine(self, x_flat: torch.Tensor, pre: torch.Tensor) -> torch.Tensor:
+        return torch.ops.gaudirt.mhc_combine(x_flat, pre.reshape(-1, 4))
+
+    def post(
+        self,
+        x: torch.Tensor,
+        residual: torch.Tensor,
+        post_mix: torch.Tensor,
+        comb: torch.Tensor,
+    ) -> torch.Tensor:
+        out_flat = torch.ops.gaudirt.mhc_post(
+            x,
+            residual.flatten(1),
+            post_mix.reshape(-1, 4),
+            comb.reshape(-1, 16),
+        )
+        return out_flat.view(-1, residual.shape[1], residual.shape[2])
+
+
+_MHC_OPS = GaudiRTMhcOps()
+
+
+def get_mhc_ops() -> GaudiRTMhcOps:
+    return _MHC_OPS
+
+
+def apply_dsv4_rope_tail(
+    x: torch.Tensor,
+    layer,
+    positions: torch.Tensor,
+    *,
+    inverse: bool = False,
+    quant_fp8_g32: bool = False,
+) -> torch.Tensor:
+    table = getattr(layer, "_gaudirt_rope_table", None)
+    if table is None:
+        table, pairs = build_rope_tables_from_freqs_cis(layer.freqs_cis, x.device)
+        layer._gaudirt_rope_table = table
+        layer._gaudirt_rope_pairs = pairs
+    pos_i32 = positions if positions.dtype == torch.int32 else positions.to(dtype=torch.int32)
+    out = torch.ops.gaudirt.rope_tail(
+        x, table, pos_i32, int(layer.qk_rope_head_dim), bool(inverse)
+    )
+    if quant_fp8_g32:
+        out = torch.ops.gaudirt.act_qdq_fp8_g32(out)
+    return out
+
+
+def apply_dsv4_wo_a(o: torch.Tensor, wo_a: torch.Tensor) -> torch.Tensor:
+    return torch.ops.gaudirt.grouped_linear(torch.ops.gaudirt.act_qdq_fp8_g32(o), wo_a)
+
+
+def apply_silu_and_mul_clamp(gate_up: torch.Tensor, limit: float) -> torch.Tensor:
+    return torch.ops.gaudirt.silu_and_mul(gate_up, float(limit))
+
+
+def apply_engram_gate(
+    x: torch.Tensor,
+    kv: torch.Tensor,
+    q_weight: torch.Tensor,
+    k_weight: torch.Tensor,
+    eps: float,
+    clamp_value: float,
+    input_ids: torch.Tensor | None = None,
+    image_token_id: int | None = None,
+) -> torch.Tensor:
+    gp = getattr(q_weight, "_gaudirt_gate_product", None)
+    if gp is None:
+        gp = (q_weight.float() * k_weight.float()).contiguous()
+    out = torch.ops.gaudirt.engram_gate(x, kv, gp, float(eps), float(clamp_value))
+    # Multimodal image tokens preserve the un-gated residual; skip when text-only.
+    if input_ids is not None and image_token_id is not None and getattr(x, "_gaudirt_has_mm", False):
+        out = torch.where((input_ids == int(image_token_id))[:, None, None], x, out)
+    return out
+
+
+def _split_hc_fn_bf16(fn_param: torch.Tensor, device: torch.device) -> torch.Tensor:
+    """Split FP32 [24, 4*W] mHC projection weight into BF16 [48, 4*W] ([hi; lo])."""
+    fn_cpu = fn_param.detach().cpu().to(torch.float32).contiguous()
+    if fn_cpu.ndim != 2 or fn_cpu.shape[0] != 24:
+        raise ValueError(f"GaudiRT DSV4 mHC: expected [24, 4*W] fn, got {tuple(fn_cpu.shape)}")
+    hi = fn_cpu.to(torch.bfloat16)
+    lo = (fn_cpu - hi.to(torch.float32)).to(torch.bfloat16)
+    split = torch.cat([hi, lo], dim=0).contiguous()
+    return gaudirt.mark_static(split.to(device=device))
+
+
+class Dsv4EngramState:
+    """Pre-forward CPU host-RAM Engram hasher & stager (zero HBM table footprint)."""
+
+    def __init__(self, hasher, engram_layers: list, device: torch.device):
+        self.hasher = hasher
+        self.engram_layers = engram_layers
+        self.device = device
+        # Move tiny hasher metadata tensors to CPU once so pre-forward hashing runs
+        # without any device-to-host sync or FX graph breaks.
+        for attr in ("token_map", "multipliers", "primes", "offsets", "history"):
+            t = getattr(hasher, attr, None)
+            if isinstance(t, torch.Tensor) and t.device.type != "cpu":
+                setattr(hasher, attr, t.detach().to(device="cpu").contiguous())
+
+    def stage_for_batch(self, input_ids: torch.Tensor, forward_batch) -> list[torch.Tensor]:
+        num_tokens = int(input_ids.shape[0])
+        n_hash_cols = int(self.hasher.offsets.shape[1])
+        if num_tokens == 0:
+            return [
+                torch.empty(
+                    (0, n_hash_cols, layer.embed.dim),
+                    dtype=torch.bfloat16,
+                    device=self.device,
+                )
+                for layer in self.engram_layers
+            ]
+
+        ids_cpu = input_ids.detach().to(device="cpu", dtype=torch.int64)
+        pos_cpu = forward_batch.positions.detach().to(device="cpu", dtype=torch.int64)
+        req_slots_cpu = forward_batch.req_pool_indices.detach().to(device="cpu", dtype=torch.int64)
+        mode = forward_batch.forward_mode
+        bs = int(req_slots_cpu.shape[0])
+        n = int(self.hasher.max_ngram_size)
+
+        from sglang.kernels.ops.embeddings.engram_hash import MODE_DECODE, MODE_EXTEND, MODE_VERIFY
+
+        if self.hasher.history is not None and self.hasher.history.device.type != "cpu":
+            self.hasher.history = self.hasher.history.detach().to(device="cpu").contiguous()
+        history = self.hasher.history
+        hist_via_slots = True
+        orig_mode = getattr(forward_batch, "_original_forward_mode", None)
+        is_idle = mode.is_idle() or (orig_mode is not None and orig_mode.is_idle())
+        if is_idle:
+            return [
+                torch.zeros(
+                    (num_tokens, n_hash_cols, layer.embed.dim),
+                    dtype=torch.bfloat16,
+                    device=self.device,
+                )
+                for layer in self.engram_layers
+            ]
+        orig_num = getattr(forward_batch, "_original_num_tokens", None)
+        real_tokens = min(int(orig_num), num_tokens) if orig_num is not None else num_tokens
+
+        num_real, block, row, starts = real_tokens, 1, None, None
+        req_slots_hist = req_slots_cpu
+        if mode.is_decode():
+            kmode = MODE_DECODE
+            if is_idle:
+                commit_rows = commit_last = None
+            else:
+                commit_rows = req_slots_cpu.clone()
+                if real_tokens < bs:
+                    commit_rows[real_tokens:] = self.hasher.pad_row
+                commit_last = None
+        elif mode.is_target_verify():
+            block = int(forward_batch.spec_info.draft_token_num)
+            kmode = MODE_VERIFY
+            commit_rows = commit_last = None
+        else:
+            lens_cpu_list = forward_batch.extend_seq_lens_cpu
+            if lens_cpu_list is not None:
+                lens = torch.tensor(lens_cpu_list, dtype=torch.int64)
+            else:
+                lens = forward_batch.extend_seq_lens.detach().to(device="cpu", dtype=torch.int64)
+            bs_eff = int(lens.shape[0])
+            req_slots_hist = req_slots_cpu[:bs_eff]
+            starts = torch.zeros_like(lens)
+            if bs_eff > 1:
+                starts[1:] = torch.cumsum(lens[:-1], dim=0)
+            row = torch.repeat_interleave(torch.arange(bs_eff, dtype=torch.int64), lens)
+            num_real = 0 if is_idle else min(real_tokens, int(row.shape[0]))
+            kmode = MODE_EXTEND
+            if forward_batch.engram_history is not None:
+                history = forward_batch.engram_history.detach().to(device="cpu")
+                hist_via_slots = False
+            if is_idle:
+                commit_rows = commit_last = None
+            else:
+                commit_rows = torch.where(
+                    lens > 0, req_slots_hist, torch.tensor(self.hasher.pad_row, dtype=torch.int64)
+                )
+                commit_last = (starts + lens - 1).clamp(0, num_tokens - 1)
+
+        hash_ids, tokens = self.hasher._torch_hash_ids(
+            ids_cpu,
+            pos_cpu,
+            kmode,
+            history[req_slots_hist] if hist_via_slots else history,
+            num_real,
+            block,
+            row,
+            starts,
+        )
+        if commit_rows is not None:
+            last_tokens = tokens if commit_last is None else tokens[commit_last]
+            out_loc = forward_batch.out_cache_loc
+            if out_loc is not None:
+                out_loc_cpu = out_loc.detach().to(device="cpu")
+                if commit_last is not None:
+                    out_loc_cpu = out_loc_cpu[commit_last]
+                commit_rows = torch.where(
+                    out_loc_cpu == 0,
+                    torch.tensor(self.hasher.pad_row, dtype=torch.int64),
+                    commit_rows,
+                )
+            self.hasher.history[commit_rows] = (
+                last_tokens[:, : n - 1].flip(-1).to(self.hasher.history.dtype)
+            )
+
+        staged: list[torch.Tensor] = []
+        for layer in self.engram_layers:
+            emb = layer.embed
+            idx = hash_ids[:, layer.layer_hash_index]  # [T, n_hash_cols] on CPU
+            flat_ids = idx.reshape(-1).to(torch.int64)
+            if emb.host_table is None:
+                raise RuntimeError(
+                    "GaudiRT DSV4 Engram requires host-RAM shared table "
+                    "(SGLANG_ENABLE_DSV41_ENGRAM_HOST_TABLE=1)"
+                )
+            if emb.host_table.layout == "shared":
+                w_rows = emb.weight[flat_ids]
+                s_rows = emb.scale[flat_ids]
+                vals = (
+                    w_rows.to(torch.float32).unflatten(-1, (-1, 32))
+                    * s_rows.to(torch.float32).unsqueeze(-1)
+                ).flatten(-2).to(torch.bfloat16)
+            else:
+                local = flat_ids - emb.row_start
+                owned = (local >= 0) & (local < emb.rows)
+                local = local.clamp(0, max(0, emb.rows - 1))
+                w_rows = emb.weight[local]
+                s_rows = emb.scale[local]
+                vals = (
+                    w_rows.to(torch.float32).unflatten(-1, (-1, 32))
+                    * s_rows.to(torch.float32).unsqueeze(-1)
+                ).flatten(-2).to(torch.bfloat16)
+                vals.masked_fill_(~owned.unsqueeze(-1), 0)
+            vals = vals.view(*idx.shape, emb.dim).contiguous()
+            staged.append(vals.to(device=self.device, non_blocking=False))
+        return staged
+
+
+def prepare_model_dsv4_static_bindings(model: torch.nn.Module) -> Dsv4EngramState | None:
+    """Pre-stage DSV4 mHC BF16-split weights, dual RoPE tables, Engram gate products & CPU stager."""
+    inner = getattr(model, "model", model)
+    layers = getattr(inner, "layers", None)
+    if layers is None:
+        return None
+    is_dsv4 = any(hasattr(layer, "hc_attn_fn") for layer in layers)
+    if not is_dsv4:
+        return None
+
+    rope_cache: dict[int, tuple[torch.Tensor, torch.Tensor]] = {}
+
+    def get_rope_pair(freqs_cis: torch.Tensor, dev: torch.device):
+        key = id(freqs_cis)
+        pair = rope_cache.get(key)
+        if pair is None:
+            pair = build_rope_tables_from_freqs_cis(freqs_cis, dev)
+            rope_cache[key] = pair
+        return pair
+
+    engram_layers = []
+    device = None
+    for layer in layers:
+        if hasattr(layer, "hc_attn_fn"):
+            dev = layer.hc_attn_fn.device
+            device = dev
+            for name in ("hc_attn_fn", "hc_ffn_fn"):
+                fn_p = getattr(layer, name, None)
+                if fn_p is not None and not hasattr(fn_p, "_gaudirt_hc_split_bf16"):
+                    fn_p._gaudirt_hc_split_bf16 = _split_hc_fn_bf16(fn_p, dev)
+            for name in ("hc_attn_scale", "hc_ffn_scale", "hc_attn_base", "hc_ffn_base"):
+                t = getattr(layer, name, None)
+                if t is not None:
+                    gaudirt.mark_static(t)
+
+        attn = getattr(layer, "self_attn", None)
+        if attn is not None and hasattr(attn, "freqs_cis"):
+            dev = attn.attn_sink.device
+            device = dev
+            rt, rp = get_rope_pair(attn.freqs_cis, dev)
+            attn._gaudirt_rope_table = rt
+            attn._gaudirt_rope_pairs = rp
+            gaudirt.mark_static(attn.attn_sink)
+            if getattr(attn, "compressor", None) is not None:
+                c_fc = getattr(attn.compressor, "freqs_cis", attn.freqs_cis)
+                crt, crp = get_rope_pair(c_fc, dev)
+                attn.compressor._gaudirt_rope_table = crt
+                attn.compressor._gaudirt_rope_pairs = crp
+            if getattr(attn, "indexer", None) is not None:
+                i_fc = getattr(attn.indexer, "freqs_cis", attn.freqs_cis)
+                irt, irp = get_rope_pair(i_fc, dev)
+                attn.indexer._gaudirt_rope_table = irt
+                attn.indexer._gaudirt_rope_pairs = irp
+
+        engram = getattr(layer, "engram", None)
+        if engram is not None:
+            dev = engram.q_weight.device
+            device = dev
+            gp = (engram.q_weight.detach().float() * engram.k_weight.detach().float()).contiguous()
+            engram.q_weight._gaudirt_gate_product = gaudirt.mark_static(gp)
+            engram_layers.append(engram)
+
+    hasher = getattr(inner, "engram_hasher", None)
+    if hasher is not None and engram_layers and device is not None:
+        return Dsv4EngramState(hasher, engram_layers, device)
+    return None
