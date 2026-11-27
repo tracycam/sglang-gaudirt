@@ -2,10 +2,6 @@
 
 from __future__ import annotations
 
-import ctypes
-import os
-import threading
-
 import gaudirt
 import torch
 
@@ -167,186 +163,12 @@ class Dsv4EngramState:
         self._e4m3_lut = torch.arange(256, dtype=torch.uint8).view(torch.float8_e4m3fn).to(torch.float32)
         self._e8m0_lut = torch.arange(256, dtype=torch.uint8).view(torch.float8_e8m0fnu).to(torch.float32)
         self._idle_zeros: dict[int, list[torch.Tensor]] = {}
-        self._pread_fds: dict[str, int] = {}
-        self._mmap_pread: dict[int, tuple[int, int, int, int, int, int, int, int]] = {}
         # Move tiny hasher metadata tensors to CPU once so pre-forward hashing runs
         # without any device-to-host sync or FX graph breaks.
         for attr in ("token_map", "multipliers", "primes", "offsets", "history"):
             t = getattr(hasher, attr, None)
             if isinstance(t, torch.Tensor) and t.device.type != "cpu":
                 setattr(hasher, attr, t.detach().to(device="cpu").contiguous())
-        self._init_mmap_backing()
-
-    @staticmethod
-    def _resolve_proc_maps(ptrs: list[int]) -> dict[int, tuple[str, int]]:
-        out: dict[int, tuple[str, int]] = {}
-        if not ptrs:
-            return out
-        try:
-            with open("/proc/self/maps", "r", encoding="utf-8") as mf:
-                for line in mf:
-                    parts = line.split(None, 5)
-                    if len(parts) < 6:
-                        continue
-                    path = parts[5].strip()
-                    if not path.startswith("/") or path.endswith(" (deleted)"):
-                        continue
-                    lo_s, hi_s = parts[0].split("-")
-                    lo, hi = int(lo_s, 16), int(hi_s, 16)
-                    base_off = int(parts[2], 16)
-                    for ptr in ptrs:
-                        if lo <= ptr < hi and ptr not in out:
-                            out[ptr] = (path, base_off + (ptr - lo))
-                    if len(out) == len(ptrs):
-                        break
-        except OSError:
-            return {}
-        return out
-
-    def _init_mmap_backing(self) -> None:
-        # For file-backed mmap Engram tables:
-        # 1. Advise MADV_RANDOM / POSIX_FADV_RANDOM on all ranks to prevent 128 KB
-        #    kernel readahead amplification on random 256-byte row lookups.
-        # 2. Bind direct os.pread() offsets (zero per-process minor PTE page faults
-        #    and zero 4KB TLB pollution across 8 workers).
-        # 3. On rank 0 only, asynchronously warm any cold chunks into host page cache
-        #    using mincore + sequential pread whenever MemAvailable has >= 64 GiB headroom.
-        mmap_embeds: list = []
-        ptrs: list[int] = []
-        regions: list[tuple[int, int]] = []
-        total_bytes = 0
-        for layer in self.engram_layers:
-            emb = getattr(layer, "embed", None)
-            ht = getattr(emb, "host_table", None)
-            if ht is None or getattr(ht, "layout", None) != "mmap":
-                continue
-            w = getattr(emb, "weight", None)
-            s = getattr(emb, "scale", None)
-            if not (
-                isinstance(w, torch.Tensor) and w.device.type == "cpu" and w.is_contiguous() and w.ndim == 2
-                and isinstance(s, torch.Tensor) and s.device.type == "cpu" and s.is_contiguous() and s.ndim == 2
-            ):
-                continue
-            mmap_embeds.append((emb, w, s))
-            w_ptr, s_ptr = int(w.data_ptr()), int(s.data_ptr())
-            w_bytes = int(w.numel()) * int(w.element_size())
-            s_bytes = int(s.numel()) * int(s.element_size())
-            ptrs.extend((w_ptr, s_ptr))
-            regions.extend(((w_ptr, w_bytes), (s_ptr, s_bytes)))
-            total_bytes += w_bytes + s_bytes
-        if not mmap_embeds:
-            return
-
-        page_size = os.sysconf("SC_PAGE_SIZE")
-        libc = None
-        try:
-            libc = ctypes.CDLL("libc.so.6")
-            libc.madvise.argtypes = [ctypes.c_void_p, ctypes.c_size_t, ctypes.c_int]
-            libc.madvise.restype = ctypes.c_int
-            libc.mincore.argtypes = [ctypes.c_void_p, ctypes.c_size_t, ctypes.c_void_p]
-            libc.mincore.restype = ctypes.c_int
-            madv_random = 1
-            for base, length in regions:
-                aligned = base & ~(page_size - 1)
-                libc.madvise(ctypes.c_void_p(aligned), ctypes.c_size_t((base + length) - aligned), madv_random)
-        except Exception:
-            libc = None
-
-        resolved = self._resolve_proc_maps(ptrs)
-        prefetch_jobs: list[tuple[str, int, int, int]] = []
-        for emb, w, s in mmap_embeds:
-            rw = resolved.get(int(w.data_ptr()))
-            rs = resolved.get(int(s.data_ptr()))
-            if rw is None or rs is None:
-                continue
-            w_path, w_off = rw
-            s_path, s_off = rs
-            try:
-                for path in (w_path, s_path):
-                    if path not in self._pread_fds:
-                        fd = os.open(path, os.O_RDONLY)
-                        try:
-                            os.posix_fadvise(fd, 0, 0, os.POSIX_FADV_RANDOM)
-                        except OSError:
-                            pass
-                        self._pread_fds[path] = fd
-            except OSError:
-                continue
-            fd_w = self._pread_fds[w_path]
-            fd_s = self._pread_fds[s_path]
-            w_cols = int(w.shape[1])
-            s_cols = int(s.shape[1])
-            w_row_bytes = w_cols * int(w.element_size())
-            s_row_bytes = s_cols * int(s.element_size())
-            self._mmap_pread[id(emb)] = (fd_w, w_off, w_row_bytes, fd_s, s_off, s_row_bytes, w_cols, s_cols)
-            prefetch_jobs.append((w_path, w_off, int(w.data_ptr()), int(w.numel()) * int(w.element_size())))
-            prefetch_jobs.append((s_path, s_off, int(s.data_ptr()), int(s.numel()) * int(s.element_size())))
-
-        if getattr(self.device, "index", 0) != 0 or not prefetch_jobs:
-            return
-        avail_bytes = 0
-        try:
-            with open("/proc/meminfo", "r", encoding="utf-8") as f:
-                for line in f:
-                    if line.startswith("MemAvailable:"):
-                        avail_bytes = int(line.split()[1]) * 1024
-                        break
-        except OSError:
-            return
-        if avail_bytes < total_bytes + (64 << 30):
-            return
-
-        def _warm_worker() -> None:
-            chunk = 64 * 1024 * 1024
-            read_step = 8 * 1024 * 1024
-            seq_fds: dict[str, int] = {}
-            try:
-                for path, file_off, mem_ptr, length in prefetch_jobs:
-                    if path not in seq_fds:
-                        sfd = os.open(path, os.O_RDONLY)
-                        try:
-                            os.posix_fadvise(sfd, 0, 0, os.POSIX_FADV_SEQUENTIAL)
-                        except OSError:
-                            pass
-                        seq_fds[path] = sfd
-                    fd = seq_fds[path]
-                    pos = 0
-                    while pos < length:
-                        span = min(chunk, length - pos)
-                        need_read = True
-                        if libc is not None:
-                            aligned = (mem_ptr + pos) & ~(page_size - 1)
-                            span_al = (mem_ptr + pos + span) - aligned
-                            npages = (span_al + page_size - 1) // page_size
-                            vec = (ctypes.c_ubyte * npages)()
-                            if libc.mincore(ctypes.c_void_p(aligned), ctypes.c_size_t(span_al), vec) == 0:
-                                if all(b & 1 for b in vec):
-                                    need_read = False
-                        if need_read:
-                            end = pos + span
-                            cur = pos
-                            while cur < end:
-                                n = min(read_step, end - cur)
-                                os.pread(fd, n, file_off + cur)
-                                cur += n
-                        pos += span
-            except OSError:
-                return
-            finally:
-                for sfd in seq_fds.values():
-                    try:
-                        os.close(sfd)
-                    except OSError:
-                        pass
-
-        threading.Thread(target=_warm_worker, name="dsv4-engram-prefetch", daemon=True).start()
-
-    def __del__(self) -> None:
-        for fd in getattr(self, "_pread_fds", {}).values():
-            try:
-                os.close(fd)
-            except OSError:
-                pass
 
     def _get_idle_zeros(self, num_tokens: int, n_hash_cols: int) -> list[torch.Tensor]:
         cached = self._idle_zeros.get(num_tokens)
@@ -460,16 +282,12 @@ class Dsv4EngramState:
             )
             commit_last = (starts + lens - 1).clamp(0, num_tokens - 1)
 
-        # Upstream _torch_hash_ids builds full [num_tokens, n] tokens for MODE_DECODE
-        # and then appends (num_tokens - num_real) rows if num_real < num_tokens; pass
-        # num_tokens for MODE_DECODE so tokens and blocked always match [num_tokens, n].
-        hash_num_real = num_tokens if kmode == MODE_DECODE else num_real
         hash_ids, tokens = self.hasher._torch_hash_ids(
             ids_cpu,
             pos_cpu,
             kmode,
             history[req_slots_hist] if hist_via_slots else history,
-            hash_num_real,
+            num_real,
             block,
             row,
             starts,
@@ -505,22 +323,7 @@ class Dsv4EngramState:
             if flat_ids.numel() == 0:
                 vals = torch.empty((0, emb.dim), dtype=torch.bfloat16)
             elif emb.host_table.layout in ("shared", "mmap"):
-                pread_info = self._mmap_pread.get(id(emb))
-                if pread_info is not None:
-                    fd_w, off_w, w_rb, fd_s, off_s, s_rb, w_cols, s_cols = pread_info
-                    n_rows = int(flat_ids.numel())
-                    w_buf = bytearray(n_rows * w_rb)
-                    s_buf = bytearray(n_rows * s_rb)
-                    w_mv = memoryview(w_buf)
-                    s_mv = memoryview(s_buf)
-                    for i, r in enumerate(flat_ids.tolist()):
-                        w_mv[i * w_rb : (i + 1) * w_rb] = os.pread(fd_w, w_rb, off_w + r * w_rb)
-                        s_mv[i * s_rb : (i + 1) * s_rb] = os.pread(fd_s, s_rb, off_s + r * s_rb)
-                    w_u8 = torch.frombuffer(w_buf, dtype=torch.uint8).view(n_rows, w_cols)
-                    s_u8 = torch.frombuffer(s_buf, dtype=torch.uint8).view(n_rows, s_cols)
-                else:
-                    w_u8 = emb.weight[flat_ids].view(torch.uint8)
-                    s_u8 = emb.scale[flat_ids].view(torch.uint8)
+                w_u8, s_u8 = emb.gather_host_u8(flat_ids)
                 vals = (
                     self._e4m3_lut[w_u8.to(torch.int64)].unflatten(-1, (-1, 32))
                     * self._e8m0_lut[s_u8.to(torch.int64)].unsqueeze(-1)

@@ -670,7 +670,28 @@
          # (trangdough) pplx-kernels a2a is a symmetric collective: every EP rank
 --- a/python/sglang/srt/layers/engram.py
 +++ b/python/sglang/srt/layers/engram.py
-@@ -689,15 +689,21 @@
+@@ -14,6 +14,7 @@
+ import mmap
+ import os
+ import re
++import threading
+ import time
+ from typing import Optional
+ 
+@@ -481,7 +482,11 @@
+         shifts = torch.arange(n, device=device)
+         if kmode == MODE_DECODE:
+             tokens = torch.cat(
+-                [input_ids.unsqueeze(-1), history.to(torch.int64).flip(-1)], dim=-1
++                [
++                    input_ids[:num_real].unsqueeze(-1),
++                    history[:num_real].to(torch.int64).flip(-1),
++                ],
++                dim=-1,
+             )
+         else:
+             t = torch.arange(num_real, device=device)
+@@ -689,15 +694,23 @@
      """
  
      def __init__(self, layout: str, nbytes: int, name: str, group):
@@ -690,11 +711,13 @@
 +            self.mm = None
 +            self.bytes = None
 +            self.device_ptr = 0
++            self._pread_fds: dict[str, int] = {}
++            self._mmap_pread: tuple[int, int, int, int, int, int, int, int] | None = None
 +            return
          if layout == "shared":
              self.fd = self._open_shared_fd(nbytes, name)
              self.mm = mmap.mmap(
-@@ -726,10 +732,13 @@
+@@ -726,10 +739,13 @@
              # Every rank holds the fd before rank 0 continues; the /proc path only
              # resolves while rank 0 keeps its descriptor.
              group.barrier()
@@ -712,7 +735,192 @@
  
      def _open_shared_fd(self, nbytes: int, name: str) -> int:
          owner = None
-@@ -774,6 +783,8 @@
+@@ -770,10 +786,193 @@
+                 return
+             time.sleep(1.0)
+ 
++    @staticmethod
++    def _resolve_proc_maps(ptrs: list[int]) -> dict[int, tuple[str, int]]:
++        out: dict[int, tuple[str, int]] = {}
++        if not ptrs:
++            return out
++        try:
++            with open("/proc/self/maps", "r", encoding="utf-8") as mf:
++                for line in mf:
++                    parts = line.split(None, 5)
++                    if len(parts) < 6:
++                        continue
++                    path = parts[5].strip()
++                    if not path.startswith("/") or path.endswith(" (deleted)"):
++                        continue
++                    lo_s, hi_s = parts[0].split("-")
++                    lo, hi = int(lo_s, 16), int(hi_s, 16)
++                    base_off = int(parts[2], 16)
++                    for ptr in ptrs:
++                        if lo <= ptr < hi and ptr not in out:
++                            out[ptr] = (path, base_off + (ptr - lo))
++                    if len(out) == len(ptrs):
++                        break
++        except OSError:
++            return {}
++        return out
++
++    def prepare_mmap_backing(
++        self, weight: torch.Tensor, scale: torch.Tensor, rank_in_group: int = 0
++    ) -> None:
++        if self.layout != "mmap" or self._mmap_pread is not None:
++            return
++        if not (
++            isinstance(weight, torch.Tensor)
++            and weight.device.type == "cpu"
++            and weight.is_contiguous()
++            and weight.ndim == 2
++            and weight.numel() > 0
++            and isinstance(scale, torch.Tensor)
++            and scale.device.type == "cpu"
++            and scale.is_contiguous()
++            and scale.ndim == 2
++            and scale.numel() > 0
++        ):
++            return
++        page_size = os.sysconf("SC_PAGE_SIZE")
++        w_ptr, s_ptr = int(weight.data_ptr()), int(scale.data_ptr())
++        w_bytes = int(weight.numel()) * int(weight.element_size())
++        s_bytes = int(scale.numel()) * int(scale.element_size())
++        libc = None
++        try:
++            libc = ctypes.CDLL(None)
++            libc.madvise.argtypes = (ctypes.c_void_p, ctypes.c_size_t, ctypes.c_int)
++            libc.madvise.restype = ctypes.c_int
++            libc.mincore.argtypes = (ctypes.c_void_p, ctypes.c_size_t, ctypes.c_void_p)
++            libc.mincore.restype = ctypes.c_int
++            for base, length in ((w_ptr, w_bytes), (s_ptr, s_bytes)):
++                aligned = base & ~(page_size - 1)
++                libc.madvise(
++                    ctypes.c_void_p(aligned),
++                    ctypes.c_size_t((base + length) - aligned),
++                    mmap.MADV_RANDOM,
++                )
++        except Exception:
++            libc = None
++
++        resolved = self._resolve_proc_maps([w_ptr, s_ptr])
++        rw = resolved.get(w_ptr)
++        rs = resolved.get(s_ptr)
++        if rw is None or rs is None:
++            return
++        w_path, w_off = rw
++        s_path, s_off = rs
++        try:
++            for path in (w_path, s_path):
++                if path not in self._pread_fds:
++                    fd = os.open(path, os.O_RDONLY)
++                    try:
++                        os.posix_fadvise(fd, 0, 0, os.POSIX_FADV_RANDOM)
++                    except OSError:
++                        pass
++                    self._pread_fds[path] = fd
++        except OSError:
++            return
++        fd_w, fd_s = self._pread_fds[w_path], self._pread_fds[s_path]
++        w_cols, s_cols = int(weight.shape[1]), int(scale.shape[1])
++        w_rb = w_cols * int(weight.element_size())
++        s_rb = s_cols * int(scale.element_size())
++        self._mmap_pread = (fd_w, w_off, w_rb, fd_s, s_off, s_rb, w_cols, s_cols)
++
++        if rank_in_group != 0:
++            return
++        avail_bytes = 0
++        try:
++            with open("/proc/meminfo", "r", encoding="utf-8") as mf:
++                for line in mf:
++                    if line.startswith("MemAvailable:"):
++                        avail_bytes = int(line.split()[1]) * 1024
++                        break
++        except OSError:
++            return
++        total_bytes = w_bytes + s_bytes
++        if avail_bytes < total_bytes + (64 << 30):
++            return
++        jobs = ((w_path, w_off, w_ptr, w_bytes), (s_path, s_off, s_ptr, s_bytes))
++
++        def _warm_worker() -> None:
++            chunk = 64 * 1024 * 1024
++            read_step = 8 * 1024 * 1024
++            seq_fds: dict[str, int] = {}
++            try:
++                for path, file_off, mem_ptr, length in jobs:
++                    if path not in seq_fds:
++                        sfd = os.open(path, os.O_RDONLY)
++                        try:
++                            os.posix_fadvise(sfd, 0, 0, os.POSIX_FADV_SEQUENTIAL)
++                        except OSError:
++                            pass
++                        seq_fds[path] = sfd
++                    sfd = seq_fds[path]
++                    pos = 0
++                    while pos < length:
++                        span = min(chunk, length - pos)
++                        need_read = True
++                        if libc is not None:
++                            aligned = (mem_ptr + pos) & ~(page_size - 1)
++                            span_al = (mem_ptr + pos + span) - aligned
++                            npages = (span_al + page_size - 1) // page_size
++                            vec = (ctypes.c_ubyte * npages)()
++                            if (
++                                libc.mincore(
++                                    ctypes.c_void_p(aligned),
++                                    ctypes.c_size_t(span_al),
++                                    vec,
++                                )
++                                == 0
++                                and all(b & 1 for b in vec)
++                            ):
++                                need_read = False
++                        if need_read:
++                            end = pos + span
++                            cur = pos
++                            while cur < end:
++                                n = min(read_step, end - cur)
++                                os.pread(sfd, n, file_off + cur)
++                                cur += n
++                        pos += span
++            except OSError:
++                return
++            finally:
++                for sfd in seq_fds.values():
++                    try:
++                        os.close(sfd)
++                    except OSError:
++                        pass
++
++        threading.Thread(target=_warm_worker, name="engram-mmap-prefetch", daemon=True).start()
++
++    def gather_mmap_u8(self, flat_ids: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor] | None:
++        info = self._mmap_pread
++        if info is None:
++            return None
++        fd_w, off_w, w_rb, fd_s, off_s, s_rb, w_cols, s_cols = info
++        n_rows = int(flat_ids.numel())
++        w_buf = bytearray(n_rows * w_rb)
++        s_buf = bytearray(n_rows * s_rb)
++        w_mv = memoryview(w_buf)
++        s_mv = memoryview(s_buf)
++        for i, r in enumerate(flat_ids.tolist()):
++            w_mv[i * w_rb : (i + 1) * w_rb] = os.pread(fd_w, w_rb, off_w + r * w_rb)
++            s_mv[i * s_rb : (i + 1) * s_rb] = os.pread(fd_s, s_rb, off_s + r * s_rb)
++        w_u8 = torch.frombuffer(w_buf, dtype=torch.uint8).view(n_rows, w_cols)
++        s_u8 = torch.frombuffer(s_buf, dtype=torch.uint8).view(n_rows, s_cols)
++        return w_u8, s_u8
++
++    def __del__(self) -> None:
++        for fd in getattr(self, "_pread_fds", {}).values():
++            try:
++                os.close(fd)
++            except OSError:
++                pass
++
+     def finish_load(self, label: str):
          if not self.dirty:
              return
          self.dirty = False
@@ -721,7 +929,7 @@
          if self.layout == "shared":
              self.group.barrier()
          mapped_kb, huge_kb = _huge_pages_backing(self.bytes.data_ptr())
-@@ -1040,6 +1051,24 @@
+@@ -1040,6 +1239,24 @@
  
      def _init_host_table(self, num_embeddings: int, dim: int, layer_id: int):
          layout = envs.SGLANG_DSV41_ENGRAM_HOST_TABLE_LAYOUT.get()
@@ -746,7 +954,7 @@
          n = num_embeddings if layout == "shared" else self.rows
          w_bytes = n * dim
          s_bytes = n * (dim // FP8_BLOCK_SIZE)
-@@ -1056,7 +1085,11 @@
+@@ -1056,7 +1273,11 @@
          self.scale = nn.Parameter(scale, requires_grad=False)
          device_ptr = self.host_table.device_ptr
          self._host_table_ptrs = (device_ptr, device_ptr + w_bytes)
@@ -759,7 +967,7 @@
  
      @property
      def _shared(self) -> bool:
-@@ -1079,6 +1112,10 @@
+@@ -1079,6 +1300,10 @@
          return self._host_table_ptrs
  
      def _load_rows(self, param: nn.Parameter, loaded_weight: torch.Tensor):
@@ -770,7 +978,32 @@
          rows = slice(self.row_start, self.row_start + self.rows)
          if self._shared:
              param.data[rows].copy_(loaded_weight[rows])
-@@ -1265,6 +1302,13 @@
+@@ -1093,8 +1318,24 @@
+         if self.peer is not None:
+             self.peer.connect(self.row_start, label)
+         if self.host_table is not None:
++            if self.host_table.layout == "mmap":
++                self.host_table.prepare_mmap_backing(
++                    self.weight.data, self.scale.data, self.host_table.group.rank_in_group
++                )
+             self.host_table.finish_load(label)
+ 
++    def gather_host_u8(self, flat_ids: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
++        """Gather raw uint8 FP8 weight and E8M0 scale rows from host table."""
++        if self.host_table is not None and self.host_table.layout == "mmap":
++            if self.host_table._mmap_pread is None:
++                self.host_table.prepare_mmap_backing(
++                    self.weight.data, self.scale.data, self.host_table.group.rank_in_group
++                )
++            res = self.host_table.gather_mmap_u8(flat_ids)
++            if res is not None:
++                return res
++        return self.weight[flat_ids].view(torch.uint8), self.scale[flat_ids].view(torch.uint8)
++
+     def forward(
+         self,
+         indices: torch.Tensor,
+@@ -1265,6 +1506,13 @@
      whose ``input_ids`` entry is ``image_token_id``, which keep ``x``."""
      # ``kv`` is the wkv projection of the same tokens, so a shape mismatch is a
      # caller bug that ``fused_engram_gate`` asserts on, not a reason to fall back.
@@ -784,7 +1017,7 @@
      if (
          _cuda_kernels(x)
          and x.ndim == 3
-@@ -1379,9 +1423,10 @@
+@@ -1379,9 +1627,10 @@
          """The rows the scheduler staged for this batch, else the table lookup."""
          staged = None if forward_batch is None else forward_batch.engram_staged_rows
          if staged is not None:
