@@ -430,10 +430,10 @@ class GaudiRTSRTPlatform(SRTPlatform):
             if converted > 0:
                 if hasattr(gaudirt, "empty_cache"):
                     gaudirt.empty_cache()
-                logger.info(
-                    "GaudiRT online FP8 quantized %d linear layers (saved %.2f GiB)",
-                    converted,
-                    saved_bytes / (1024**3),
+                print(
+                    f"[gaudirt] online FP8 quantized {converted} linear layers "
+                    f"(saved {saved_bytes / (1024**3):.2f} GiB)",
+                    flush=True,
                 )
         from sglang.kernels.fused_op import BaseFusedOp, get_fused_op_backend
         from sglang.srt.layers.rotary_embedding.base import RotaryEmbedding
