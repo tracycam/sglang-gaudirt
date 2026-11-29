@@ -423,6 +423,18 @@ class GaudiRTSRTPlatform(SRTPlatform):
     def post_load_model(self, model: torch.nn.Module) -> None:
         if not self._registered:
             self.init_backend()
+        if os.environ.get("GAUDIRT_ONLINE_FP8", "").strip().lower() in ("1", "true", "yes"):
+            from .fp8 import quantize_model_online_fp8
+
+            converted, saved_bytes = quantize_model_online_fp8(model)
+            if converted > 0:
+                if hasattr(gaudirt, "empty_cache"):
+                    gaudirt.empty_cache()
+                logger.info(
+                    "GaudiRT online FP8 quantized %d linear layers (saved %.2f GiB)",
+                    converted,
+                    saved_bytes / (1024**3),
+                )
         from sglang.kernels.fused_op import BaseFusedOp, get_fused_op_backend
         from sglang.srt.layers.rotary_embedding.base import RotaryEmbedding
         try:

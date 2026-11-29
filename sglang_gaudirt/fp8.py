@@ -122,3 +122,132 @@ def fp8_linear(input, weight, weight_scale, input_scale=None, input_scale_ub=Non
     if input_scale is not None or input_scale_ub is not None:
         raise ValueError("GaudiRT FP8: static or bounded activation scales are not implemented")
     return torch.ops.gaudirt.fp8_linear.default(input, weight, weight_scale, bias)
+
+
+DEFAULT_ONLINE_FP8_EXCLUDE_PARTS = frozenset({
+    "lm_head",
+    "embed_tokens",
+    "visual",
+    "vision_tower",
+    "router",
+    "gate",
+    "shared_expert_gate",
+    "conv1d",
+})
+
+
+class GaudiRTOnlineFP8LinearMethod:
+    """LinearMethod drop-in for SGLang LinearBase layers quantized on-device from BF16 to FP8."""
+
+    def apply(self, layer, x: torch.Tensor, bias: torch.Tensor | None = None) -> torch.Tensor:
+        pad_k = int(getattr(layer, "_gaudirt_fp8_pad_k", 0))
+        pad_n = int(getattr(layer, "_gaudirt_fp8_pad_n", 0))
+        out_features = int(getattr(layer, "_gaudirt_fp8_out_features", layer.weight.shape[0]))
+        if pad_k > 0:
+            pad_z = torch.zeros((*x.shape[:-1], pad_k), dtype=x.dtype, device=x.device)
+            x = torch.cat([x, pad_z], dim=-1)
+        if pad_n > 0:
+            out = torch.ops.gaudirt.fp8_linear.default(x, layer.weight, layer.weight_scale)
+            out = out.narrow(-1, 0, out_features)
+            if bias is not None:
+                out = out + bias
+            return out
+        if bias is None:
+            return torch.ops.gaudirt.fp8_linear.default(x, layer.weight, layer.weight_scale)
+        return torch.ops.gaudirt.fp8_linear.default(x, layer.weight, layer.weight_scale, bias)
+
+
+def _is_excluded_module(full_name: str, exclude_parts: frozenset[str]) -> bool:
+    return any(part in exclude_parts for part in full_name.split("."))
+
+
+def _quantize_weight_tensor(weight: torch.Tensor, *, pad_to_128: bool):
+    from gaudirt.quant import quantize_weight_fp8_gaudi2, quantize_weight_fp8_gaudi2_device
+
+    if weight.device.type == "gaudirt":
+        return quantize_weight_fp8_gaudi2_device(weight, pad_to_128=pad_to_128)
+    w_fp8, w_scale = quantize_weight_fp8_gaudi2(weight, pad_to_128=pad_to_128)
+    return w_fp8.to(device=weight.device), w_scale.to(device=weight.device)
+
+
+def quantize_model_online_fp8(
+    model: torch.nn.Module,
+    *,
+    min_features: int = 512,
+    exclude_parts: frozenset[str] = DEFAULT_ONLINE_FP8_EXCLUDE_PARTS,
+    pad_to_128: bool = True,
+) -> tuple[int, int]:
+    """Quantize qualifying unquantized BF16 linear layers in-place to GaudiRT FP8.
+
+    Covers both SGLang ``LinearBase`` subclasses (using ``UnquantizedLinearMethod``)
+    and plain ``nn.Linear`` submodules. Returns ``(converted_count, bytes_saved)``.
+    """
+    from gaudirt.quant import FP8Linear
+
+    try:
+        from sglang.srt.layers.linear import LinearBase
+        from sglang.srt.layers.quantization.unquant import UnquantizedLinearMethod
+    except ImportError:
+        LinearBase = ()
+        UnquantizedLinearMethod = ()
+
+    online_method = GaudiRTOnlineFP8LinearMethod()
+    converted = 0
+    saved_bytes = 0
+
+    def _walk(parent: torch.nn.Module, prefix: str) -> None:
+        nonlocal converted, saved_bytes
+        for child_name, child in list(parent.named_children()):
+            full_name = f"{prefix}.{child_name}" if prefix else child_name
+            if _is_excluded_module(full_name, exclude_parts):
+                continue
+
+            if LinearBase and isinstance(child, LinearBase):
+                qm = getattr(child, "quant_method", None)
+                weight = getattr(child, "weight", None)
+                if (
+                    isinstance(qm, UnquantizedLinearMethod)
+                    and isinstance(weight, torch.Tensor)
+                    and weight.ndim == 2
+                    and weight.dtype == torch.bfloat16
+                ):
+                    n_out, k_in = int(weight.shape[0]), int(weight.shape[1])
+                    shape_ok = pad_to_128 or (n_out % 128 == 0 and k_in % 128 == 0)
+                    if n_out >= min_features and k_in >= min_features and shape_ok:
+                        orig_bytes = weight.numel() * weight.element_size()
+                        w_fp8, w_scale = _quantize_weight_tensor(weight, pad_to_128=pad_to_128)
+                        new_bytes = w_fp8.numel() + w_scale.numel() * 4
+                        pad_n = int(w_fp8.shape[0]) - n_out
+                        pad_k = int(w_fp8.shape[1]) - k_in
+                        del weight
+                        child.weight = None
+                        child.weight = Parameter(gaudirt.mark_static(w_fp8), requires_grad=False)
+                        child.weight_scale = Parameter(gaudirt.mark_static(w_scale), requires_grad=False)
+                        child._gaudirt_fp8_pad_k = pad_k
+                        child._gaudirt_fp8_pad_n = pad_n
+                        child._gaudirt_fp8_out_features = n_out
+                        child.quant_method = online_method
+                        converted += 1
+                        saved_bytes += max(0, orig_bytes - new_bytes)
+                continue
+
+            if isinstance(child, torch.nn.Linear):
+                weight = child.weight
+                if weight.ndim == 2 and weight.dtype == torch.bfloat16:
+                    n_out, k_in = int(weight.shape[0]), int(weight.shape[1])
+                    shape_ok = pad_to_128 or (n_out % 128 == 0 and k_in % 128 == 0)
+                    if n_out >= min_features and k_in >= min_features and shape_ok:
+                        orig_bytes = weight.numel() * weight.element_size()
+                        fp8_mod = FP8Linear.from_linear(child, pad_to_128=pad_to_128)
+                        gaudirt.mark_static(fp8_mod.weight)
+                        gaudirt.mark_static(fp8_mod.weight_scale)
+                        new_bytes = fp8_mod.weight.numel() + fp8_mod.weight_scale.numel() * 4
+                        setattr(parent, child_name, fp8_mod)
+                        converted += 1
+                        saved_bytes += max(0, orig_bytes - new_bytes)
+                continue
+
+            _walk(child, full_name)
+
+    _walk(model, "")
+    return converted, saved_bytes
