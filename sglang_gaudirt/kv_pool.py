@@ -26,6 +26,12 @@ def _alloc_combined_head_major_kv(pool, head_num: int, head_dim: int):
     pool.v_buffer = [pool._combined_kv[i, 1].transpose(0, 1) for i in range(pool.layer_num)]
     for tensor in (*pool.k_buffer, *pool.v_buffer):
         gaudirt.mark_static(tensor)
+    pool.k_data_ptrs = torch.tensor(
+        [t.data_ptr() for t in pool.k_buffer], dtype=torch.uint64, device=pool.device
+    )
+    pool.v_data_ptrs = torch.tensor(
+        [t.data_ptr() for t in pool.v_buffer], dtype=torch.uint64, device=pool.device
+    )
     pool._kv_buffer_descs = []
 
 
@@ -58,6 +64,17 @@ class GaudiRTMHATokenToKVPool(MHATokenToKVPool):
         value_bytes = sum(t.numel() * t.element_size() for t in self.v_buffer)
         reserved_tail = self._combined_kv.untyped_storage().nbytes() - key_bytes - value_bytes
         return key_bytes + reserved_tail, value_bytes
+
+    def _mha_buffers(self):
+        from sglang.srt.mem_cache.device_pool_info import KVBufferLayout, KVBuffers
+
+        return KVBuffers(
+            k=tuple(self.k_buffer),
+            v=tuple(self.v_buffer),
+            k_data_ptrs=self.k_data_ptrs,
+            v_data_ptrs=self.v_data_ptrs,
+            layout=KVBufferLayout.NHD,
+        )
 
     def _clear_buffers(self):
         super()._clear_buffers()

@@ -192,12 +192,14 @@ class GaudiRTSRTPlatform(SRTPlatform):
         return backend.last_token_indices
 
     def apply_server_args_defaults(self, server_args):
+        from .hicache import register_hicache
         from .hybrid_attn import register_hybrid_attn
         from .moe import register_early_quant, register_moe_and_quant
 
         register_early_quant()
         register_moe_and_quant()
         register_hybrid_attn()
+        register_hicache()
         if server_args.tp_size not in (1, 2, 4, 8):
             raise ValueError("GaudiRT supports tensor parallel sizes 1, 2, 4, and 8")
         if server_args.tp_size > gaudirt.device_count():
@@ -275,15 +277,23 @@ class GaudiRTSRTPlatform(SRTPlatform):
                 with open(cfg_path, encoding="utf-8") as cfg_file:
                     cfg = json.load(cfg_file)
                 text_cfg = cfg.get("text_config") if isinstance(cfg.get("text_config"), dict) else cfg
-                if (
+                is_hybrid_linear = (
                     "linear_conv_kernel_dim" in cfg
                     or "linear_conv_kernel_dim" in text_cfg
                     or "linear_attn_config" in cfg
                     or "linear_attn_config" in text_cfg
                     or "linear_attention" in (cfg.get("layer_types") or ())
                     or "linear_attention" in (text_cfg.get("layer_types") or ())
-                ):
-                    server_args.disable_radix_cache = True
+                )
+                if is_hybrid_linear and not getattr(server_args, "disable_radix_cache", False):
+                    if getattr(server_args, "mamba_radix_cache_strategy", "auto") == "auto":
+                        server_args.mamba_radix_cache_strategy = "no_buffer"
+                    # SGLang's 0.9 default splits HBM nearly 50/50 between Mamba slots
+                    # and Full-Attention KV, starving 256K KV capacity on 1-card models.
+                    # 0.25 reserves 20% for Mamba slots (~38 slots in HBM + L2 RAM)
+                    # and 80% for Full-Attention KV (~365K+ tokens in HBM).
+                    if getattr(server_args, "mamba_full_memory_ratio", None) in (None, 0.9):
+                        server_args.mamba_full_memory_ratio = 0.25
                 model_type = str(cfg.get("model_type") or text_cfg.get("model_type") or "")
                 if model_type.startswith("deepseek_v4") or "compress_ratios" in text_cfg:
                     server_args.disable_radix_cache = True
@@ -299,6 +309,10 @@ class GaudiRTSRTPlatform(SRTPlatform):
                         else "mmap"
                     )
                     os.environ.setdefault("SGLANG_DSV41_ENGRAM_HOST_TABLE_LAYOUT", engram_layout)
+        if getattr(server_args, "enable_hierarchical_cache", False):
+            server_args.hicache_io_backend = "direct"
+            if getattr(server_args, "hicache_mem_layout", None) in (None, "layer_first", "page_first"):
+                server_args.hicache_mem_layout = "page_first_direct"
         if getattr(server_args, "enable_dp_attention", False):
             server_args.enable_dp_lm_head = True
             os.environ.setdefault("SGLANG_DP_USE_REDUCE_SCATTER", "1")
@@ -664,6 +678,7 @@ class GaudiRTSRTPlatform(SRTPlatform):
             register_mla_backend_handler,
             register_qsa_indexer_oot,
         )
+        from .hicache import register_hicache
         from .hybrid_attn import install_gdn_backend, register_hybrid_attn
         from .moe import register_moe_and_quant
         from .ops import register_ops
@@ -684,6 +699,7 @@ class GaudiRTSRTPlatform(SRTPlatform):
         register_ops()
         register_moe_and_quant()
         register_hybrid_attn()
+        register_hicache()
         register_qsa_indexer_oot()
         register_dsa_indexer_oot()
         register_mla_backend_handler()
