@@ -157,6 +157,24 @@ class GaudiRTPagedAttnBackend(AttentionBackend):
             )
         self.forward_batch = forward_batch
         self.positions = forward_batch.positions
+        # Await any in-flight HiCache L2->HBM layer transfers before launching the
+        # compiled FX BucketProgram (which executes without per-layer Python hooks).
+        for pool_obj in (self.token_to_kv_pool, self.kv_backing_pool):
+            counter = getattr(pool_obj, "layer_transfer_counter", None)
+            if counter is not None and counter.consumer_index >= 0:
+                counter.wait_until(counter.num_layers - 1)
+                break
+
+    def _kv_buffers_for_layer(self, layer_id: int):
+        pool = self.token_to_kv_pool
+        if hasattr(pool, "_transfer_full_attention_id") and hasattr(pool, "full_kv_pool"):
+            backing = pool.full_kv_pool
+            idx = pool._transfer_full_attention_id(layer_id) - backing.start_layer
+            return backing.k_buffer[idx], backing.v_buffer[idx]
+        if hasattr(pool, "k_buffer") and hasattr(pool, "v_buffer"):
+            idx = layer_id - pool.start_layer
+            return pool.k_buffer[idx], pool.v_buffer[idx]
+        return pool.get_key_buffer(layer_id), pool.get_value_buffer(layer_id)
 
     def mark_capture_inputs(self):
         """Declare symbolic metadata only when the model graph is captured."""
@@ -201,12 +219,13 @@ class GaudiRTPagedAttnBackend(AttentionBackend):
                 return t
             return t.contiguous().reshape(rows, -1)
 
+        k_buf, v_buf = self._kv_buffers_for_layer(layer.layer_id)
         return torch.ops.gaudirt._paged_attn_validated.default(
             _to_2d(q),
             _to_2d(k),
             _to_2d(v),
-            self.token_to_kv_pool.get_key_buffer(layer.layer_id),
-            self.token_to_kv_pool.get_value_buffer(layer.layer_id),
+            k_buf,
+            v_buf,
             self.row_locations, self.row_requests, self.rotary_positions, plan,
             self.rotary_header, layer.qk_head_dim, layer.scaling, softcap, sliding_window,
         )
