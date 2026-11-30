@@ -38,6 +38,14 @@ class GaudiRTSRTPlatform(SRTPlatform):
         os.environ.setdefault("SGLANG_DP_USE_REDUCE_SCATTER", "1")
         os.environ.setdefault("SGLANG_DP_SHARED_EXPERT_LOCAL", "1")
         os.environ.setdefault("SGLANG_SHARED_EXPERT_TP1", "1")
+        os.environ.setdefault("SGLANG_EAGER_INPUT_NO_COPY", "1")
+        try:
+            from sglang.srt.environ import envs as _sglang_envs
+
+            if hasattr(_sglang_envs, "SGLANG_EAGER_INPUT_NO_COPY"):
+                _sglang_envs.SGLANG_EAGER_INPUT_NO_COPY.set(True)
+        except Exception:
+            pass
         if not torch.cuda.is_available():
             torch.cuda.synchronize = lambda *args, **kwargs: None
             torch.cuda.empty_cache = lambda *args, **kwargs: None
@@ -218,7 +226,7 @@ class GaudiRTSRTPlatform(SRTPlatform):
             raise ValueError("GaudiRT supports positive integer KV page sizes")
         if server_args.page_size is None:
             server_args.page_size = 1
-        max_kv_slots = 131072 - server_args.page_size
+        max_kv_slots = int(getattr(gaudirt._C, "_max_paged_kv_slots", 1048576))
         if getattr(server_args, "max_total_tokens", None) is None:
             server_args.max_total_tokens = max_kv_slots
         elif server_args.max_total_tokens > max_kv_slots:
@@ -572,7 +580,12 @@ class GaudiRTSRTPlatform(SRTPlatform):
     def get_current_memory_usage(self, device=None):
         idx = gaudirt._resolve_device_index(device)
         if gaudirt.is_initialized() and idx == gaudirt.current_device():
-            return float(gaudirt.memory_allocated(idx))
+            allocated = gaudirt.memory_allocated(idx)
+            if hasattr(gaudirt._C, "largest_free_block"):
+                total = gaudirt.mem_get_info(idx)[1]
+                contiguous_free = gaudirt.largest_free_block(idx)
+                return float(max(allocated, total - contiguous_free))
+            return float(allocated)
         return 0.0
 
     def get_available_memory(self, device_id=0):

@@ -139,6 +139,8 @@ DEFAULT_ONLINE_FP8_EXCLUDE_PARTS = frozenset({
 class GaudiRTOnlineFP8LinearMethod:
     """LinearMethod drop-in for SGLang LinearBase layers quantized on-device from BF16 to FP8."""
 
+    __slots__ = ()
+
     def apply(self, layer, x: torch.Tensor, bias: torch.Tensor | None = None) -> torch.Tensor:
         pad_k = int(getattr(layer, "_gaudirt_fp8_pad_k", 0))
         pad_n = int(getattr(layer, "_gaudirt_fp8_pad_n", 0))

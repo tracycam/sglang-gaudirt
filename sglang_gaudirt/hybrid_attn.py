@@ -382,7 +382,13 @@ def install_gdn_backend():
                 raise ValueError("GaudiRT GDN does not support mamba state tracking")
 
             bs = int(forward_batch.batch_size)
-            mamba_indices = self.req_to_token_pool.get_mamba_indices(forward_batch.req_pool_indices)
+            mapping = getattr(self.req_to_token_pool, "req_index_to_mamba_index_mapping", None)
+            if isinstance(mapping, torch.Tensor) and mapping.device.type == "gaudirt":
+                mamba_indices = torch.ops.gaudirt._index_select_validated(
+                    mapping, 0, forward_batch.req_pool_indices
+                )
+            else:
+                mamba_indices = self.req_to_token_pool.get_mamba_indices(forward_batch.req_pool_indices)
             mamba_indices = self._translate_mamba_indices(mamba_indices)
             if mamba_indices.device != self.device:
                 idx_i32 = mamba_indices.to(device=self.device, dtype=torch.int32)

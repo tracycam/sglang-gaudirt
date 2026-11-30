@@ -96,7 +96,7 @@ def alloc_for_decode_gaudirt(batch, token_per_req: int) -> torch.Tensor:
         batch.seq_lens_cpu,
         token_per_req,
         None,
-        out_cache_loc if out_cache_loc.dtype == torch.int32 else out_cache_loc.to(torch.int32),
+        out_cache_loc if out_cache_loc.dtype == torch.int32 else out_cache_loc.to(torch.int32, non_blocking=True),
     )
 
     try:
