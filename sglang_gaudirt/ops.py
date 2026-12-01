@@ -78,9 +78,34 @@ def mrotary_embedding(self, positions, query, key, fused_set_kv_buffer_arg=None)
             return rotary_embedding(
                 self, backend.positions, query, key, fused_set_kv_buffer_arg=fused_set_kv_buffer_arg
             )
-        raise NotImplementedError(
-            "GaudiRT MRotaryEmbedding with distinct multimodal 3-axis positions is not yet lowered to FX"
-        )
+        from sglang.srt.layers.rotary_embedding.utils import apply_rotary_emb
+
+        axis_map = getattr(self, "axis_map", None)
+        if axis_map is None:
+            raise ValueError("GaudiRT MRotaryEmbedding requires axis_map for 3-axis positions")
+        pos_flat = positions.reshape(-1).to(dtype=torch.long)
+        cos_sin = self.cos_sin_cache.index_select(0, pos_flat).view(3, positions.shape[1], -1)
+        cos, sin = cos_sin.chunk(2, dim=-1)
+        am = axis_map.to(device=cos.device)
+        m0 = (am == 0).unsqueeze(0)
+        m1 = (am == 1).unsqueeze(0)
+        cos_m = torch.where(m0, cos[0], torch.where(m1, cos[1], cos[2]))
+        sin_m = torch.where(m0, sin[0], torch.where(m1, sin[1], sin[2]))
+        q_shape = query.shape
+        q3 = query.view(q_shape[0], -1, self.head_size)
+        q_rot = apply_rotary_emb(q3[..., : self.rotary_dim], cos_m, sin_m, self.is_neox_style)
+        if self.rotary_dim < self.head_size:
+            q_out = torch.cat((q_rot, q3[..., self.rotary_dim :]), dim=-1).reshape(q_shape)
+        else:
+            q_out = q_rot.reshape(q_shape)
+        k_shape = key.shape
+        k3 = key.view(k_shape[0], -1, self.head_size)
+        k_rot = apply_rotary_emb(k3[..., : self.rotary_dim], cos_m, sin_m, self.is_neox_style)
+        if self.rotary_dim < self.head_size:
+            k_out = torch.cat((k_rot, k3[..., self.rotary_dim :]), dim=-1).reshape(k_shape)
+        else:
+            k_out = k_rot.reshape(k_shape)
+        return q_out, k_out
     return rotary_embedding(self, positions, query, key, fused_set_kv_buffer_arg=fused_set_kv_buffer_arg)
 
 

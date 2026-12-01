@@ -408,9 +408,16 @@ class GaudiRTSRTPlatform(SRTPlatform):
             # Dynamo does not install len(list) == B guards and recompile for every batch size.
             saved = []
             mm_inputs = getattr(forward_batch, "mm_inputs", None)
-            if mm_inputs is not None and not any(
+            has_mm_inputs = mm_inputs is not None and any(
                 item is not None and getattr(item, "mm_items", None) for item in mm_inputs
-            ):
+            )
+            if has_mm_inputs:
+                # Multimodal prefill runs dynamic-resolution vision/audio encoders and CPU
+                # feature hashing (prepare_mm_inputs) that cannot be captured under
+                # fullgraph=True; execute eager for the multimodal extend step while
+                # keeping all text-only extend and decode steps on the compiled fullgraph.
+                return forward(input_ids, positions, forward_batch, *args, **kwargs)
+            if mm_inputs is not None:
                 saved.append(("mm_inputs", mm_inputs))
                 forward_batch.mm_inputs = None
             orig_mode = getattr(forward_batch, "_original_forward_mode", None)
