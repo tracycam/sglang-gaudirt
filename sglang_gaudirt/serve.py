@@ -148,7 +148,6 @@ def build_launch_server_argv(raw_argv: list[str]) -> list[str]:
             argv.extend([flag, default_val])
 
     bool_defaults = (
-        "--disable-overlap-schedule",
         "--skip-server-warmup",
         "--enable-cache-report",
     )

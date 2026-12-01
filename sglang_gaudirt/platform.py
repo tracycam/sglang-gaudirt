@@ -253,7 +253,6 @@ class GaudiRTSRTPlatform(SRTPlatform):
             server_args.sampling_backend = "gaudirt"
         server_args.disable_cuda_graph = True
         server_args.disable_custom_all_reduce = True
-        server_args.disable_overlap_schedule = True
         if hasattr(server_args, "pre_warm_nccl"):
             server_args.pre_warm_nccl = False
         if hasattr(server_args, "cuda_graph_config"):
@@ -287,10 +286,10 @@ class GaudiRTSRTPlatform(SRTPlatform):
                 )
                 if is_hybrid_linear and not getattr(server_args, "disable_radix_cache", False):
                     if getattr(server_args, "mamba_radix_cache_strategy", "auto") == "auto":
-                        server_args.mamba_radix_cache_strategy = "no_buffer"
+                        server_args.mamba_radix_cache_strategy = "extra_buffer"
                     # SGLang's 0.9 default splits HBM nearly 50/50 between Mamba slots
                     # and Full-Attention KV, starving 256K KV capacity on 1-card models.
-                    # 0.25 reserves 20% for Mamba slots (~38 slots in HBM + L2 RAM)
+                    # 0.25 reserves 20% for Mamba slots (~90+ slots in HBM + L2 RAM)
                     # and 80% for Full-Attention KV (~365K+ tokens in HBM).
                     if getattr(server_args, "mamba_full_memory_ratio", None) in (None, 0.9):
                         server_args.mamba_full_memory_ratio = 0.25
@@ -317,6 +316,9 @@ class GaudiRTSRTPlatform(SRTPlatform):
             server_args.enable_dp_lm_head = True
             os.environ.setdefault("SGLANG_DP_USE_REDUCE_SCATTER", "1")
             os.environ.setdefault("SGLANG_DP_SHARED_EXPERT_LOCAL", "1")
+
+    def support_mamba_cache_extra_buffer(self) -> bool:
+        return True
 
     def is_pin_memory_available(self, device=None) -> bool:
         if device is not None and str(device) == "cpu":
@@ -395,6 +397,12 @@ class GaudiRTSRTPlatform(SRTPlatform):
 
         compiled = compile(forward, dynamic_arg_indices=(0, 1), prepare_capture=_prepare_capture)
 
+        def _active_linear_backend():
+            attn = get_attn_backend()
+            if attn is None:
+                return None
+            return getattr(attn, "linear_attn_backend", attn)
+
         def _wrapped_forward(input_ids, positions, forward_batch, *args, **kwargs):
             if ple_layers:
                 run_ple_pre_forward(ple_layers, input_ids, forward_batch)
@@ -404,6 +412,9 @@ class GaudiRTSRTPlatform(SRTPlatform):
                 staged = dsv4_engram_state.stage_for_batch(input_ids, forward_batch)
                 forward_batch.engram_staged_rows = staged
                 active_engram_rows[0] = staged
+            linear_backend = _active_linear_backend()
+            post_track = getattr(linear_backend, "post_forward_mamba_track", None)
+            has_unaligned_track = getattr(linear_backend, "has_unaligned_extend_track", None)
             # Mask batch-size-length Python lists that are dead inside compiled forward so
             # Dynamo does not install len(list) == B guards and recompile for every batch size.
             saved = []
@@ -411,15 +422,22 @@ class GaudiRTSRTPlatform(SRTPlatform):
             has_mm_inputs = mm_inputs is not None and any(
                 item is not None and getattr(item, "mm_items", None) for item in mm_inputs
             )
-            if has_mm_inputs:
-                # Multimodal prefill runs dynamic-resolution vision/audio encoders and CPU
-                # feature hashing (prepare_mm_inputs) that cannot be captured under
-                # fullgraph=True; execute eager for the multimodal extend step while
-                # keeping all text-only extend and decode steps on the compiled fullgraph.
-                return forward(input_ids, positions, forward_batch, *args, **kwargs)
+            if has_mm_inputs or (callable(has_unaligned_track) and has_unaligned_track()):
+                # Multimodal prefill (dynamic-resolution encoders) and unaligned mid-extend
+                # Mamba checkpoints execute eager while keeping all aligned extend and decode
+                # steps on the compiled fullgraph.
+                out = forward(input_ids, positions, forward_batch, *args, **kwargs)
+                if callable(post_track):
+                    post_track(forward_batch)
+                return out
             if mm_inputs is not None:
                 saved.append(("mm_inputs", mm_inputs))
                 forward_batch.mm_inputs = None
+            for list_attr in ("mamba_track_seqlens_cpu", "mamba_prefill_track_mask_cpu"):
+                val = getattr(forward_batch, list_attr, None)
+                if val is not None:
+                    saved.append((list_attr, val))
+                    setattr(forward_batch, list_attr, None)
             orig_mode = getattr(forward_batch, "_original_forward_mode", None)
             if orig_mode is not None and not orig_mode.is_idle():
                 # Inside compiled forward, logits_processor only tests
@@ -440,12 +458,18 @@ class GaudiRTSRTPlatform(SRTPlatform):
                         saved.append((attr, val))
                         setattr(forward_batch, attr, None)
             if not saved:
-                return compiled(input_ids, positions, forward_batch, *args, **kwargs)
+                out = compiled(input_ids, positions, forward_batch, *args, **kwargs)
+                if callable(post_track):
+                    post_track(forward_batch)
+                return out
             try:
-                return compiled(input_ids, positions, forward_batch, *args, **kwargs)
+                out = compiled(input_ids, positions, forward_batch, *args, **kwargs)
             finally:
                 for attr, val in saved:
                     setattr(forward_batch, attr, val)
+            if callable(post_track):
+                post_track(forward_batch)
+            return out
 
         return _wrapped_forward
 

@@ -189,6 +189,18 @@ def _install_mha_host_pool_hooks() -> None:
     if getattr(orig_load, "_gaudirt_oot", False):
         return
     orig_backup = MHATokenToKVPoolHost.backup_from_device_all_layer
+    orig_dummy = MHATokenToKVPoolHost.get_dummy_flat_data_page
+
+    def _gaudirt_mha_dummy_page(self):
+        k_bufs = getattr(self, "device_k_buffers", ())
+        if not k_bufs or k_bufs[0].device.type != "gaudirt":
+            return orig_dummy(self)
+        return torch.zeros(
+            (2, self.layer_num, self.page_size, self.head_num, self.head_dim),
+            dtype=self.dtype,
+            device=self.device,
+            pin_memory=False,
+        ).flatten()
 
     def _gaudirt_mha_load_per_layer(
         self,
@@ -240,8 +252,10 @@ def _install_mha_host_pool_hooks() -> None:
 
     _gaudirt_mha_load_per_layer._gaudirt_oot = True
     _gaudirt_mha_backup_all_layer._gaudirt_oot = True
+    _gaudirt_mha_dummy_page._gaudirt_oot = True
     MHATokenToKVPoolHost.load_to_device_per_layer = _gaudirt_mha_load_per_layer
     MHATokenToKVPoolHost.backup_from_device_all_layer = _gaudirt_mha_backup_all_layer
+    MHATokenToKVPoolHost.get_dummy_flat_data_page = _gaudirt_mha_dummy_page
 
 
 def _mamba_host_slot(buf: torch.Tensor, layout: str, layer_id: int, slot: int) -> torch.Tensor:
@@ -257,6 +271,17 @@ def _install_mamba_host_pool_hooks() -> None:
     if getattr(orig_load, "_gaudirt_oot", False):
         return
     orig_backup = MambaPoolHost.backup_from_device_all_layer
+    orig_dummy = MambaPoolHost.get_dummy_flat_data_page
+
+    def _gaudirt_mamba_dummy_page(self):
+        if self._buffer_device.type != "gaudirt":
+            return orig_dummy(self)
+        return torch.zeros(
+            self.page_size * self.size_per_token,
+            dtype=torch.uint8,
+            device=self.device,
+            pin_memory=False,
+        )
 
     def _gaudirt_mamba_load_per_layer(
         self,
@@ -329,8 +354,10 @@ def _install_mamba_host_pool_hooks() -> None:
 
     _gaudirt_mamba_load_per_layer._gaudirt_oot = True
     _gaudirt_mamba_backup_all_layer._gaudirt_oot = True
+    _gaudirt_mamba_dummy_page._gaudirt_oot = True
     MambaPoolHost.load_to_device_per_layer = _gaudirt_mamba_load_per_layer
     MambaPoolHost.backup_from_device_all_layer = _gaudirt_mamba_backup_all_layer
+    MambaPoolHost.get_dummy_flat_data_page = _gaudirt_mamba_dummy_page
 
 
 def register_hicache() -> None:

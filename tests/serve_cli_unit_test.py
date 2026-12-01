@@ -36,7 +36,7 @@ def test_build_argv_auto_and_override():
         assert "--device" in out and out[out.index("--device") + 1] == "gaudirt"
         assert "--tool-call-parser" in out and out[out.index("--tool-call-parser") + 1] == "qwen3_coder"
         assert "--reasoning-parser" in out and out[out.index("--reasoning-parser") + 1] == "qwen3"
-        assert "--disable-overlap-schedule" in out
+        assert "--disable-overlap-schedule" not in out
         assert "--skip-server-warmup" in out
         assert "--enable-cache-report" in out
 
