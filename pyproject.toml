@@ -6,7 +6,11 @@ build-backend = "setuptools.build_meta"
 name = "sglang-gaudirt"
 version = "1.0.0"
 description = "SGLang v0.5.23 platform integration (SRT + multimodal_gen) for GaudiRT"
+license = { text = "Apache-2.0" }
 requires-python = ">=3.10"
+dependencies = [
+    "sglang>=0.5.23,<0.6",
+]
 
 [project.scripts]
 sglang-gaudirt-serve = "sglang_gaudirt.serve:main"
@@ -16,3 +20,10 @@ gaudirt = "sglang_gaudirt:activate"
 
 [project.entry-points."sglang.multimodal_gen.platforms"]
 gaudirt = "sglang_gaudirt.multimodal_gen:activate"
+
+[tool.setuptools.packages.find]
+include = ["sglang_gaudirt*", "gaudirt_models*"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+python_files = ["*_unit_test.py", "test_*.py"]

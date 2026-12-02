@@ -173,9 +173,119 @@ def _configure_runtime_env() -> None:
         os.environ["HABANA_VISIBLE_MODULES"] = mod_id
 
 
-def main(raw_argv: list[str] | None = None) -> int:
+def consume_api_key_env(env: dict[str, str] | None = None) -> str | None:
+    """Pop SGLANG_API_KEY from env so secrets never appear in cmdline or child env."""
+    target = os.environ if env is None else env
+    raw = target.pop("SGLANG_API_KEY", None)
+    if raw is None:
+        return None
+    key = raw.strip()
+    return key if key else None
+
+
+def apply_api_key_fallback(server_args, env_api_key: str | None) -> None:
+    """Apply env-provided API key only when --api-key was not explicitly passed on CLI."""
+    if env_api_key and not getattr(server_args, "api_key", None):
+        server_args.api_key = env_api_key
+
+
+def _parse_positive_int_csv(raw: str, flag_name: str) -> list[int]:
+    values: list[int] = []
+    for part in raw.split(","):
+        token = part.strip()
+        if not token or not token.isdigit() or int(token) <= 0:
+            raise ValueError(f"invalid positive integer list {raw!r} for {flag_name}")
+        values.append(int(token))
+    if not values:
+        raise ValueError(f"{flag_name} cannot be empty")
+    return values
+
+
+def parse_prewarm_argv(raw_argv: list[str]) -> tuple[list[int], list[int], int, list[str]]:
+    """Extract offline prewarm flags while forwarding remaining SGLang flags unchanged."""
+    argv = list(raw_argv)
+
+    _, plen_raw = _find_flag_value(argv, "--prewarm-prompt-lens")
+    argv = _remove_flag(argv, "--prewarm-prompt-lens")
+    prompt_lens = (
+        _parse_positive_int_csv(plen_raw, "--prewarm-prompt-lens")
+        if plen_raw is not None
+        else [64, 512, 2048]
+    )
+
+    _, batch_raw = _find_flag_value(argv, "--prewarm-batches")
+    argv = _remove_flag(argv, "--prewarm-batches")
+    batches = (
+        _parse_positive_int_csv(batch_raw, "--prewarm-batches")
+        if batch_raw is not None
+        else [1, 4]
+    )
+
+    _, steps_raw = _find_flag_value(argv, "--prewarm-decode-steps")
+    argv = _remove_flag(argv, "--prewarm-decode-steps")
+    if steps_raw is None:
+        decode_steps = 4
+    else:
+        token = steps_raw.strip()
+        if not token.isdigit() or int(token) <= 0:
+            raise ValueError(f"invalid positive integer {steps_raw!r} for --prewarm-decode-steps")
+        decode_steps = int(token)
+
+    return prompt_lens, batches, decode_steps, argv
+
+
+def run_prewarm(raw_argv: list[str]) -> int:
+    """Compile and populate GAUDIRT_RECIPE_CACHE offline without opening an HTTP port."""
     _configure_runtime_env()
-    argv = build_launch_server_argv(sys.argv[1:] if raw_argv is None else list(raw_argv))
+    consume_api_key_env()
+
+    cache_dir = os.environ.get("GAUDIRT_RECIPE_CACHE", "").strip()
+    if not cache_dir:
+        raise RuntimeError("sglang-gaudirt-serve prewarm requires GAUDIRT_RECIPE_CACHE to be set")
+
+    prompt_lens, batches, decode_steps, rest = parse_prewarm_argv(raw_argv)
+    argv = build_launch_server_argv(rest)
+
+    from sglang.srt.entrypoints.engine import Engine
+    from sglang.srt.plugins import load_plugins
+    from sglang.srt.server_args import prepare_server_args
+    from sglang.srt.utils import kill_process_tree
+
+    load_plugins()
+    server_args = prepare_server_args(argv)
+    engine = Engine(server_args=server_args)
+    try:
+        token_id = 10
+        sampling_params = {
+            "temperature": 0.0,
+            "max_new_tokens": decode_steps,
+            "ignore_eos": True,
+        }
+        for plen in prompt_lens:
+            engine.generate(input_ids=[token_id] * plen, sampling_params=sampling_params)
+        min_plen = min(prompt_lens)
+        for batch_size in batches:
+            if batch_size > 1:
+                engine.generate(
+                    input_ids=[[token_id] * min_plen for _ in range(batch_size)],
+                    sampling_params=sampling_params,
+                )
+    finally:
+        try:
+            engine.shutdown()
+        finally:
+            kill_process_tree(os.getpid(), include_parent=False)
+    return 0
+
+
+def main(raw_argv: list[str] | None = None) -> int:
+    args_in = sys.argv[1:] if raw_argv is None else list(raw_argv)
+    if args_in and args_in[0] == "prewarm":
+        return run_prewarm(args_in[1:])
+
+    _configure_runtime_env()
+    env_api_key = consume_api_key_env()
+    argv = build_launch_server_argv(args_in)
 
     from sglang.launch_server import run_server
     from sglang.srt.plugins import load_plugins
@@ -184,6 +294,7 @@ def main(raw_argv: list[str] | None = None) -> int:
 
     load_plugins()
     server_args = prepare_server_args(argv)
+    apply_api_key_fallback(server_args, env_api_key)
     try:
         run_server(server_args)
     finally:
