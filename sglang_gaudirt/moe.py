@@ -682,7 +682,7 @@ def _gaudirt_unquant_moe_forward(self, layer: torch.nn.Module, dispatch_output):
     )
 
 
-def _gaudirt_fused_gate_sigmoid_mul_add(
+def gaudirt_fused_gate_sigmoid_mul_add(
     hidden_states: torch.Tensor,
     gate_weight: torch.Tensor,
     shared_output: torch.Tensor,
@@ -785,10 +785,6 @@ def register_early_quant():
     if _EARLY_QUANT_REGISTERED:
         return
 
-    if not torch.cuda.is_available():
-        torch.cuda.synchronize = lambda *args, **kwargs: None
-        torch.cuda.empty_cache = lambda *args, **kwargs: None
-
     import sglang.srt.layers.quantization as quant_pkg
 
     quant_pkg.BASE_QUANTIZATION_METHODS["mxfp4"] = GaudiRTMxfp4Config
@@ -811,46 +807,20 @@ def get_quantization_config(quantization: str):
 
 
 def register_moe_and_quant():
-    """Register MultiPlatformOp OOT forwards for TopK/FusedMoE and early leaf MoE hooks."""
+    """Register BaseFusedOp OOT forwards for TopK and UnquantizedFusedMoEMethod."""
     global _MOE_QUANT_REGISTERED
     if _MOE_QUANT_REGISTERED:
         return
 
     register_early_quant()
 
-    if "sglang.srt.models.qwen2_moe" in sys.modules:
-        raise RuntimeError(
-            "GaudiRT platform must initialize before importing sglang.srt.models.qwen2_moe"
-        )
-
-    import sglang.kernels.ops.elementwise.elementwise as elem_mod
-    from sglang.srt.layers.moe.token_dispatcher.standard import StandardDispatcher
+    from sglang.kernels.fused_op import BaseFusedOp
     from sglang.srt.layers.moe.topk import TopK
     from sglang.srt.layers.quantization.unquant import UnquantizedFusedMoEMethod
-    from sglang.srt.layers.utils.multi_platform import MultiPlatformOp
-
-    orig_gate_op = elem_mod.fused_gate_sigmoid_mul_add
-    if not getattr(orig_gate_op, "_gaudirt_oot", False):
-        def _dispatch_gate_sigmoid_mul_add(hidden_states, gate_weight, shared_output, final_hidden_states):
-            if hidden_states.device.type == "gaudirt":
-                return _gaudirt_fused_gate_sigmoid_mul_add(
-                    hidden_states, gate_weight, shared_output, final_hidden_states
-                )
-            return orig_gate_op(hidden_states, gate_weight, shared_output, final_hidden_states)
-
-        _dispatch_gate_sigmoid_mul_add._gaudirt_oot = True
-        elem_mod.fused_gate_sigmoid_mul_add = _dispatch_gate_sigmoid_mul_add
-
-    orig_dispatcher_init = StandardDispatcher.__init__
-    if not getattr(orig_dispatcher_init, "_gaudirt_oot", False):
-        def _gaudirt_dispatcher_init(self, moe_runner_config):
-            orig_dispatcher_init(self, moe_runner_config)
-            self.skip_local_expert_mapping = True
-
-        _gaudirt_dispatcher_init._gaudirt_oot = True
-        StandardDispatcher.__init__ = _gaudirt_dispatcher_init
 
     UnquantizedFusedMoEMethod.fuse_routed_scaling_factor_in_topk = True
-    MultiPlatformOp.register_oot_forward(TopK, _gaudirt_topk_forward, "gaudirt")
-    MultiPlatformOp.register_oot_forward(UnquantizedFusedMoEMethod, _gaudirt_unquant_moe_forward, "gaudirt")
+    BaseFusedOp.register_oot_forward(TopK, _gaudirt_topk_forward, "gaudirt")
+    BaseFusedOp.register_oot_forward(
+        UnquantizedFusedMoEMethod, _gaudirt_unquant_moe_forward, "gaudirt"
+    )
     _MOE_QUANT_REGISTERED = True

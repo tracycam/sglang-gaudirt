@@ -1,60 +1,32 @@
-"""SGLang entry point for the GaudiRT device."""
+"""Official SGLang 1.0+ out-of-tree platform and plugin entry points for GaudiRT."""
 
-import importlib.abc
-import importlib.machinery
-import sys
+from __future__ import annotations
+
+import os
 
 _compiler_registered = False
-_quant_hook_installed = False
-
-_QUANT_PKG = "sglang.srt.layers.quantization"
+_plugins_registered = False
 
 
-class _EarlyQuantLoader(importlib.abc.Loader):
-    def __init__(self, wrapped_loader):
-        self._wrapped = wrapped_loader
+def _is_gaudirt_selected() -> bool:
+    """Return True when GaudiRT is requested or is the active accelerator."""
+    explicit = os.environ.get("SGLANG_PLATFORM", "").strip().lower()
+    if explicit:
+        return explicit == "gaudirt"
+    try:
+        import gaudirt  # noqa: F401
+    except Exception:
+        return False
+    return True
 
-    def create_module(self, spec):
-        if hasattr(self._wrapped, "create_module"):
-            return self._wrapped.create_module(spec)
+
+def activate() -> str | None:
+    """Entry point for ``sglang.srt.platforms``: activate GaudiRT and return platform class."""
+    global _compiler_registered
+    if not _is_gaudirt_selected():
         return None
 
-    def exec_module(self, module):
-        self._wrapped.exec_module(module)
-        from .moe import register_early_quant
-
-        register_early_quant()
-
-
-class _EarlyQuantFinder(importlib.abc.MetaPathFinder):
-    def find_spec(self, fullname, path, target=None):
-        if fullname != _QUANT_PKG:
-            return None
-        if self in sys.meta_path:
-            sys.meta_path.remove(self)
-        spec = importlib.machinery.PathFinder.find_spec(fullname, path, target)
-        if spec is not None and spec.loader is not None:
-            spec.loader = _EarlyQuantLoader(spec.loader)
-        return spec
-
-
-def _install_early_quant_hook():
-    global _quant_hook_installed
-    if _quant_hook_installed:
-        return
-    _quant_hook_installed = True
-    quant_mod = sys.modules.get(_QUANT_PKG)
-    if quant_mod is not None and hasattr(quant_mod, "QUANTIZATION_METHODS"):
-        from .moe import register_early_quant
-
-        register_early_quant()
-    else:
-        sys.meta_path.insert(0, _EarlyQuantFinder())
-
-
-def activate():
-    global _compiler_registered
-    import gaudirt  # Registers the PrivateUse1 device and audits old-bridge isolation.
+    import gaudirt  # noqa: F401 - registers PrivateUse1 "gaudirt" and checks legacy-bridge isolation
 
     if not _compiler_registered:
         import torch._dynamo
@@ -62,5 +34,23 @@ def activate():
 
         torch._dynamo.register_backend(gaudirt_backend, name="gaudirt")
         _compiler_registered = True
-    _install_early_quant_hook()
+
     return "sglang_gaudirt.platform.GaudiRTSRTPlatform"
+
+
+def register_plugins() -> None:
+    """Entry point for ``sglang.srt.plugins``: register CLI choices, quant configs, and HookRegistry hooks."""
+    global _plugins_registered
+    if _plugins_registered or not _is_gaudirt_selected():
+        return
+
+    from sglang.srt.arg_groups.choices import add_attention_backend_choices
+
+    add_attention_backend_choices(["gaudirt"])
+
+    from .moe import register_early_quant
+    from .plugins import register_hooks
+
+    register_early_quant()
+    register_hooks()
+    _plugins_registered = True

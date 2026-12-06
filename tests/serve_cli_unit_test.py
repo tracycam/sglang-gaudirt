@@ -26,9 +26,9 @@ def test_parser_detection():
     assert detect_tool_call_parser(qwen35_tpl) == "qwen3_coder"
     assert detect_reasoning_parser(qwen35_tpl) == "qwen3"
 
-    qwen25_tpl = "<|im_start|>assistant\n<tool_call>{}</tool_call>"
-    assert detect_tool_call_parser(qwen25_tpl) == "qwen25"
-    assert detect_reasoning_parser(qwen25_tpl) is None
+    qwen_tpl = "<|im_start|>assistant\n<tool_call>{}</tool_call>"
+    assert detect_tool_call_parser(qwen_tpl) == "qwen"
+    assert detect_reasoning_parser(qwen_tpl) is None
 
     r1_tpl = "<think>reason</think>answer"
     assert detect_tool_call_parser(r1_tpl) is None
@@ -68,7 +68,7 @@ def test_build_argv_auto_and_override():
             encoding="utf-8",
         )
         out3 = build_launch_server_argv(["--model-path", str(model_dir)])
-        assert out3[out3.index("--tool-call-parser") + 1] == "qwen25"
+        assert out3[out3.index("--tool-call-parser") + 1] == "qwen"
         assert "--reasoning-parser" not in out3
 
 

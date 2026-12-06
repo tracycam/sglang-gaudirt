@@ -54,7 +54,7 @@ def detect_tool_call_parser(chat_template: str | None) -> str | None:
     if "<function=" in chat_template and "<parameter=" in chat_template:
         return "qwen3_coder"
     if "<tool_call>" in chat_template:
-        return "qwen25"
+        return "qwen"
     if "<｜tool▁calls▁begin｜>" in chat_template:
         return "deepseekv3"
     if "[TOOL_CALLS]" in chat_template:

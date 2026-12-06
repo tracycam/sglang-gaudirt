@@ -1,13 +1,29 @@
-"""SGLang operator dispatch into GaudiRT device primitives."""
+"""Official BaseFusedOp OOT registrations and collective op bindings for GaudiRT."""
+
+from __future__ import annotations
 
 import gaudirt
 import torch
 
+_OPS_REGISTERED = False
+_COLLECTIVE_OPS_REGISTERED = False
+
+_GATE_ACTIVATION_MODES = {
+    "silu": 0,
+    "swish": 0,
+    "sigmoid": 1,
+}
+
 
 def rms_norm(self, x, residual=None, post_residual_addition=None):
-    if (post_residual_addition is not None or self.variance_size_override is not None or
-            self.cast_x_before_out_mul or self.fp32_residual or self.override_orig_dtype is not None or
-            not self.has_weight):
+    if (
+        post_residual_addition is not None
+        or self.variance_size_override is not None
+        or self.cast_x_before_out_mul
+        or self.fp32_residual
+        or self.override_orig_dtype is not None
+        or not self.has_weight
+    ):
         raise ValueError("GaudiRT RMSNorm does not support these options")
     weight = self.weight if self.weight.dtype == x.dtype else self.weight.to(x.dtype)
     if residual is None:
@@ -16,26 +32,59 @@ def rms_norm(self, x, residual=None, post_residual_addition=None):
 
 
 def gemma_rms_norm(self, x, residual=None, post_residual_addition=None):
-    if getattr(self, "variance_size_override", None) is not None or not getattr(self, "has_weight", True):
+    if getattr(self, "variance_size_override", None) is not None or not getattr(
+        self, "has_weight", True
+    ):
         raise ValueError("GaudiRT GemmaRMSNorm does not support these options")
     weight = self.weight if self.weight.dtype == x.dtype else self.weight.to(x.dtype)
     if residual is None:
         if post_residual_addition is not None:
-            raise ValueError("GaudiRT GemmaRMSNorm requires residual when post_residual_addition is set")
+            raise ValueError(
+                "GaudiRT GemmaRMSNorm requires residual when post_residual_addition is set"
+            )
         return torch.ops.gaudirt.rms_norm.default(x, weight, self.variance_epsilon, 1.0)
     if post_residual_addition is not None:
         residual = residual + post_residual_addition
-    return torch.ops.gaudirt.fused_add_rms_norm.default(x, residual, weight, self.variance_epsilon, 1.0)
+    return torch.ops.gaudirt.fused_add_rms_norm.default(
+        x, residual, weight, self.variance_epsilon, 1.0
+    )
 
 
 def silu_and_mul(self, x):
+    del self
     return torch.ops.gaudirt.silu_and_mul.default(x)
 
 
 def gelu_and_mul(self, x):
     if self.approximate not in ("none", "tanh"):
-        raise ValueError(f"GaudiRT GeluAndMul only supports 'none' or 'tanh', got {self.approximate!r}")
+        raise ValueError(
+            f"GaudiRT GeluAndMul only supports 'none' or 'tanh', got {self.approximate!r}"
+        )
     return torch.ops.gaudirt.gelu_and_mul.default(x, self.approximate)
+
+
+def rms_norm_gated(self, x, z=None):
+    """OOT forward for FLA layernorm_gated.RMSNorm backed by gaudirt::rms_norm_gated."""
+    if z is None:
+        raise ValueError("GaudiRT RMSNormGated requires a non-None gating tensor")
+    group_size = getattr(self, "group_size", None)
+    if group_size not in (None, self.weight.numel()):
+        raise ValueError(
+            f"GaudiRT RMSNormGated does not support grouped normalization (group_size={group_size})"
+        )
+    activation = getattr(self, "activation", "swish")
+    mode = _GATE_ACTIVATION_MODES.get(activation)
+    if mode is None:
+        raise ValueError(f"GaudiRT RMSNormGated does not support activation={activation!r}")
+    norm_before = 1 if getattr(self, "norm_before_gate", True) else 0
+    if x.ndim == z.ndim + 1 and x.shape[0] == 1 and x.shape[1:] == z.shape:
+        out = torch.ops.gaudirt.rms_norm_gated(
+            x.squeeze(0), z, self.weight, float(self.eps), int(mode), norm_before
+        )
+        return out.unsqueeze(0)
+    return torch.ops.gaudirt.rms_norm_gated(
+        x, z, self.weight, float(self.eps), int(mode), norm_before
+    )
 
 
 def rotary_embedding(self, positions, query, key, offsets=None, fused_set_kv_buffer_arg=None):
@@ -49,14 +98,30 @@ def rotary_embedding(self, positions, query, key, offsets=None, fused_set_kv_buf
     except Exception:
         backend = None
     self._match_cos_sin_cache_dtype(query)
-    if (backend is not None and getattr(backend, "metadata", None) is not None and
-            positions is getattr(backend, "positions", None)):
+    if (
+        backend is not None
+        and getattr(backend, "metadata", None) is not None
+        and positions is getattr(backend, "positions", None)
+    ):
         return torch.ops.gaudirt._rotary_embedding_validated.default(
-            query, key, self.cos_sin_cache, backend.rotary_positions, backend.rotary_header,
-            backend.rotary_context, self.head_size, self.rotary_dim, self.is_neox_style,
+            query,
+            key,
+            self.cos_sin_cache,
+            backend.rotary_positions,
+            backend.rotary_header,
+            backend.rotary_context,
+            self.head_size,
+            self.rotary_dim,
+            self.is_neox_style,
         )
     return torch.ops.gaudirt.rotary_embedding_positions.default(
-        query, key, self.cos_sin_cache, positions, self.head_size, self.rotary_dim, self.is_neox_style,
+        query,
+        key,
+        self.cos_sin_cache,
+        positions,
+        self.head_size,
+        self.rotary_dim,
+        self.is_neox_style,
     )
 
 
@@ -65,7 +130,9 @@ def mrotary_embedding(self, positions, query, key, fused_set_kv_buffer_arg=None)
 
     if positions.ndim == 2:
         if positions.shape[0] != 3:
-            raise ValueError(f"GaudiRT MRotaryEmbedding expects 1D or (3, T) positions, got {tuple(positions.shape)}")
+            raise ValueError(
+                f"GaudiRT MRotaryEmbedding expects 1D or (3, T) positions, got {tuple(positions.shape)}"
+            )
         try:
             backend = get_attn_backend()
             backend = getattr(backend, "full_attn_backend", backend)
@@ -74,9 +141,12 @@ def mrotary_embedding(self, positions, query, key, fused_set_kv_buffer_arg=None)
         fb = getattr(backend, "forward_batch", None) if backend is not None else None
         has_mm = bool(fb is not None and fb.contains_image_inputs())
         if not has_mm and backend is not None and getattr(backend, "positions", None) is not None:
-            # For text-only batches all 3 MRoPE axes equal the 1D token positions.
             return rotary_embedding(
-                self, backend.positions, query, key, fused_set_kv_buffer_arg=fused_set_kv_buffer_arg
+                self,
+                backend.positions,
+                query,
+                key,
+                fused_set_kv_buffer_arg=fused_set_kv_buffer_arg,
             )
         from sglang.srt.layers.rotary_embedding.utils import apply_rotary_emb
 
@@ -94,22 +164,86 @@ def mrotary_embedding(self, positions, query, key, fused_set_kv_buffer_arg=None)
         q_shape = query.shape
         q3 = query.view(q_shape[0], -1, self.head_size)
         q_rot = apply_rotary_emb(q3[..., : self.rotary_dim], cos_m, sin_m, self.is_neox_style)
-        if self.rotary_dim < self.head_size:
-            q_out = torch.cat((q_rot, q3[..., self.rotary_dim :]), dim=-1).reshape(q_shape)
-        else:
-            q_out = q_rot.reshape(q_shape)
+        q_out = (
+            torch.cat((q_rot, q3[..., self.rotary_dim :]), dim=-1).reshape(q_shape)
+            if self.rotary_dim < self.head_size
+            else q_rot.reshape(q_shape)
+        )
         k_shape = key.shape
         k3 = key.view(k_shape[0], -1, self.head_size)
         k_rot = apply_rotary_emb(k3[..., : self.rotary_dim], cos_m, sin_m, self.is_neox_style)
-        if self.rotary_dim < self.head_size:
-            k_out = torch.cat((k_rot, k3[..., self.rotary_dim :]), dim=-1).reshape(k_shape)
-        else:
-            k_out = k_rot.reshape(k_shape)
+        k_out = (
+            torch.cat((k_rot, k3[..., self.rotary_dim :]), dim=-1).reshape(k_shape)
+            if self.rotary_dim < self.head_size
+            else k_rot.reshape(k_shape)
+        )
         return q_out, k_out
-    return rotary_embedding(self, positions, query, key, fused_set_kv_buffer_arg=fused_set_kv_buffer_arg)
+    return rotary_embedding(
+        self, positions, query, key, fused_set_kv_buffer_arg=fused_set_kv_buffer_arg
+    )
 
 
-_collective_ops_registered = False
+def around_compute_cos_sin_cache(original_fn, self):
+    """Build RoPE cos/sin table on CPU in single-threaded mode and transfer once to GaudiRT."""
+    default_dev = torch.get_default_device()
+    if default_dev.type != "gaudirt":
+        return original_fn(self)
+    threads = torch.get_num_threads()
+    torch.set_num_threads(1)
+    try:
+        with torch.device("cpu"):
+            cache = original_fn(self)
+    finally:
+        torch.set_num_threads(threads)
+    cache = cache.to(device=default_dev).contiguous()
+    if cache.dtype == torch.bfloat16 and cache.ndim == 2:
+        cache = gaudirt._reserve_rotary_cache(cache)
+    return cache
+
+
+def around_ensure_cos_sin_cache_length(original_fn, self, needed_max_pos: int):
+    """Grow RoPE cos/sin table on CPU and re-reserve on GaudiRT when needed."""
+    cache = getattr(self, "cos_sin_cache", None)
+    if not isinstance(cache, torch.Tensor) or cache.device.type != "gaudirt":
+        return original_fn(self, needed_max_pos)
+    if int(needed_max_pos) < int(cache.shape[0]):
+        return None
+    dev = cache.device
+    dtype = cache.dtype
+    orig_max = self.max_position_embeddings
+    self.max_position_embeddings = int(needed_max_pos) + 1
+    try:
+        with torch.device("cpu"):
+            new_cache = self._compute_cos_sin_cache().to(dtype=dtype)
+    finally:
+        self.max_position_embeddings = max(orig_max, int(needed_max_pos) + 1)
+    new_cache = new_cache.to(device=dev).contiguous()
+    if dtype == torch.bfloat16 and new_cache.ndim == 2:
+        new_cache = gaudirt._reserve_rotary_cache(new_cache)
+    self.register_buffer("cos_sin_cache", new_cache, persistent=False)
+    return None
+
+
+def around_fused_softcap(original_fn, full_logits, final_logit_softcapping):
+    if isinstance(full_logits, torch.Tensor) and full_logits.device.type == "gaudirt":
+        return torch.ops.gaudirt.softcap_.default(full_logits, float(final_logit_softcapping))
+    return original_fn(full_logits, final_logit_softcapping)
+
+
+def around_apply_vocab_mask(original_fn, *args, mask_tail: bool = False):
+    """Dispatch grammar vocab bitmask application to GaudiRT TPC op."""
+    if len(args) == 2:
+        logits, vocab_mask = args
+    elif len(args) == 3:
+        _, logits, vocab_mask = args
+    else:
+        return original_fn(*args)
+    if isinstance(logits, torch.Tensor) and logits.device.type == "gaudirt":
+        torch.ops.gaudirt.apply_token_bitmask_inplace_.default(
+            logits, vocab_mask, None, -1, mask_tail
+        )
+        return None
+    return original_fn(*args)
 
 
 def _resolve_device_group(group_name: str):
@@ -135,40 +269,52 @@ def _resolve_sglang_comm_group(group_name: str):
     return None
 
 
-def _register_collective_custom_ops():
-    global _collective_ops_registered
-    if _collective_ops_registered:
+def _register_collective_custom_ops() -> None:
+    global _COLLECTIVE_OPS_REGISTERED
+    if _COLLECTIVE_OPS_REGISTERED:
         return
-    # Ensure sglang custom ops are defined on torch.ops.sglang before attaching PrivateUse1 kernels.
-    import gaudirt
     import sglang.srt.distributed.parallel_state  # noqa: F401
 
     gaudirt.register_comm_group_resolver(_resolve_sglang_comm_group)
     sgl_ns = getattr(torch.ops, "sglang", None)
     if sgl_ns is not None:
         kind = gaudirt._C.CollectiveKind
-        gaudirt.register_collective_op(sgl_ns.outplace_all_reduce, kind.AllReduce, "outplace", src_index=0, group_index=1)
-        gaudirt.register_collective_op(sgl_ns.inplace_all_reduce, kind.AllReduce, "inplace_self", src_index=0, group_index=1)
-        gaudirt.register_collective_op(
-            sgl_ns.reg_all_gather_into_tensor, kind.AllGather, "inplace_out", src_index=1, out_index=0, group_index=2
-        )
-        gaudirt.register_collective_op(
-            sgl_ns.reg_reduce_scatter_tensor, kind.ReduceScatter, "inplace_out", src_index=1, out_index=0, group_index=2
-        )
-        gaudirt.register_collective_op(
-            sgl_ns.reg_all_to_all_single, kind.AllToAll, "inplace_out", src_index=1, out_index=0, group_index=2
-        )
+        for op_attr, ckind, mode, kwargs in (
+            ("outplace_all_reduce", kind.AllReduce, "outplace", {"src_index": 0, "group_index": 1}),
+            ("inplace_all_reduce", kind.AllReduce, "inplace_self", {"src_index": 0, "group_index": 1}),
+            (
+                "reg_all_gather_into_tensor",
+                kind.AllGather,
+                "inplace_out",
+                {"src_index": 1, "out_index": 0, "group_index": 2},
+            ),
+            (
+                "reg_reduce_scatter_tensor",
+                kind.ReduceScatter,
+                "inplace_out",
+                {"src_index": 1, "out_index": 0, "group_index": 2},
+            ),
+            (
+                "reg_all_to_all_single",
+                kind.AllToAll,
+                "inplace_out",
+                {"src_index": 1, "out_index": 0, "group_index": 2},
+            ),
+        ):
+            op_obj = getattr(sgl_ns, op_attr, None)
+            if op_obj is not None:
+                gaudirt.register_collective_op(op_obj, ckind, mode, **kwargs)
 
-    def _register_privateuse1_if_missing(op_name: str, fn):
+    def _register_p1_if_missing(op_name: str, fn):
         if not torch._C._dispatch_has_kernel_for_dispatch_key(op_name, "PrivateUse1"):
             torch.library.impl(op_name, "PrivateUse1")(fn)
 
-    def _gaudirt_inplace_all_reduce(tensor: torch.Tensor, group_name: str) -> None:
+    def _inplace_ar(tensor: torch.Tensor, group_name: str) -> None:
         group = _resolve_device_group(group_name)
         if group.world_size > 1:
             torch.distributed.all_reduce(tensor, group=group.device_group)
 
-    def _gaudirt_outplace_all_reduce(
+    def _outplace_ar(
         tensor: torch.Tensor, group_name: str, outplace_all_reduce_method: str
     ) -> torch.Tensor:
         del outplace_all_reduce_method
@@ -178,158 +324,64 @@ def _register_collective_custom_ops():
             torch.distributed.all_reduce(out, group=group.device_group)
         return out
 
-    def _gaudirt_reg_all_gather_into_tensor(
-        output: torch.Tensor, input: torch.Tensor, group_name: str
-    ) -> None:
+    def _all_gather(output: torch.Tensor, input: torch.Tensor, group_name: str) -> None:
         group = _resolve_device_group(group_name)
         if group.world_size == 1:
             output.copy_(input)
         else:
             torch.distributed.all_gather_into_tensor(output, input, group=group.device_group)
 
-    def _gaudirt_reg_reduce_scatter_tensor(
-        output: torch.Tensor, input: torch.Tensor, group_name: str
-    ) -> None:
+    def _reduce_scatter(output: torch.Tensor, input: torch.Tensor, group_name: str) -> None:
         group = _resolve_device_group(group_name)
         if group.world_size == 1:
             output.copy_(input)
         else:
             torch.distributed.reduce_scatter_tensor(output, input, group=group.device_group)
 
-    def _gaudirt_reg_all_to_all_single(
-        output: torch.Tensor, input: torch.Tensor, group_name: str
-    ) -> None:
+    def _all_to_all(output: torch.Tensor, input: torch.Tensor, group_name: str) -> None:
         group = _resolve_device_group(group_name)
         if group.world_size == 1:
             output.copy_(input)
         else:
             torch.distributed.all_to_all_single(output, input, group=group.device_group)
 
-    _register_privateuse1_if_missing("sglang::inplace_all_reduce", _gaudirt_inplace_all_reduce)
-    _register_privateuse1_if_missing("sglang::outplace_all_reduce", _gaudirt_outplace_all_reduce)
-    _register_privateuse1_if_missing("sglang::reg_all_gather_into_tensor", _gaudirt_reg_all_gather_into_tensor)
-    _register_privateuse1_if_missing("sglang::reg_reduce_scatter_tensor", _gaudirt_reg_reduce_scatter_tensor)
-    _register_privateuse1_if_missing("sglang::reg_all_to_all_single", _gaudirt_reg_all_to_all_single)
+    if sgl_ns is not None:
+        for name, fn in (
+            ("sglang::inplace_all_reduce", _inplace_ar),
+            ("sglang::outplace_all_reduce", _outplace_ar),
+            ("sglang::reg_all_gather_into_tensor", _all_gather),
+            ("sglang::reg_reduce_scatter_tensor", _reduce_scatter),
+            ("sglang::reg_all_to_all_single", _all_to_all),
+        ):
+            if hasattr(sgl_ns, name.split("::", 1)[1]):
+                _register_p1_if_missing(name, fn)
 
-    _collective_ops_registered = True
-
-
-def _register_grammar_mask_ops():
-    def _wrap_static_apply(cls, mask_tail: bool):
-        orig = cls.apply_vocab_mask
-        if getattr(orig, "_gaudirt_patched", False):
-            return
-
-        @staticmethod
-        def _gaudirt_apply(logits: torch.Tensor, vocab_mask: torch.Tensor) -> None:
-            if logits.device.type == "gaudirt":
-                torch.ops.gaudirt.apply_token_bitmask_inplace_.default(
-                    logits, vocab_mask, None, -1, mask_tail
-                )
-                return
-            orig(logits, vocab_mask)
-
-        _gaudirt_apply._gaudirt_patched = True
-        cls.apply_vocab_mask = _gaudirt_apply
-
-    def _wrap_method_apply(cls, mask_tail: bool):
-        orig = cls.apply_vocab_mask
-        if getattr(orig, "_gaudirt_patched", False):
-            return
-
-        def _gaudirt_apply(self, logits: torch.Tensor, vocab_mask: torch.Tensor) -> None:
-            if logits.device.type == "gaudirt":
-                torch.ops.gaudirt.apply_token_bitmask_inplace_.default(
-                    logits, vocab_mask, None, -1, mask_tail
-                )
-                return
-            orig(self, logits, vocab_mask)
-
-        _gaudirt_apply._gaudirt_patched = True
-        cls.apply_vocab_mask = _gaudirt_apply
-
-    try:
-        from sglang.srt.constrained import xgrammar_backend
-    except ImportError:
-        xgrammar_backend = None
-    if xgrammar_backend is not None:
-        _wrap_method_apply(xgrammar_backend.XGrammarGrammar, False)
-        _wrap_static_apply(xgrammar_backend.XGrammarGrammarBackend, False)
-
-    try:
-        from sglang.srt.constrained import llguidance_backend
-    except ImportError:
-        llguidance_backend = None
-    if llguidance_backend is not None:
-        _wrap_static_apply(llguidance_backend.GuidanceGrammar, True)
+    _COLLECTIVE_OPS_REGISTERED = True
 
 
-def register_ops():
-    import sglang.srt.layers.logits_processor as logits_processor
+def register_ops() -> None:
+    """Register all GaudiRT OOT forwards via SGLang 1.0's official BaseFusedOp API."""
+    global _OPS_REGISTERED
+    if _OPS_REGISTERED:
+        return
+
+    from sglang.kernels.fused_op import BaseFusedOp
+    from sglang.kernels.ops.attention.fla.layernorm_gated import RMSNorm as FLARMSNormGated
     from sglang.srt.layers.activation import GeluAndMul, SiluAndMul
     from sglang.srt.layers.layernorm import GemmaRMSNorm, RMSNorm
     from sglang.srt.layers.rotary_embedding.base import RotaryEmbedding
     from sglang.srt.layers.rotary_embedding.mrope import MRotaryEmbedding
-    from sglang.srt.layers.utils.multi_platform import MultiPlatformOp
 
-    for cls, fn in ((RMSNorm, rms_norm), (GemmaRMSNorm, gemma_rms_norm),
-                    (SiluAndMul, silu_and_mul), (GeluAndMul, gelu_and_mul),
-                    (RotaryEmbedding, rotary_embedding),
-                    (MRotaryEmbedding, mrotary_embedding)):
-        MultiPlatformOp.register_oot_forward(cls, fn, "gaudirt")
+    for cls, fn in (
+        (RMSNorm, rms_norm),
+        (GemmaRMSNorm, gemma_rms_norm),
+        (SiluAndMul, silu_and_mul),
+        (GeluAndMul, gelu_and_mul),
+        (FLARMSNormGated, rms_norm_gated),
+        (RotaryEmbedding, rotary_embedding),
+        (MRotaryEmbedding, mrotary_embedding),
+    ):
+        BaseFusedOp.register_oot_forward(cls, fn, "gaudirt")
 
-    orig_compute_cache = RotaryEmbedding._compute_cos_sin_cache
-    if not getattr(orig_compute_cache, "_gaudirt_oot", False):
-        def _gaudirt_compute_cos_sin_cache(self):
-            default_dev = torch.get_default_device()
-            if default_dev.type != "gaudirt":
-                return orig_compute_cache(self)
-            threads = torch.get_num_threads()
-            torch.set_num_threads(1)
-            try:
-                with torch.device("cpu"):
-                    cache = orig_compute_cache(self)
-            finally:
-                torch.set_num_threads(threads)
-            return cache.to(device=default_dev)
-
-        _gaudirt_compute_cos_sin_cache._gaudirt_oot = True
-        RotaryEmbedding._compute_cos_sin_cache = _gaudirt_compute_cos_sin_cache
-
-    orig_ensure_len = getattr(RotaryEmbedding, "_ensure_cos_sin_cache_length", None)
-    if orig_ensure_len is not None and not getattr(orig_ensure_len, "_gaudirt_oot", False):
-        def _gaudirt_ensure_cos_sin_cache_length(self, needed_max_pos: int):
-            cache = getattr(self, "cos_sin_cache", None)
-            if not isinstance(cache, torch.Tensor) or cache.device.type != "gaudirt":
-                return orig_ensure_len(self, needed_max_pos)
-            if int(needed_max_pos) < int(cache.shape[0]):
-                return
-            dev = cache.device
-            dtype = cache.dtype
-            orig_max = self.max_position_embeddings
-            self.max_position_embeddings = int(needed_max_pos) + 1
-            try:
-                with torch.device("cpu"):
-                    new_cache = orig_compute_cache(self).to(dtype=dtype)
-            finally:
-                self.max_position_embeddings = max(orig_max, int(needed_max_pos) + 1)
-            new_cache = new_cache.to(device=dev).contiguous()
-            if dtype == torch.bfloat16 and new_cache.ndim == 2:
-                new_cache = gaudirt._reserve_rotary_cache(new_cache)
-            self.register_buffer("cos_sin_cache", new_cache, persistent=False)
-
-        _gaudirt_ensure_cos_sin_cache_length._gaudirt_oot = True
-        RotaryEmbedding._ensure_cos_sin_cache_length = _gaudirt_ensure_cos_sin_cache_length
-
-    orig_fused_softcap = logits_processor.fused_softcap
-    if not getattr(orig_fused_softcap, "_gaudirt_patched", False):
-        def _gaudirt_fused_softcap(full_logits, final_logit_softcapping):
-            if full_logits.device.type == "gaudirt":
-                return torch.ops.gaudirt.softcap_.default(full_logits, float(final_logit_softcapping))
-            return orig_fused_softcap(full_logits, final_logit_softcapping)
-
-        _gaudirt_fused_softcap._gaudirt_patched = True
-        logits_processor.fused_softcap = _gaudirt_fused_softcap
-
-    _register_grammar_mask_ops()
     _register_collective_custom_ops()
+    _OPS_REGISTERED = True

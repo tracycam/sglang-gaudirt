@@ -1,6 +1,4 @@
-"""GaudiRT hybrid linear attention (Gated DeltaNet) and MambaPool OOT integration for SGLang."""
-
-import sys
+"""GaudiRT hybrid linear attention (Gated DeltaNet / KDA) and MambaPool OOT integration."""
 
 import gaudirt
 import torch
@@ -36,7 +34,7 @@ def _gate_mode(activation: str) -> int:
     return mode
 
 
-def _gaudirt_fused_qkvzba_split_reshape_cat(
+def gaudirt_fused_qkvzba_split_reshape_cat(
     mixed_qkvz: torch.Tensor,
     mixed_ba: torch.Tensor,
     num_heads_qk: int,
@@ -112,168 +110,119 @@ class GaudiRTFusedRMSNormGated(nn.Module):
         )
 
 
-class GaudiRTRMSNormGated(nn.Module):
-    """OOT replacement for FLA layernorm_gated.RMSNorm backed by gaudirt::rms_norm_gated."""
-
-    def __init__(
-        self,
-        hidden_size: int,
-        eps: float = 1e-5,
-        group_size: int | None = None,
-        norm_before_gate: bool = True,
-        device=None,
-        dtype=None,
-        activation: str = "swish",
-    ) -> None:
-        super().__init__()
-        if group_size not in (None, hidden_size):
-            raise ValueError(
-                f"GaudiRT RMSNormGated does not support grouped normalization (group_size={group_size})"
-            )
-        self.eps = float(eps)
-        self.activation = activation
-        self._gaudirt_gate_mode = _gate_mode(activation)
-        self.group_size = group_size
-        self.norm_before_gate = bool(norm_before_gate)
-        self.weight = nn.Parameter(torch.ones(hidden_size, device=_resolve_device(device), dtype=dtype))
-        self.register_parameter("bias", None)
-
-    def reset_parameters(self) -> None:
-        with torch.no_grad():
-            self.weight.fill_(1.0)
-
-    def forward(self, x: torch.Tensor, z: torch.Tensor | None = None) -> torch.Tensor:
-        if z is None:
-            raise ValueError("GaudiRT RMSNormGated requires a non-None gating tensor")
-        return torch.ops.gaudirt.rms_norm_gated(
-            x,
-            z,
-            self.weight,
-            float(self.eps),
-            int(self._gaudirt_gate_mode),
-            1 if self.norm_before_gate else 0,
-        )
-
-
-def _install_mamba_pool_oot_hooks():
-    from sglang.srt.mem_cache.memory_pool import MambaPool
-
-    orig_init = MambaPool.__init__
-    if getattr(orig_init, "_gaudirt_oot", False):
-        return
-    orig_clear_slots = MambaPool.clear_slots
-    orig_copy_from = MambaPool.copy_from
-
-    def _gaudirt_mamba_pool_init(
-        self,
-        *,
-        size: int,
-        spec_state_size: int,
-        cache_params,
-        mamba_layer_ids: list[int],
-        device: str,
-        enable_memory_saver: bool = False,
-        speculative_num_draft_tokens=None,
-        speculative_eagle_topk=None,
-        enable_linear_replayssm: bool = False,
-        linear_replayssm_cache_len: int = 16,
-        envelope_layout: bool = False,
-        enable_linear_replayssm_spec: bool = False,
-    ):
-        if torch.device(device).type != "gaudirt":
-            return orig_init(
-                self,
-                size=size,
-                spec_state_size=spec_state_size,
-                cache_params=cache_params,
-                mamba_layer_ids=mamba_layer_ids,
-                device=device,
-                enable_memory_saver=enable_memory_saver,
-                speculative_num_draft_tokens=speculative_num_draft_tokens,
-                speculative_eagle_topk=speculative_eagle_topk,
-                enable_linear_replayssm=enable_linear_replayssm,
-                linear_replayssm_cache_len=linear_replayssm_cache_len,
-                envelope_layout=envelope_layout,
-                enable_linear_replayssm_spec=enable_linear_replayssm_spec,
-            )
-
-        if speculative_num_draft_tokens not in (None, 0):
-            raise ValueError("GaudiRT MambaPool does not support speculative draft states")
-        if enable_linear_replayssm or enable_linear_replayssm_spec:
-            raise ValueError("GaudiRT MambaPool does not support linear replayssm")
-        if envelope_layout:
-            raise ValueError("GaudiRT MambaPool does not support envelope_layout")
-
-        # Ensure every per-layer slice starts on a 256B boundary without over-allocating
-        # hundreds of empty slots on large-SSM models (e.g. 128 slots = 18 GB for 48L GDN).
-        import math
-
-        slot_align = 1
-        conv_dtypes = (
-            cache_params.dtype.conv
-            if isinstance(cache_params.dtype.conv, (tuple, list))
-            else (cache_params.dtype.conv,) * len(cache_params.shape.conv)
-        )
-        for shape, dtype in zip(cache_params.shape.conv, conv_dtypes):
-            slot_bytes = math.prod(int(d) for d in shape) * torch.empty((), dtype=dtype).element_size()
-            slot_align = math.lcm(slot_align, 256 // math.gcd(256, max(slot_bytes, 1)))
-        temp_bytes = (
-            math.prod(int(d) for d in cache_params.shape.temporal)
-            * torch.empty((), dtype=cache_params.dtype.temporal).element_size()
-        )
-        slot_align = math.lcm(slot_align, 256 // math.gcd(256, max(temp_bytes, 1)))
-        alloc_size = ((size + 1 + slot_align - 1) // slot_align) * slot_align - 1
-        orig_init(
+def around_mamba_pool_init(
+    original_fn,
+    self,
+    *,
+    size: int,
+    spec_state_size: int,
+    cache_params,
+    mamba_layer_ids: list[int],
+    device: str,
+    enable_memory_saver: bool = False,
+    speculative_num_draft_tokens=None,
+    speculative_eagle_topk=None,
+    enable_linear_replayssm: bool = False,
+    linear_replayssm_cache_len: int = 16,
+    envelope_layout: bool = False,
+    enable_linear_replayssm_spec: bool = False,
+    **extra_kwargs,
+):
+    if torch.device(device).type != "gaudirt":
+        return original_fn(
             self,
-            size=alloc_size,
+            size=size,
             spec_state_size=spec_state_size,
             cache_params=cache_params,
             mamba_layer_ids=mamba_layer_ids,
             device=device,
             enable_memory_saver=enable_memory_saver,
-            speculative_num_draft_tokens=None,
+            speculative_num_draft_tokens=speculative_num_draft_tokens,
             speculative_eagle_topk=speculative_eagle_topk,
-            enable_linear_replayssm=False,
+            enable_linear_replayssm=enable_linear_replayssm,
             linear_replayssm_cache_len=linear_replayssm_cache_len,
-            envelope_layout=False,
-            enable_linear_replayssm_spec=False,
+            envelope_layout=envelope_layout,
+            enable_linear_replayssm_spec=enable_linear_replayssm_spec,
+            **extra_kwargs,
         )
-        self.size = size
-        for conv in self.mamba_cache.conv:
-            gaudirt.mark_static(conv)
-        gaudirt.mark_static(self.mamba_cache.temporal)
 
-    def _gaudirt_clear_slots(self, indices: torch.Tensor):
-        dev = self.mamba_cache.temporal.device
-        if dev.type != "gaudirt":
-            return orig_clear_slots(self, indices)
-        if indices.numel() == 0:
-            return
-        slots = indices if indices.device == dev else indices.to(dev)
-        for conv in self.mamba_cache.conv:
-            torch.ops.gaudirt._mamba_slot_clear_(conv, slots)
-        torch.ops.gaudirt._mamba_slot_clear_(self.mamba_cache.temporal, slots)
+    if speculative_num_draft_tokens not in (None, 0):
+        raise ValueError("GaudiRT MambaPool does not support speculative draft states")
+    if enable_linear_replayssm or enable_linear_replayssm_spec:
+        raise ValueError("GaudiRT MambaPool does not support linear replayssm")
+    if envelope_layout:
+        raise ValueError("GaudiRT MambaPool does not support envelope_layout")
 
-    def _gaudirt_copy_from(self, src_indices: torch.Tensor, dst_indices: torch.Tensor):
-        dev = self.mamba_cache.temporal.device
-        if dev.type != "gaudirt":
-            return orig_copy_from(self, src_indices, dst_indices)
-        if src_indices.numel() != dst_indices.numel():
-            raise ValueError(
-                f"MambaPool copy_from length mismatch: {src_indices.numel()} vs {dst_indices.numel()}"
-            )
-        if src_indices.numel() == 0:
-            return
-        srcs = src_indices if src_indices.device == dev else src_indices.to(dev)
-        dsts = dst_indices if dst_indices.device == dev else dst_indices.to(dev)
-        for conv in self.mamba_cache.conv:
-            torch.ops.gaudirt._mamba_slot_copy_(conv, srcs, dsts)
-        torch.ops.gaudirt._mamba_slot_copy_(self.mamba_cache.temporal, srcs, dsts)
+    # Ensure every per-layer slice starts on a 256B boundary without over-allocating
+    # empty slots on large-SSM models.
+    import math
 
-    _gaudirt_mamba_pool_init._gaudirt_oot = True
-    MambaPool.__init__ = _gaudirt_mamba_pool_init
-    MambaPool.clear_slots = _gaudirt_clear_slots
-    MambaPool.copy_from = _gaudirt_copy_from
+    slot_align = 1
+    conv_dtypes = (
+        cache_params.dtype.conv
+        if isinstance(cache_params.dtype.conv, (tuple, list))
+        else (cache_params.dtype.conv,) * len(cache_params.shape.conv)
+    )
+    for shape, dtype in zip(cache_params.shape.conv, conv_dtypes):
+        slot_bytes = math.prod(int(d) for d in shape) * torch.empty((), dtype=dtype).element_size()
+        slot_align = math.lcm(slot_align, 256 // math.gcd(256, max(slot_bytes, 1)))
+    temp_bytes = (
+        math.prod(int(d) for d in cache_params.shape.temporal)
+        * torch.empty((), dtype=cache_params.dtype.temporal).element_size()
+    )
+    slot_align = math.lcm(slot_align, 256 // math.gcd(256, max(temp_bytes, 1)))
+    alloc_size = ((size + 1 + slot_align - 1) // slot_align) * slot_align - 1
+    original_fn(
+        self,
+        size=alloc_size,
+        spec_state_size=spec_state_size,
+        cache_params=cache_params,
+        mamba_layer_ids=mamba_layer_ids,
+        device=device,
+        enable_memory_saver=enable_memory_saver,
+        speculative_num_draft_tokens=None,
+        speculative_eagle_topk=speculative_eagle_topk,
+        enable_linear_replayssm=False,
+        linear_replayssm_cache_len=linear_replayssm_cache_len,
+        envelope_layout=False,
+        enable_linear_replayssm_spec=False,
+        **extra_kwargs,
+    )
+    self.size = size
+    for conv in self.mamba_cache.conv:
+        gaudirt.mark_static(conv)
+    gaudirt.mark_static(self.mamba_cache.temporal)
+
+
+def around_mamba_pool_clear_slots(original_fn, self, indices: torch.Tensor):
+    dev = self.mamba_cache.temporal.device
+    if dev.type != "gaudirt":
+        return original_fn(self, indices)
+    if indices.numel() == 0:
+        return None
+    slots = indices if indices.device == dev else indices.to(dev)
+    for conv in self.mamba_cache.conv:
+        torch.ops.gaudirt._mamba_slot_clear_(conv, slots)
+    torch.ops.gaudirt._mamba_slot_clear_(self.mamba_cache.temporal, slots)
+    return None
+
+
+def around_mamba_pool_copy_from(original_fn, self, src_indices: torch.Tensor, dst_indices: torch.Tensor):
+    dev = self.mamba_cache.temporal.device
+    if dev.type != "gaudirt":
+        return original_fn(self, src_indices, dst_indices)
+    if src_indices.numel() != dst_indices.numel():
+        raise ValueError(
+            f"MambaPool copy_from length mismatch: {src_indices.numel()} vs {dst_indices.numel()}"
+        )
+    if src_indices.numel() == 0:
+        return None
+    srcs = src_indices if src_indices.device == dev else src_indices.to(dev)
+    dsts = dst_indices if dst_indices.device == dev else dst_indices.to(dev)
+    for conv in self.mamba_cache.conv:
+        torch.ops.gaudirt._mamba_slot_copy_(conv, srcs, dsts)
+    torch.ops.gaudirt._mamba_slot_copy_(self.mamba_cache.temporal, srcs, dsts)
+    return None
 
 
 def _prepare_gdn_layer_weights(layer) -> None:
@@ -317,7 +266,6 @@ def install_gdn_backend():
         return _GDN_BACKEND_CLS
 
     from sglang.srt.layers.attention.hybrid_linear_attn_backend import MambaAttnBackendBase
-    import sglang.srt.layers.attention.linear.gdn_backend as gdn_backend_mod
 
     class GaudiRTGDNAttnBackend(MambaAttnBackendBase):
         """Gated DeltaNet attention backend delegating conv1d + recurrence to GaudiRT native ops."""
@@ -357,7 +305,7 @@ def install_gdn_backend():
             self._unaligned_extend_plan: dict | None = None
             self._layer_caches: dict[int, tuple[torch.Tensor, torch.Tensor]] = {}
             for layer_id in self.req_to_token_pool.mamba_map:
-                layer_cache = self.req_to_token_pool.mamba2_layer_cache(layer_id)
+                layer_cache = self.state_layer_cache(layer_id)
                 self._layer_caches[int(layer_id)] = (
                     gaudirt.mark_static(layer_cache.conv[0]),
                     gaudirt.mark_static(layer_cache.temporal),
@@ -384,7 +332,7 @@ def install_gdn_backend():
                 return
             src_slots, dst_slots = pairs
             if src_slots.numel() > 0:
-                self.req_to_token_pool.mamba_pool.copy_from(src_slots, dst_slots)
+                self.state_pool.copy_from(src_slots, dst_slots)
 
         def _resolve_track_slots_i32(self, forward_batch, rbs: int) -> torch.Tensor | None:
             track_indices = getattr(forward_batch, "mamba_track_indices", None)
@@ -555,7 +503,7 @@ def install_gdn_backend():
                                     pre_t = torch.tensor(init_copy_rows, dtype=torch.int64, device="cpu").to(
                                         self.device, non_blocking=True
                                     )
-                                    self.req_to_token_pool.mamba_pool.copy_from(
+                                    self.state_pool.copy_from(
                                         idx_i32[:rbs].index_select(0, pre_t),
                                         track_i32.index_select(0, pre_t),
                                     )
@@ -609,7 +557,7 @@ def install_gdn_backend():
                                     pre_t = torch.tensor(pre_copy_rows, dtype=torch.int64, device="cpu").to(
                                         self.device, non_blocking=True
                                     )
-                                    self.req_to_token_pool.mamba_pool.copy_from(
+                                    self.state_pool.copy_from(
                                         idx_i32[:rbs].index_select(0, pre_t),
                                         track_i32.index_select(0, pre_t),
                                     )
@@ -804,7 +752,7 @@ def install_gdn_backend():
             if lid in self._layer_caches:
                 conv_states, ssm_states = self._layer_caches[lid]
             else:
-                layer_cache = self.req_to_token_pool.mamba2_layer_cache(layer.layer_id)
+                layer_cache = self.state_layer_cache(layer.layer_id)
                 conv_states, ssm_states = layer_cache.conv[0], layer_cache.temporal
 
             weight_t = getattr(layer, "_gaudirt_conv_weight_t", None)
@@ -863,7 +811,7 @@ def install_gdn_backend():
             if lid in self._layer_caches:
                 conv_states, ssm_states = self._layer_caches[lid]
             else:
-                layer_cache = self.req_to_token_pool.mamba2_layer_cache(layer.layer_id)
+                layer_cache = self.state_layer_cache(layer.layer_id)
                 conv_states, ssm_states = layer_cache.conv[0], layer_cache.temporal
                 if conv_states.ndim == 3 and conv_states.shape[1] < conv_states.shape[2]:
                     conv_states = conv_states.view(
@@ -920,9 +868,6 @@ def install_gdn_backend():
             del forward_batch, kwargs
             return self._forward_kda(layer, mixed_qkv, a, b, is_decode=False)
 
-    gdn_backend_mod.GDNAttnBackend = GaudiRTGDNAttnBackend
-    gdn_backend_mod.maybe_set_default_flashinfer_gdn_prefill = lambda model_runner: None
-    gdn_backend_mod.flashinfer_gdn_prefill_default = lambda model_runner: None
     _GDN_BACKEND_CLS = GaudiRTGDNAttnBackend
     _KDA_BACKEND_CLS = GaudiRTKDAAttnBackend
     _GDN_BACKEND_INSTALLED = True
@@ -938,69 +883,41 @@ def prepare_model_hybrid_static_bindings(model: torch.nn.Module) -> None:
     """Eagerly stage static FP32 GDN conv/gate tensors before FX capture."""
     from sglang.srt.layers.radix_linear_attention import RadixLinearAttention
 
-    install_gdn_backend()
+    has_linear = False
     for module in model.modules():
         if isinstance(module, RadixLinearAttention):
+            has_linear = True
             _prepare_gdn_layer_weights(module)
+    if has_linear:
+        install_gdn_backend()
+
+
+def _create_gaudirt_gdn_backend(model_runner):
+    return install_gdn_backend()(model_runner)
+
+
+def _create_gaudirt_kda_backend(model_runner):
+    return get_kda_backend_cls()(model_runner)
 
 
 def register_hybrid_attn():
-    """Register OOT FLA norm classes, GDN projection split op, and MambaPool slot hooks."""
+    """Register lazy GaudiRT OOT GDN & KDA linear attention factories via official SGLang 1.0 API."""
     global _HYBRID_ATTN_REGISTERED
     if _HYBRID_ATTN_REGISTERED:
         return
 
-    if "sglang.srt.models.qwen3_next" in sys.modules:
-        raise RuntimeError(
-            "GaudiRT platform must initialize before importing sglang.srt.models.qwen3_next"
-        )
+    from sglang.srt.layers.attention.attention_registry import (
+        register_oot_linear_attention_backend,
+    )
 
-    import sglang.kernels.ops.attention.fla.fused_norm_gate as fused_norm_mod
-    import sglang.kernels.ops.attention.fla.layernorm_gated as ln_gated_mod
-    import sglang.kernels.ops.attention.triton_gdn_fused_proj as gdn_proj_mod
-
-    orig_split_op = gdn_proj_mod.fused_qkvzba_split_reshape_cat
-    if not getattr(orig_split_op, "_gaudirt_oot", False):
-        def _dispatch_qkvzba_split_reshape_cat(
-            mixed_qkvz, mixed_ba, num_heads_qk, num_heads_v, head_qk, head_v
-        ):
-            if mixed_qkvz.device.type == "gaudirt":
-                return _gaudirt_fused_qkvzba_split_reshape_cat(
-                    mixed_qkvz, mixed_ba, num_heads_qk, num_heads_v, head_qk, head_v
-                )
-            return orig_split_op(mixed_qkvz, mixed_ba, num_heads_qk, num_heads_v, head_qk, head_v)
-
-        _dispatch_qkvzba_split_reshape_cat._gaudirt_oot = True
-        gdn_proj_mod.fused_qkvzba_split_reshape_cat = _dispatch_qkvzba_split_reshape_cat
-
-    fused_norm_mod.FusedRMSNormGated = GaudiRTFusedRMSNormGated
-    ln_gated_mod.RMSNorm = GaudiRTRMSNormGated
-    try:
-        from sglang.kernels.ops.layernorm import mhc as mhc_mod
-    except ImportError:
-        mhc_mod = None
-    if mhc_mod is not None and hasattr(mhc_mod, "register_oot_mhc"):
-        def _gaudirt_hc_pre(
-            x, hc_fn, hc_scale, hc_base, hc_mult, rms_eps, hc_eps, sinkhorn_iters,
-            post_mult_value=2.0, hc_norm_weight=None, out_norm_weight=None, out_norm_eps=None,
-        ):
-            del out_norm_weight, out_norm_eps
-            if x.device.type != "gaudirt" or hc_mult != 4 or (x.shape[-1] % 512) != 0:
-                return None
-            fn = hc_fn if hc_norm_weight is None else hc_fn * hc_norm_weight
-            y, h_res, h_post = torch.ops.gaudirt.mhc_pre(
-                x, fn, hc_scale, hc_base,
-                float(rms_eps), float(hc_eps), float(hc_eps),
-                float(post_mult_value), int(sinkhorn_iters),
-            )
-            return y, h_res, h_post, False
-
-        def _gaudirt_hc_post(x, residual, h_post, h_res, hc_mult):
-            if x.device.type != "gaudirt" or hc_mult != 4 or (x.shape[-1] % 128) != 0:
-                return None
-            return torch.ops.gaudirt.mhc_post(x, residual, h_post, h_res)
-
-        mhc_mod.register_oot_mhc(_gaudirt_hc_pre, _gaudirt_hc_post)
-
-    _install_mamba_pool_oot_hooks()
+    register_oot_linear_attention_backend(
+        "sglang.srt.layers.attention.linear.gdn_backend.GDNAttnBackend",
+        _create_gaudirt_gdn_backend,
+        "gaudirt",
+    )
+    register_oot_linear_attention_backend(
+        "sglang.srt.layers.attention.linear.kda_backend.KDAAttnBackend",
+        _create_gaudirt_kda_backend,
+        "gaudirt",
+    )
     _HYBRID_ATTN_REGISTERED = True

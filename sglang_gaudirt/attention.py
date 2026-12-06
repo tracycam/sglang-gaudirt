@@ -91,7 +91,7 @@ class GaudiRTPagedAttnBackend(AttentionBackend):
         self.swa_attention_plan = None
         self.swa_attention_plans = {}
         self.last_token_indices = None
-        if forward_batch.forward_mode in (ForwardMode.EXTEND, ForwardMode.MIXED, ForwardMode.SPLIT_PREFILL):
+        if forward_batch.forward_mode.is_extend():
             prefixes = forward_batch.extend_prefix_lens_cpu
             lengths = forward_batch.extend_seq_lens_cpu
             if prefixes is None or lengths is None:
@@ -100,7 +100,7 @@ class GaudiRTPagedAttnBackend(AttentionBackend):
                 prefixes = prefixes.tolist()
             if isinstance(lengths, torch.Tensor):
                 lengths = lengths.tolist()
-        elif forward_batch.forward_mode == ForwardMode.DECODE:
+        elif forward_batch.forward_mode.is_decode():
             if forward_batch.seq_lens_cpu is None or forward_batch.seq_lens_cpu.device.type != "cpu":
                 raise ValueError("GaudiRT attention requires host decode sequence lengths")
             if forward_batch.positions.device.type == "cpu":
@@ -291,7 +291,7 @@ class GaudiRTQSAAttnBackend(GaudiRTPagedAttnBackend):
         self.indexer_budget = int(getattr(hf_cfg, "indexer_budget", 2048))
 
     def init_forward_metadata(self, forward_batch):
-        if forward_batch.forward_mode in (ForwardMode.EXTEND, ForwardMode.MIXED, ForwardMode.SPLIT_PREFILL):
+        if forward_batch.forward_mode.is_extend():
             prefixes = forward_batch.extend_prefix_lens_cpu
             lengths = forward_batch.extend_seq_lens_cpu
             if isinstance(prefixes, torch.Tensor):
@@ -299,7 +299,7 @@ class GaudiRTQSAAttnBackend(GaudiRTPagedAttnBackend):
             if isinstance(lengths, torch.Tensor):
                 lengths = lengths.tolist()
             max_seq = max((int(p) + int(l) for p, l in zip(prefixes, lengths)), default=0)
-        elif forward_batch.forward_mode == ForwardMode.DECODE:
+        elif forward_batch.forward_mode.is_decode():
             max_seq = max((int(x) for x in forward_batch.seq_lens_cpu.tolist()), default=0)
         else:
             max_seq = 0
@@ -399,7 +399,7 @@ class GaudiRTMLAAttnBackend(GaudiRTPagedAttnBackend):
 
     def init_forward_metadata(self, forward_batch):
         if self.dsa_index_topk > 0:
-            if forward_batch.forward_mode in (ForwardMode.EXTEND, ForwardMode.MIXED, ForwardMode.SPLIT_PREFILL):
+            if forward_batch.forward_mode.is_extend():
                 prefixes = forward_batch.extend_prefix_lens_cpu
                 lengths = forward_batch.extend_seq_lens_cpu
                 if isinstance(prefixes, torch.Tensor):
@@ -407,7 +407,7 @@ class GaudiRTMLAAttnBackend(GaudiRTPagedAttnBackend):
                 if isinstance(lengths, torch.Tensor):
                     lengths = lengths.tolist()
                 max_seq = max((int(p) + int(l) for p, l in zip(prefixes, lengths)), default=0)
-            elif forward_batch.forward_mode == ForwardMode.DECODE:
+            elif forward_batch.forward_mode.is_decode():
                 max_seq = max((int(x) for x in forward_batch.seq_lens_cpu.tolist()), default=0)
             else:
                 max_seq = 0
@@ -450,3 +450,34 @@ class GaudiRTMLAAttnBackend(GaudiRTPagedAttnBackend):
 
     def forward(self, q, k, v, layer, forward_batch, save_kv_cache=True, **kwargs):
         return self._forward_mla(q, k, v, layer, forward_batch, save_kv_cache, kwargs)
+
+
+_ATTENTION_REGISTERED = False
+
+
+def register_attention() -> None:
+    """Register the 'gaudirt' attention backend via SGLang 1.0's official registry."""
+    global _ATTENTION_REGISTERED
+    if _ATTENTION_REGISTERED:
+        return
+
+    from sglang.srt.layers.attention.attention_registry import register_attention_backend
+
+    register_qsa_indexer_oot()
+    register_dsa_indexer_oot()
+    register_mla_backend_handler()
+
+    @register_attention_backend("gaudirt")
+    def create_gaudirt_backend(runner):
+        if getattr(runner, "use_mla_backend", False):
+            return GaudiRTMLAAttnBackend(runner)
+        try:
+            from sglang.srt.layers.attention.qsa.config import is_qwen_qsa
+
+            if is_qwen_qsa(runner.model_config):
+                return GaudiRTQSAAttnBackend(runner)
+        except ImportError:
+            pass
+        return GaudiRTPagedAttnBackend(runner)
+
+    _ATTENTION_REGISTERED = True

@@ -1,4 +1,4 @@
-"""GaudiRT OOT HiCache (L2 Host RAM) memory allocation and bulk DMA transfer backend."""
+"""GaudiRT L2 Host RAM HiCache allocator and coalesced DMA transfer backend."""
 
 from __future__ import annotations
 
@@ -18,10 +18,9 @@ def _alloc_gaudirt_host_memory(
 ):
     """Allocate unpinned CPU host memory for GaudiRT L2 HiCache pools.
 
-    GaudiRT's eager_copy automatically streams H2D/D2H transfers between
-    unpinned host tensors and HBM through its bounded PinnedHostPool staging
-    arena, avoiding cudaHostRegister calls and allowing arbitrarily large
-    (e.g. 60+ GB) host RAM caches.
+    GaudiRT's eager_copy streams H2D/D2H transfers between unpinned host tensors
+    and HBM through its bounded PinnedHostPool staging arena, avoiding
+    cudaHostRegister calls and supporting large (e.g. 60+ GiB) host RAM caches.
     """
     del pin_memory, registration_granularity_bytes
     if allocator is not None:
@@ -30,11 +29,7 @@ def _alloc_gaudirt_host_memory(
 
 
 def _coalesce_runs(indices_cpu: torch.Tensor) -> list[tuple[int, int, int, int]]:
-    """Group a 1D CPU index tensor into contiguous [d0, d1) device runs.
-
-    Returns a list of ``(d_start, d_end, pos_start, pos_end)`` tuples where
-    ``indices_cpu[pos_start:pos_end] == range(d_start, d_end)``.
-    """
+    """Group a 1D CPU index tensor into contiguous ``[d0, d1)`` device runs."""
     n = int(indices_cpu.numel())
     if n == 0:
         return []
@@ -182,192 +177,185 @@ def _to_cpu_i64(indices: torch.Tensor) -> torch.Tensor:
     return indices.detach().to(device="cpu", dtype=torch.int64, non_blocking=False)
 
 
-def _install_mha_host_pool_hooks() -> None:
-    from sglang.srt.mem_cache.pool_host.mha import MHATokenToKVPoolHost
-
-    orig_load = MHATokenToKVPoolHost.load_to_device_per_layer
-    if getattr(orig_load, "_gaudirt_oot", False):
-        return
-    orig_backup = MHATokenToKVPoolHost.backup_from_device_all_layer
-    orig_dummy = MHATokenToKVPoolHost.get_dummy_flat_data_page
-
-    def _gaudirt_mha_dummy_page(self):
-        k_bufs = getattr(self, "device_k_buffers", ())
-        if not k_bufs or k_bufs[0].device.type != "gaudirt":
-            return orig_dummy(self)
-        return torch.zeros(
-            (2, self.layer_num, self.page_size, self.head_num, self.head_dim),
-            dtype=self.dtype,
-            device=self.device,
-            pin_memory=False,
-        ).flatten()
-
-    def _gaudirt_mha_load_per_layer(
-        self,
-        device_pool,
-        host_indices,
-        device_indices,
-        layer_id,
-        io_backend,
-        *,
-        is_draft: bool = False,
-    ):
-        if self._transfer_device.type != "gaudirt":
-            return orig_load(
-                self,
-                device_pool,
-                host_indices,
-                device_indices,
-                layer_id,
-                io_backend,
-                is_draft=is_draft,
-            )
-        if not is_draft and not 0 <= layer_id < self.target_layer_num:
-            return
-        if host_indices.numel() == 0:
-            return
-        h_cpu = _to_cpu_i64(host_indices)
-        d_cpu = _to_cpu_i64(device_indices)
-        runs = _coalesce_runs(d_cpu)
-        k_cpu = _host_layer_gather(self.k_buffer, self.layout, layer_id, self.page_size, h_cpu)
-        v_cpu = _host_layer_gather(self.v_buffer, self.layout, layer_id, self.page_size, h_cpu)
-        _h2d_copy_kv_buffer(self.device_k_buffers[layer_id], k_cpu, d_cpu, runs)
-        _h2d_copy_kv_buffer(self.device_v_buffers[layer_id], v_cpu, d_cpu, runs)
-
-    def _gaudirt_mha_backup_all_layer(
-        self, device_pool, host_indices, device_indices, io_backend
-    ):
-        if self._transfer_device.type != "gaudirt":
-            return orig_backup(self, device_pool, host_indices, device_indices, io_backend)
-        if host_indices.numel() == 0:
-            return
-        h_cpu = _to_cpu_i64(host_indices)
-        d_cpu = _to_cpu_i64(device_indices)
-        runs = _coalesce_runs(d_cpu)
-        for layer_id in range(self.layer_num):
-            k_cpu = _d2h_copy_kv_buffer(self.device_k_buffers[layer_id], d_cpu, runs)
-            v_cpu = _d2h_copy_kv_buffer(self.device_v_buffers[layer_id], d_cpu, runs)
-            _host_layer_scatter(self.k_buffer, self.layout, layer_id, self.page_size, h_cpu, k_cpu)
-            _host_layer_scatter(self.v_buffer, self.layout, layer_id, self.page_size, h_cpu, v_cpu)
-
-    _gaudirt_mha_load_per_layer._gaudirt_oot = True
-    _gaudirt_mha_backup_all_layer._gaudirt_oot = True
-    _gaudirt_mha_dummy_page._gaudirt_oot = True
-    MHATokenToKVPoolHost.load_to_device_per_layer = _gaudirt_mha_load_per_layer
-    MHATokenToKVPoolHost.backup_from_device_all_layer = _gaudirt_mha_backup_all_layer
-    MHATokenToKVPoolHost.get_dummy_flat_data_page = _gaudirt_mha_dummy_page
-
-
 def _mamba_host_slot(buf: torch.Tensor, layout: str, layer_id: int, slot: int) -> torch.Tensor:
     if layout in ("page_first", "page_first_direct"):
         return buf[slot, layer_id, 0]
     return buf[layer_id, slot]
 
 
-def _install_mamba_host_pool_hooks() -> None:
-    from sglang.srt.mem_cache.pool_host.mamba import MambaPoolHost
+# ------------------------------------------------------------------
+# HookRegistry AROUND handlers (registered centrally in plugins.py)
+# ------------------------------------------------------------------
 
-    orig_load = MambaPoolHost.load_to_device_per_layer
-    if getattr(orig_load, "_gaudirt_oot", False):
-        return
-    orig_backup = MambaPoolHost.backup_from_device_all_layer
-    orig_dummy = MambaPoolHost.get_dummy_flat_data_page
 
-    def _gaudirt_mamba_dummy_page(self):
-        if self._buffer_device.type != "gaudirt":
-            return orig_dummy(self)
-        return torch.zeros(
-            self.page_size * self.size_per_token,
-            dtype=torch.uint8,
-            device=self.device,
-            pin_memory=False,
+def around_mha_host_dummy_page(original_fn, self):
+    k_bufs = getattr(self, "device_k_buffers", ())
+    if not k_bufs or k_bufs[0].device.type != "gaudirt":
+        return original_fn(self)
+    return torch.zeros(
+        (2, self.layer_num, self.page_size, self.head_num, self.head_dim),
+        dtype=self.dtype,
+        device=self.device,
+        pin_memory=False,
+    ).flatten()
+
+
+def around_mha_host_load(
+    original_fn,
+    self,
+    device_pool,
+    host_indices,
+    device_indices,
+    layer_id,
+    io_backend,
+    *,
+    is_draft: bool = False,
+):
+    if self._transfer_device.type != "gaudirt":
+        return original_fn(
+            self,
+            device_pool,
+            host_indices,
+            device_indices,
+            layer_id,
+            io_backend,
+            is_draft=is_draft,
         )
+    if not is_draft and not 0 <= layer_id < self.target_layer_num:
+        return None
+    if host_indices.numel() == 0:
+        return None
+    h_cpu = _to_cpu_i64(host_indices)
+    d_cpu = _to_cpu_i64(device_indices)
+    runs = _coalesce_runs(d_cpu)
+    k_cpu = _host_layer_gather(self.k_buffer, self.layout, layer_id, self.page_size, h_cpu)
+    v_cpu = _host_layer_gather(self.v_buffer, self.layout, layer_id, self.page_size, h_cpu)
+    _h2d_copy_kv_buffer(self.device_k_buffers[layer_id], k_cpu, d_cpu, runs)
+    _h2d_copy_kv_buffer(self.device_v_buffers[layer_id], v_cpu, d_cpu, runs)
+    return None
 
-    def _gaudirt_mamba_load_per_layer(
-        self,
-        device_pool,
-        host_indices,
-        device_indices,
-        layer_id,
-        io_backend="kernel",
-        *,
-        is_draft: bool = False,
-    ):
-        if self._buffer_device.type != "gaudirt":
-            return orig_load(
-                self,
-                device_pool,
-                host_indices,
-                device_indices,
-                layer_id,
-                io_backend=io_backend,
-                is_draft=is_draft,
+
+def around_mha_host_backup(original_fn, self, device_pool, host_indices, device_indices, io_backend):
+    if self._transfer_device.type != "gaudirt":
+        return original_fn(self, device_pool, host_indices, device_indices, io_backend)
+    if host_indices.numel() == 0:
+        return None
+    h_cpu = _to_cpu_i64(host_indices)
+    d_cpu = _to_cpu_i64(device_indices)
+    runs = _coalesce_runs(d_cpu)
+    for layer_id in range(self.layer_num):
+        k_cpu = _d2h_copy_kv_buffer(self.device_k_buffers[layer_id], d_cpu, runs)
+        v_cpu = _d2h_copy_kv_buffer(self.device_v_buffers[layer_id], d_cpu, runs)
+        _host_layer_scatter(self.k_buffer, self.layout, layer_id, self.page_size, h_cpu, k_cpu)
+        _host_layer_scatter(self.v_buffer, self.layout, layer_id, self.page_size, h_cpu, v_cpu)
+    return None
+
+
+def around_mamba_host_dummy_page(original_fn, self):
+    if self._buffer_device.type != "gaudirt":
+        return original_fn(self)
+    return torch.zeros(
+        self.page_size * self.size_per_token,
+        dtype=torch.uint8,
+        device=self.device,
+        pin_memory=False,
+    )
+
+
+def _mamba_device_layers(host_pool):
+    temporal_layers = (
+        host_pool.temporal_device_layers
+        if getattr(host_pool, "mtp_draft_buffer_infos", None)
+        else host_pool.buffer_info.temporal
+    )
+    conv_layers = (
+        host_pool.conv_device_layers
+        if getattr(host_pool, "mtp_draft_buffer_infos", None)
+        else host_pool.buffer_info.conv
+    )
+    return temporal_layers, conv_layers
+
+
+def around_mamba_host_load(
+    original_fn,
+    self,
+    device_pool,
+    host_indices,
+    device_indices,
+    layer_id,
+    io_backend="kernel",
+    *,
+    is_draft: bool = False,
+):
+    if self._buffer_device.type != "gaudirt":
+        return original_fn(
+            self,
+            device_pool,
+            host_indices,
+            device_indices,
+            layer_id,
+            io_backend=io_backend,
+            is_draft=is_draft,
+        )
+    if host_indices.numel() == 0:
+        return None
+    if layer_id == 0:
+        self._transfer_slot_states(host_indices, device_indices, to_device=True)
+    h_list = _to_cpu_i64(host_indices).tolist()
+    d_list = _to_cpu_i64(device_indices).tolist()
+    temporal_layers, conv_layers = _mamba_device_layers(self)
+    if self.temporal_state_elem_size > 0:
+        dev_t = temporal_layers[layer_id]
+        for h, d in zip(h_list, d_list):
+            dev_t[d].copy_(
+                _mamba_host_slot(self.temporal_buffer, self.layout, layer_id, h),
+                non_blocking=False,
             )
-        if host_indices.numel() == 0:
-            return
-        if layer_id == 0:
-            self._transfer_slot_states(host_indices, device_indices, to_device=True)
-        h_list = _to_cpu_i64(host_indices).tolist()
-        d_list = _to_cpu_i64(device_indices).tolist()
+    for conv_idx in range(len(self.conv_buffer)):
+        dev_c = conv_layers[conv_idx][layer_id]
+        host_c = self.conv_buffer[conv_idx]
+        for h, d in zip(h_list, d_list):
+            dev_c[d].copy_(
+                _mamba_host_slot(host_c, self.layout, layer_id, h),
+                non_blocking=False,
+            )
+    return None
+
+
+def around_mamba_host_backup(
+    original_fn, self, device_pool, host_indices, device_indices, io_backend="kernel"
+):
+    if self._buffer_device.type != "gaudirt":
+        return original_fn(self, device_pool, host_indices, device_indices, io_backend=io_backend)
+    if host_indices.numel() == 0:
+        return None
+    self._transfer_slot_states(host_indices, device_indices, to_device=False)
+    h_list = _to_cpu_i64(host_indices).tolist()
+    d_list = _to_cpu_i64(device_indices).tolist()
+    temporal_layers, conv_layers = _mamba_device_layers(self)
+    for layer_id in range(self.num_mamba_layers):
         if self.temporal_state_elem_size > 0:
-            dev_t = self.temporal_device_layers[layer_id]
+            dev_t = temporal_layers[layer_id]
             for h, d in zip(h_list, d_list):
-                dev_t[d].copy_(
-                    _mamba_host_slot(self.temporal_buffer, self.layout, layer_id, h),
-                    non_blocking=False,
+                _mamba_host_slot(self.temporal_buffer, self.layout, layer_id, h).copy_(
+                    dev_t[d], non_blocking=False
                 )
         for conv_idx in range(len(self.conv_buffer)):
-            dev_c = self.conv_device_layers[conv_idx][layer_id]
+            dev_c = conv_layers[conv_idx][layer_id]
             host_c = self.conv_buffer[conv_idx]
             for h, d in zip(h_list, d_list):
-                dev_c[d].copy_(
-                    _mamba_host_slot(host_c, self.layout, layer_id, h),
-                    non_blocking=False,
+                _mamba_host_slot(host_c, self.layout, layer_id, h).copy_(
+                    dev_c[d], non_blocking=False
                 )
-
-    def _gaudirt_mamba_backup_all_layer(
-        self, device_pool, host_indices, device_indices, io_backend="kernel"
-    ):
-        if self._buffer_device.type != "gaudirt":
-            return orig_backup(
-                self, device_pool, host_indices, device_indices, io_backend=io_backend
-            )
-        if host_indices.numel() == 0:
-            return
-        self._transfer_slot_states(host_indices, device_indices, to_device=False)
-        h_list = _to_cpu_i64(host_indices).tolist()
-        d_list = _to_cpu_i64(device_indices).tolist()
-        for layer_id in range(self.num_mamba_layers):
-            if self.temporal_state_elem_size > 0:
-                dev_t = self.temporal_device_layers[layer_id]
-                for h, d in zip(h_list, d_list):
-                    _mamba_host_slot(self.temporal_buffer, self.layout, layer_id, h).copy_(
-                        dev_t[d], non_blocking=False
-                    )
-            for conv_idx in range(len(self.conv_buffer)):
-                dev_c = self.conv_device_layers[conv_idx][layer_id]
-                host_c = self.conv_buffer[conv_idx]
-                for h, d in zip(h_list, d_list):
-                    _mamba_host_slot(host_c, self.layout, layer_id, h).copy_(
-                        dev_c[d], non_blocking=False
-                    )
-
-    _gaudirt_mamba_load_per_layer._gaudirt_oot = True
-    _gaudirt_mamba_backup_all_layer._gaudirt_oot = True
-    _gaudirt_mamba_dummy_page._gaudirt_oot = True
-    MambaPoolHost.load_to_device_per_layer = _gaudirt_mamba_load_per_layer
-    MambaPoolHost.backup_from_device_all_layer = _gaudirt_mamba_backup_all_layer
-    MambaPoolHost.get_dummy_flat_data_page = _gaudirt_mamba_dummy_page
+    return None
 
 
 def register_hicache() -> None:
-    """Register GaudiRT host memory allocator and L2 DMA transfer hooks for SGLang HiCache."""
+    """Register GaudiRT host memory allocator in SGLang's official ALLOC_MEMORY_FUNCS table."""
     global _HICACHE_REGISTERED
     if _HICACHE_REGISTERED:
         return
     from sglang.srt.mem_cache.pool_host.common import ALLOC_MEMORY_FUNCS
 
     ALLOC_MEMORY_FUNCS["gaudirt"] = _alloc_gaudirt_host_memory
-    _install_mha_host_pool_hooks()
-    _install_mamba_host_pool_hooks()
     _HICACHE_REGISTERED = True

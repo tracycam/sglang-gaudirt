@@ -153,6 +153,7 @@ class GaudiRTDSAMHATokenToKVPool(DSATokenToKVPool):
         max_running_requests=None,
         skip_topk_layers=None,
         dcp_replicated: bool = False,
+        **extra_kwargs,
     ):
         override_dim = (
             kv_cache_dim if kv_cache_dim != kv_lora_rank + qk_rope_head_dim else None
@@ -172,6 +173,7 @@ class GaudiRTDSAMHATokenToKVPool(DSATokenToKVPool):
             use_dsa=True,
             override_kv_cache_dim=override_dim,
             dcp_replicated=dcp_replicated,
+            **extra_kwargs,
         )
         self.index_head_dim = index_head_dim
         self.index_kpool = index_kpool

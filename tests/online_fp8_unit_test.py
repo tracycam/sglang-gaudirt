@@ -10,7 +10,7 @@ import torch
 import torch.nn as nn
 
 ROOT = Path(__file__).resolve().parents[1]
-GAUDIRT_PY = ROOT.parent / "GaudiRT" / "python"
+GAUDIRT_PY = ROOT.parents[1] / "runtimes" / "GaudiRT" / "python"
 for p in (str(ROOT), str(GAUDIRT_PY)):
     if p not in sys.path:
         sys.path.insert(0, p)
