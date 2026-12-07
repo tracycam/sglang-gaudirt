@@ -30,6 +30,7 @@ def _wrap_compiled_model_forward(model: torch.nn.Module) -> None:
     from gaudirt.compiler import compile as gaudirt_compile
     from sglang.srt.model_executor.forward_context import get_attn_backend
 
+    from .host_table import prepare_model_extra_static_bindings
     from .hybrid_attn import prepare_model_hybrid_static_bindings
     from .moe import prepare_model_moe_static_bindings
 
@@ -38,6 +39,7 @@ def _wrap_compiled_model_forward(model: torch.nn.Module) -> None:
 
     prepare_model_hybrid_static_bindings(model)
     dp_moe_state = prepare_model_moe_static_bindings(model)
+    host_table_stager = prepare_model_extra_static_bindings(model)
 
     for p in model.parameters():
         if p.device.type == "gaudirt":
@@ -59,6 +61,8 @@ def _wrap_compiled_model_forward(model: torch.nn.Module) -> None:
                 mark_fn()
         if dp_moe_state is not None and dp_moe_state.valid_mask is not None:
             torch._dynamo.mark_dynamic(dp_moe_state.valid_mask, 0)
+        if host_table_stager is not None:
+            host_table_stager.mark_capture_inputs()
 
     compiled_forward = gaudirt_compile(
         orig_forward,
@@ -72,17 +76,26 @@ def _wrap_compiled_model_forward(model: torch.nn.Module) -> None:
             return None
         return getattr(attn, "linear_attn_backend", attn)
 
+    has_vision_encoder = any(
+        getattr(model, attr, None) is not None
+        for attr in ("vision", "visual", "vision_model", "vision_tower")
+    )
+
     def _gaudirt_forward(input_ids, positions, forward_batch, *args, **kwargs):
         if dp_moe_state is not None and forward_batch is not None:
             dp_moe_state.stage_for_batch(input_ids, forward_batch)
+        if host_table_stager is not None and forward_batch is not None:
+            host_table_stager.stage_for_batch(input_ids, forward_batch)
 
         linear_backend = _active_linear_backend()
         post_track = getattr(linear_backend, "post_forward_mamba_track", None)
         has_unaligned_track = getattr(linear_backend, "has_unaligned_extend_track", None)
 
         mm_inputs = getattr(forward_batch, "mm_inputs", None)
-        has_mm_inputs = mm_inputs is not None and any(
-            item is not None and getattr(item, "mm_items", None) for item in mm_inputs
+        has_mm_inputs = (
+            has_vision_encoder
+            and mm_inputs is not None
+            and any(item is not None and getattr(item, "mm_items", None) for item in mm_inputs)
         )
         if has_mm_inputs or (callable(has_unaligned_track) and has_unaligned_track()):
             out = orig_forward(input_ids, positions, forward_batch, *args, **kwargs)
@@ -266,6 +279,11 @@ class GaudiRTSRTPlatform(SRTPlatform):
             server_args.enable_p2p_check = False
         if hasattr(server_args, "disable_shared_experts_fusion"):
             server_args.disable_shared_experts_fusion = True
+        os.environ.setdefault("SGLANG_DP_USE_REDUCE_SCATTER", "1")
+        attn_dp_size = int(getattr(server_args, "attn_dp_size", 1) or 1)
+        tp_size = int(getattr(server_args, "tp_size", 1) or 1)
+        if attn_dp_size > 1 and attn_dp_size == tp_size and hasattr(server_args, "enable_dp_lm_head"):
+            server_args.enable_dp_lm_head = True
 
         # Generic hybrid linear-attention + L2 HiCache defaults (zero model-name checks).
         model_path = getattr(server_args, "model_path", None)

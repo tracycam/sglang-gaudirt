@@ -176,6 +176,9 @@ class GaudiRTPagedAttnBackend(AttentionBackend):
             return pool.k_buffer[idx], pool.v_buffer[idx]
         return pool.get_key_buffer(layer_id), pool.get_value_buffer(layer_id)
 
+    def get_cuda_graph_seq_len_fill_value(self) -> int:
+        return 1
+
     def mark_capture_inputs(self):
         """Declare symbolic metadata only when the model graph is captured."""
         torch._dynamo.mark_dynamic(self.last_token_indices, 0)
@@ -469,6 +472,10 @@ def register_attention() -> None:
 
     @register_attention_backend("gaudirt")
     def create_gaudirt_backend(runner):
+        from .compressed_attn import GaudiRTCompressedAttnBackend, GaudiRTCompressedKVPool
+
+        if isinstance(getattr(runner, "token_to_kv_pool", None), GaudiRTCompressedKVPool):
+            return GaudiRTCompressedAttnBackend(runner)
         if getattr(runner, "use_mla_backend", False):
             return GaudiRTMLAAttnBackend(runner)
         try:

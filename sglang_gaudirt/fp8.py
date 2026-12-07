@@ -48,8 +48,47 @@ def prepare_dense_block32_weight(layer, scale_name):
     layer._gaudirt_fp8_g32_bf16 = True
 
 
+def prepare_fp8_g32_weight(layer, scale_name):
+    """Retain [32, 32] OCP FP8 + UE8M0 weights in native 1-byte HBM format for fp8_g32_linear."""
+    if getattr(layer, "input_scale", None) is not None:
+        raise ValueError("GaudiRT FP8 block32: static activation scales are not implemented")
+    weight = layer.weight
+    scales = getattr(layer, scale_name)
+    if weight.dtype != torch.float8_e4m3fn or weight.ndim != 2 or scales.ndim != 2:
+        raise ValueError("GaudiRT FP8 block32: expected 2D OCP FP8 weight and 2D block scales")
+    n, k = weight.shape
+    if n <= 0 or k <= 0 or n % 32 or k % 32 or tuple(scales.shape) != (n // 32, k // 32):
+        raise ValueError(
+            f"GaudiRT FP8 block32: shape mismatch weight={tuple(weight.shape)} scales={tuple(scales.shape)}"
+        )
+    if scales.dtype in (torch.float8_e8m0fnu, torch.uint8):
+        s_u8 = scales.detach().contiguous().view(torch.uint8)
+    elif scales.dtype == torch.float32:
+        # SGLang Fp8LinearMethod stores UE8M0 block scales as exact power-of-2 FP32 floats
+        # unless use_mxfp8=True. Recover the exact 1-byte E8M0 exponent losslessly.
+        s_cpu = scales.detach().cpu().contiguous()
+        bits = s_cpu.view(torch.int32)
+        is_ue8m0 = ((bits & 0x807FFFFF) == 0) | (bits == 0x00400000)
+        if not bool(is_ue8m0.all().item()):
+            prepare_dense_block32_weight(layer, scale_name)
+            return
+        s_u8 = ((bits >> 23) & 0xFF).to(torch.uint8).to(device=scales.device).contiguous()
+    else:
+        prepare_dense_block32_weight(layer, scale_name)
+        return
+    w_u8 = weight.detach().contiguous().view(torch.uint8)
+    layer.weight = Parameter(gaudirt.mark_static(w_u8), requires_grad=False)
+    setattr(layer, scale_name, Parameter(gaudirt.mark_static(s_u8), requires_grad=False))
+    layer.input_scale = None
+    layer._gaudirt_fp8_g32_native = True
+
+
+def fp8_g32_linear(input, weight_u8, scale_u8, bias=None, qdq_act: bool = False):
+    return torch.ops.gaudirt.fp8_g32_linear.default(input, weight_u8, scale_u8, bias, qdq_act)
+
+
 def dense_block32_linear(input, weight, bias=None):
-    return F.linear(torch.ops.gaudirt.act_qdq_fp8_g32(input), weight, bias)
+    return F.linear(input, weight, bias)
 
 
 def prepare_block_weight(layer, scale_name):

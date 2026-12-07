@@ -207,16 +207,30 @@ class GaudiRTFp8MoEMethod(Fp8MoEMethod):
 class GaudiRTFp8LinearMethod(Fp8LinearMethod):
     """OOT Block-FP8 (128x128 or 32x32) and channel/tensor FP8 linear method on GaudiRT."""
 
+    def __init__(self, quant_config, prefix: str = ""):
+        super().__init__(quant_config)
+        self._gaudirt_prefix = prefix
+
     def process_weights_after_loading(self, layer: torch.nn.Module) -> None:
         from .fp8 import (
             prepare_block_weight,
             prepare_channel_weight,
             prepare_dense_block32_weight,
+            prepare_fp8_g32_weight,
         )
 
         if self.block_quant:
             if tuple(self.weight_block_size) == (32, 32):
-                prepare_dense_block32_weight(layer, "weight_scale_inv")
+                # Tiny indexer/compressor weights and grouped wo_a are consumed directly as BF16
+                # by compressed_kv_select / grouped_linear; keep all dense projections in native 1-byte FP8.
+                if (
+                    ".indexer." in self._gaudirt_prefix
+                    or ".compressor." in self._gaudirt_prefix
+                    or self._gaudirt_prefix.endswith(".wo_a")
+                ):
+                    prepare_dense_block32_weight(layer, "weight_scale_inv")
+                else:
+                    prepare_fp8_g32_weight(layer, "weight_scale_inv")
             else:
                 prepare_block_weight(layer, "weight_scale_inv")
         else:
@@ -228,9 +242,11 @@ class GaudiRTFp8LinearMethod(Fp8LinearMethod):
         x: torch.Tensor,
         bias: torch.Tensor | None = None,
     ) -> torch.Tensor:
-        from .fp8 import block_fp8_linear, dense_block32_linear, fp8_linear
+        from .fp8 import block_fp8_linear, dense_block32_linear, fp8_g32_linear, fp8_linear
 
         if self.block_quant:
+            if getattr(layer, "_gaudirt_fp8_g32_native", False):
+                return fp8_g32_linear(x, layer.weight, layer.weight_scale_inv, bias=bias)
             if getattr(layer, "_gaudirt_fp8_g32_bf16", False):
                 return dense_block32_linear(x, layer.weight, bias=bias)
             return block_fp8_linear(
@@ -257,7 +273,7 @@ class GaudiRTFp8Config(Fp8Config):
         if isinstance(layer, LinearBase):
             if is_layer_skipped(prefix, self.ignored_layers, fused_mapping=self.packed_modules_mapping):
                 return UnquantizedLinearMethod()
-            return GaudiRTFp8LinearMethod(self)
+            return GaudiRTFp8LinearMethod(self, prefix=prefix)
         if isinstance(layer, FusedMoE):
             if is_layer_skipped(prefix, self.ignored_layers, fused_mapping=self.packed_modules_mapping):
                 return UnquantizedFusedMoEMethod(
@@ -357,7 +373,7 @@ class GaudiRTMxfp4MoEMethod(_load_fused_moe_method_base()):
         with_bias: bool = False,
         **extra_weight_attrs,
     ):
-        from sglang.srt.utils import set_weight_attrs
+        from sglang.srt.layers.utils.common import set_weight_attrs
 
         del params_dtype
         if with_bias:
@@ -695,6 +711,14 @@ def gaudirt_fused_gate_sigmoid_mul_add(
     final_hidden_states.add_(scaled)
 
 
+_ACTIVE_DP_STATE: "DpMoeValidMaskState | None" = None
+
+
+def get_active_dp_state() -> "DpMoeValidMaskState | None":
+    """Return the active model's DpMoeValidMaskState (if any)."""
+    return _ACTIVE_DP_STATE
+
+
 class DpMoeValidMaskState:
     """Pre-forward valid-row mask stager for DP MAX_LEN padded MoE batches.
 
@@ -705,12 +729,16 @@ class DpMoeValidMaskState:
 
     def __init__(self) -> None:
         self.valid_mask: torch.Tensor | None = None
+        self.local_ref: torch.Tensor | None = None
         self._world_size: int = 0
         self._device: torch.device | None = None
         self._all_valid: torch.Tensor | None = None
         self._live1_masks: list[torch.Tensor] | None = None
 
     def stage_for_batch(self, input_ids: torch.Tensor, forward_batch) -> None:
+        global _ACTIVE_DP_STATE
+        self.local_ref = input_ids
+        _ACTIVE_DP_STATE = self
         orig_global = getattr(forward_batch, "original_global_num_tokens_cpu", None)
         dp_mode = getattr(forward_batch, "dp_padding_mode", None)
         if (
@@ -785,10 +813,14 @@ def register_early_quant():
     if _EARLY_QUANT_REGISTERED:
         return
 
+    import sglang.srt.layers.linear as linear_mod
     import sglang.srt.layers.quantization as quant_pkg
 
     quant_pkg.BASE_QUANTIZATION_METHODS["mxfp4"] = GaudiRTMxfp4Config
     quant_pkg.QUANTIZATION_METHODS["mxfp4"] = GaudiRTMxfp4Config
+    for method_name in ("GaudiRTFp8LinearMethod", "GaudiRTMxfp4LinearMethod"):
+        if method_name not in linear_mod.WEIGHT_LOADER_V2_SUPPORTED:
+            linear_mod.WEIGHT_LOADER_V2_SUPPORTED.append(method_name)
     _EARLY_QUANT_REGISTERED = True
 
 
