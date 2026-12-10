@@ -1,56 +1,74 @@
-"""Official SGLang 1.0+ out-of-tree platform and plugin entry points for GaudiRT."""
+# SPDX-License-Identifier: Apache-2.0
+"""GaudiRT v2.0 out-of-tree hardware platform plugin for upstream SGLang 1.0+.
+
+All runtime execution, caching allocation, graph capture, and collectives are
+provided by `torch-gaudirt` (`torch.gaudi` PrivateUse1 + `ProcessGroupGaudi`)
+directly over GaudiRT. This package only wires SGLang's official OOT contracts
+(`SRTPlatform`, `AttentionBackend`, `MultiPlatformOp`, `Sampler`, KV pool /
+paged allocator, and single-graph decode runner).
+"""
 
 from __future__ import annotations
 
+import logging
 import os
 
-_compiler_registered = False
-_plugins_registered = False
+logger = logging.getLogger(__name__)
+
+_PLUGINS_REGISTERED = False
 
 
-def _is_gaudirt_selected() -> bool:
-    """Return True when GaudiRT is requested or is the active accelerator."""
-    explicit = os.environ.get("SGLANG_PLATFORM", "").strip().lower()
-    if explicit:
-        return explicit == "gaudirt"
-    try:
-        import gaudirt  # noqa: F401
-    except Exception:
-        return False
-    return True
+def _ensure_torch_gaudirt() -> None:
+    """Import `torch_gaudirt` so PyTorch registers the `gaudi` PrivateUse1 backend."""
+    import torch_gaudirt  # noqa: F401
 
 
 def activate() -> str | None:
-    """Entry point for ``sglang.srt.platforms``: activate GaudiRT and return platform class."""
-    global _compiler_registered
-    if not _is_gaudirt_selected():
-        return None
+    """Entry point for `sglang.srt.platforms`.
 
-    import gaudirt  # noqa: F401 - registers PrivateUse1 "gaudirt" and checks legacy-bridge isolation
+    Returns the qualified class name of `GaudiSRTPlatform` when Gaudi hardware
+    (or explicit `SGLANG_GAUDI_FORCE_ACTIVATE=1` for host unit tests) is present.
+    """
+    force = os.environ.get("SGLANG_GAUDI_FORCE_ACTIVATE", "").lower() in (
+        "1",
+        "true",
+        "yes",
+    )
+    try:
+        _ensure_torch_gaudirt()
+        import torch
 
-    if not _compiler_registered:
-        import torch._dynamo
-        from gaudirt.compiler import gaudirt_backend
-
-        torch._dynamo.register_backend(gaudirt_backend, name="gaudirt")
-        _compiler_registered = True
-
-    return "sglang_gaudirt.platform.GaudiRTSRTPlatform"
+        if force or (hasattr(torch, "gaudi") and torch.gaudi.is_available()):
+            return "sglang_gaudirt.platform.GaudiSRTPlatform"
+    except Exception as exc:
+        if force:
+            raise
+        logger.debug("sglang-gaudirt: Gaudi platform inactive (%s)", exc)
+    return None
 
 
 def register_plugins() -> None:
-    """Entry point for ``sglang.srt.plugins``: register CLI choices, quant configs, and HookRegistry hooks."""
-    global _plugins_registered
-    if _plugins_registered or not _is_gaudirt_selected():
+    """Entry point for `sglang.srt.plugins`.
+
+    Idempotently registers CLI choices (`gaudi` attention & sampling backends)
+    and installs minimal audited `HookRegistry` entries for upstream SGLang
+    non-OOT Triton call sites.
+    """
+    global _PLUGINS_REGISTERED
+    if _PLUGINS_REGISTERED:
         return
 
-    from sglang.srt.arg_groups.choices import add_attention_backend_choices
+    from sglang.srt.server_args import (
+        ATTENTION_BACKEND_CHOICES,
+        add_attention_backend_choices,
+    )
 
-    add_attention_backend_choices(["gaudirt"])
+    if "gaudi" not in ATTENTION_BACKEND_CHOICES:
+        add_attention_backend_choices(["gaudi"])
 
-    from .moe import register_early_quant
-    from .plugins import register_hooks
+    from sglang_gaudirt.plugins import register_gaudi_hooks
+    from sglang_gaudirt.sampler import register_gaudi_sampler
 
-    register_early_quant()
-    register_hooks()
-    _plugins_registered = True
+    register_gaudi_sampler()
+    register_gaudi_hooks()
+    _PLUGINS_REGISTERED = True

@@ -4,21 +4,21 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "sglang-gaudirt"
-version = "2.1.0"
-description = "Zero-patch out-of-tree GaudiRT hardware platform plugin for upstream SGLang 1.0+"
-requires-python = ">=3.12"
+version = "2.2.0"
+description = "Out-of-tree GaudiRT v2.0 hardware platform plugin for upstream SGLang 1.0+ via torch-gaudirt"
+readme = "README.md"
+license = { text = "Apache-2.0" }
+requires-python = ">=3.10"
 dependencies = [
     "sglang>=1.0.0,<2",
+    "torch-gaudirt",
 ]
 
 [project.entry-points."sglang.srt.platforms"]
-gaudirt = "sglang_gaudirt:activate"
+gaudi = "sglang_gaudirt:activate"
 
 [project.entry-points."sglang.srt.plugins"]
-gaudirt = "sglang_gaudirt:register_plugins"
-
-[project.scripts]
-sglang-gaudirt-serve = "sglang_gaudirt.serve:main"
+gaudi = "sglang_gaudirt:register_plugins"
 
 [tool.setuptools.packages.find]
 where = ["."]
