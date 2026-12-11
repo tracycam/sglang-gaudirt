@@ -39,6 +39,9 @@ class _GDNForwardMetadata:
     has_initial_state_i32: torch.Tensor
     mamba_track_indices: Optional[torch.Tensor] = None
     mamba_track_mask: Optional[torch.Tensor] = None
+    is_target_verify: bool = False
+    draft_token_num: int = 1
+    parent_idx_i32: Optional[torch.Tensor] = None
 
 
 class GaudiGDNBackend(AttentionBackend):
@@ -69,6 +72,12 @@ class GaudiGDNBackend(AttentionBackend):
         if conv0.dim() == 4 and conv0.shape[2] > conv0.shape[3]:
             L, S, D, W_m1 = conv0.shape
             mamba_cache.conv[0] = conv0.view(L, S, W_m1, D)
+        inter_conv_list = getattr(mamba_cache, "intermediate_conv_window", None)
+        if inter_conv_list is not None and len(inter_conv_list) > 0:
+            ic0 = inter_conv_list[0]
+            if ic0.dim() == 5 and ic0.shape[3] > ic0.shape[4]:
+                L, S, K, D, W_m1 = ic0.shape
+                inter_conv_list[0] = ic0.view(L, S, K, W_m1, D)
 
         # Per-layer cached transposed conv weights [W, D] and FP32 (A_log, dt_bias)
         # populated lazily on first eager/warmup call (zero runtime work in capture).
@@ -181,6 +190,14 @@ class GaudiGDNBackend(AttentionBackend):
                 )
             track_buf.copy_(track_indices[:bs])
 
+        is_verify = forward_batch.forward_mode.is_target_verify()
+        spec_info = getattr(forward_batch, "spec_info", None)
+        draft_token_num = (
+            int(spec_info.draft_token_num)
+            if (is_verify and spec_info is not None and spec_info.draft_token_num)
+            else 1
+        )
+
         self.forward_metadata = _GDNForwardMetadata(
             batch_size=bs,
             query_start_loc_i32=self._cg_qsl_list[bs - 1],
@@ -188,6 +205,9 @@ class GaudiGDNBackend(AttentionBackend):
             has_initial_state_i32=self._cg_has_init_list[bs - 1],
             mamba_track_indices=track_buf,
             mamba_track_mask=getattr(forward_batch, "mamba_track_mask", None),
+            is_target_verify=is_verify,
+            draft_token_num=draft_token_num,
+            parent_idx_i32=None,
         )
 
     def init_forward_metadata_in_graph(self, forward_batch: ForwardBatch) -> None:
@@ -201,8 +221,19 @@ class GaudiGDNBackend(AttentionBackend):
             mamba_idx = mamba_idx.clone()
             mamba_idx[orig_bs:] = _PAD_SLOT_ID
 
+        is_verify = forward_batch.forward_mode.is_target_verify()
+        spec_info = getattr(forward_batch, "spec_info", None)
+        draft_token_num = 1
+
         if forward_batch.forward_mode.is_decode_or_idle():
             qsl = torch.arange(0, bs + 1, dtype=torch.int32, device=self.device)
+            has_init = torch.ones((bs,), dtype=torch.int32, device=self.device)
+        elif is_verify:
+            draft_token_num = int(spec_info.draft_token_num)
+            qsl = (
+                torch.arange(0, bs + 1, dtype=torch.int32, device=self.device)
+                * draft_token_num
+            )
             has_init = torch.ones((bs,), dtype=torch.int32, device=self.device)
         elif forward_batch.forward_mode.is_extend():
             qsl = torch.empty((bs + 1,), dtype=torch.int32, device=self.device)
@@ -233,6 +264,9 @@ class GaudiGDNBackend(AttentionBackend):
             has_initial_state_i32=has_init,
             mamba_track_indices=track_indices,
             mamba_track_mask=getattr(forward_batch, "mamba_track_mask", None),
+            is_target_verify=is_verify,
+            draft_token_num=draft_token_num,
+            parent_idx_i32=None,
         )
 
     def _maybe_track_state(
@@ -365,18 +399,39 @@ class GaudiGDNBackend(AttentionBackend):
 
         x_conv = mixed_qkv if _is_2d_row_strided(mixed_qkv) else mixed_qkv.contiguous()
         conv_out = torch.empty(x_conv.shape, dtype=x_conv.dtype, device=x_conv.device)
-        torch.ops.gaudi.causal_conv1d_prefill_out(
-            x_conv,
-            conv_w,
-            bias,
-            meta.query_start_loc_i32,
-            meta.cache_indices_i32,
-            meta.has_initial_state_i32,
-            conv_states,
-            conv_out,
-            apply_silu,
-            _PAD_SLOT_ID,
-        )
+
+        is_verify = forward_batch.forward_mode.is_target_verify()
+        if is_verify:
+            inter_conv = layer_cache.intermediate_conv_window[0]
+            inter_ssm = layer_cache.intermediate_ssm
+            assert inter_conv is not None and inter_ssm is not None, (
+                "GaudiGDNBackend TARGET_VERIFY requires MambaPool speculative intermediate buffers"
+            )
+            torch.ops.gaudi.causal_conv1d_verify_out(
+                x_conv,
+                conv_w,
+                bias,
+                meta.cache_indices_i32,
+                conv_states,
+                inter_conv,
+                conv_out,
+                meta.parent_idx_i32,
+                apply_silu,
+                _PAD_SLOT_ID,
+            )
+        else:
+            torch.ops.gaudi.causal_conv1d_prefill_out(
+                x_conv,
+                conv_w,
+                bias,
+                meta.query_start_loc_i32,
+                meta.cache_indices_i32,
+                meta.has_initial_state_i32,
+                conv_states,
+                conv_out,
+                apply_silu,
+                _PAD_SLOT_ID,
+            )
 
         q_flat, k_flat, v_flat = torch.split(
             conv_out, [layer.q_dim, layer.k_dim, layer.v_dim], dim=-1
@@ -405,6 +460,25 @@ class GaudiGDNBackend(AttentionBackend):
             dtype=x_conv.dtype,
             device=x_conv.device,
         )
+        if is_verify:
+            torch.ops.gaudi.delta_rule_verify_out(
+                q,
+                k,
+                v,
+                log_decay,
+                beta,
+                meta.cache_indices_i32,
+                ssm_states,
+                inter_ssm,
+                out,
+                meta.parent_idx_i32,
+                "scalar",
+                True,  # l2_norm_qk
+                None,
+                _PAD_SLOT_ID,
+            )
+            return out
+
         use_wy = (
             seq_len >= 16
             and layer.head_k_dim >= 8
@@ -493,6 +567,9 @@ class GaudiHybridLinearAttnBackend(AttentionBackend):
             be.init_forward_metadata_in_graph(forward_batch)
 
     def init_forward_metadata(self, forward_batch: ForwardBatch) -> None:
+        if forward_batch.forward_mode.is_draft_extend_v2():
+            self.full_attn_backend.init_forward_metadata(forward_batch)
+            return
         for be in self.attn_backend_list:
             be.init_forward_metadata(forward_batch)
 
@@ -602,4 +679,49 @@ class GaudiHybridLinearAttnBackend(AttentionBackend):
             a,
             b,
             **kwargs,
+        )
+
+    def update_mamba_state_after_mtp_verify(
+        self,
+        last_correct_step_indices: torch.Tensor,
+        mamba_track_indices: Optional[torch.Tensor],
+        mamba_steps_to_track: Optional[torch.Tensor],
+        model,
+    ) -> None:
+        """Commit accepted per-step GDN conv/SSM states back into MambaPool on-device."""
+        bs = int(last_correct_step_indices.shape[0])
+        if bs == 0:
+            return
+        meta = self.linear_attn_backend.forward_metadata
+        assert meta is not None
+        dst_slots = meta.cache_indices_i32[:bs].contiguous()
+        src_steps = last_correct_step_indices.to(torch.int32).contiguous()
+
+        track_dst = None
+        track_steps = None
+        if mamba_track_indices is not None and mamba_steps_to_track is not None:
+            t_idx = mamba_track_indices[:bs]
+            if hasattr(self.req_to_token_pool, "translate_mamba_indices"):
+                t_idx = self.req_to_token_pool.translate_mamba_indices(t_idx)
+            track_dst = t_idx.to(torch.int32).contiguous()
+            track_steps = mamba_steps_to_track[:bs].to(torch.int32).contiguous()
+
+        mamba_caches = self.req_to_token_pool.get_speculative_mamba2_params_all_layers()
+        torch.ops.gaudi.state_pool_spec_commit_(
+            mamba_caches.conv[0],
+            mamba_caches.intermediate_conv_window[0],
+            dst_slots,
+            src_steps,
+            track_dst,
+            track_steps,
+            _PAD_SLOT_ID,
+        )
+        torch.ops.gaudi.state_pool_spec_commit_(
+            mamba_caches.temporal,
+            mamba_caches.intermediate_ssm,
+            dst_slots,
+            src_steps,
+            track_dst,
+            track_steps,
+            _PAD_SLOT_ID,
         )

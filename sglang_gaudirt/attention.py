@@ -149,9 +149,27 @@ class GaudiAttnBackend(AttentionBackend):
         seq_i32 = self._cg_seq_lens_i32[:bs]
         bt = self._cg_block_table[:bs]
 
+        fmode = forward_batch.forward_mode
+        is_verify = fmode.is_target_verify()
+        is_draft_ext = fmode.is_draft_extend_v2()
+        spec_info = getattr(forward_batch, "spec_info", None)
+        if is_verify:
+            q_len = int(spec_info.draft_token_num)
+        elif is_draft_ext:
+            q_len = int(getattr(spec_info, "num_tokens_per_req", 0) or 0)
+            if q_len <= 0 and self._cg_max_bs > 0:
+                q_len = max(1, int(self._cg_out_cache_loc_i32.shape[0]) // self._cg_max_bs)
+        else:
+            q_len = 1
+        num_tokens = bs * q_len
+
         # Direct int64 -> int32 zero-allocation 2D-EDMA narrowing inside gaudi::_copy_from.
         req_i32.copy_(forward_batch.req_pool_indices[:bs])
         seq_i32.copy_(forward_batch.seq_lens[:bs])
+        if is_verify:
+            # TARGET_VERIFY carries pre-draft prefix seq_lens; add q_len so
+            # paged_attention_dynamic_out(..., derive_q_start=True) computes q_start = prefix.
+            seq_i32.add_(q_len)
 
         out_loc = getattr(forward_batch, "out_cache_loc", None)
         out_loc_i32 = None
@@ -161,10 +179,10 @@ class GaudiAttnBackend(AttentionBackend):
                 if in_capture
                 else int(getattr(forward_batch, "num_padding", 0) or 0)
             )
-            valid_tok = min(int(out_loc.shape[0]), max(0, bs - num_padding))
-            out_loc_i32 = self._cg_out_cache_loc_i32[:bs]
+            valid_tok = min(int(out_loc.shape[0]), max(0, bs - num_padding) * q_len)
+            out_loc_i32 = self._cg_out_cache_loc_i32[:num_tokens]
             if not in_capture and valid_tok > 0:
-                if valid_tok < bs:
+                if valid_tok < num_tokens:
                     out_loc_i32.fill_(-1)
                 out_loc_i32[:valid_tok].copy_(out_loc[:valid_tok])
             else:
@@ -177,6 +195,8 @@ class GaudiAttnBackend(AttentionBackend):
             block_table=bt,
             kv_bucket_len=self.graph_kv_bucket_len,
             out_cache_loc_i32=out_loc_i32,
+            is_uniform_extend=(is_verify or is_draft_ext),
+            uniform_q_len=q_len if (is_verify or is_draft_ext) else 0,
         )
 
     def init_forward_metadata_in_graph(self, forward_batch: ForwardBatch) -> None:
@@ -187,6 +207,11 @@ class GaudiAttnBackend(AttentionBackend):
 
     def init_forward_metadata(self, forward_batch: ForwardBatch) -> None:
         bs = int(forward_batch.batch_size)
+        fmode = forward_batch.forward_mode
+        is_verify = fmode.is_target_verify()
+        is_draft_ext = fmode.is_draft_extend_v2()
+        spec_info = getattr(forward_batch, "spec_info", None)
+
         req_i32 = forward_batch.req_pool_indices.to(torch.int32).contiguous()
         seq_i32 = forward_batch.seq_lens.to(torch.int32).contiguous()
 
@@ -194,6 +219,36 @@ class GaudiAttnBackend(AttentionBackend):
             seq_lens_list = [int(v) for v in forward_batch.seq_lens_cpu.tolist()]
         else:
             seq_lens_list = [int(v) for v in forward_batch.seq_lens.cpu().tolist()]
+
+        extend_seq_lens_list = None
+        is_uniform_extend = False
+        uniform_q_len = 0
+
+        if is_verify:
+            q_len = int(spec_info.draft_token_num)
+            seq_i32 = (seq_i32 + q_len).contiguous()
+            seq_lens_list = [v + q_len for v in seq_lens_list]
+            extend_seq_lens_list = [q_len] * bs
+            is_uniform_extend = True
+            uniform_q_len = q_len
+        elif fmode.is_extend() or is_draft_ext:
+            if forward_batch.extend_seq_lens_cpu is not None:
+                extend_seq_lens_list = [
+                    int(v) for v in forward_batch.extend_seq_lens_cpu
+                ]
+            elif forward_batch.extend_seq_lens is not None:
+                extend_seq_lens_list = [
+                    int(v) for v in forward_batch.extend_seq_lens.cpu().tolist()
+                ]
+            elif is_draft_ext and spec_info is not None:
+                q_len = int(getattr(spec_info, "num_tokens_per_req", 0) or 0)
+                if q_len > 0:
+                    extend_seq_lens_list = [q_len] * bs
+            if extend_seq_lens_list:
+                first_q = extend_seq_lens_list[0]
+                is_uniform_extend = all(ql == first_q for ql in extend_seq_lens_list)
+                uniform_q_len = first_q if is_uniform_extend else 0
+
         max_seq = max(seq_lens_list) if seq_lens_list else 1
         kv_bucket = _bucket_kv_len(max_seq, self.page_size, self.max_context_len)
         num_blocks = min(
@@ -204,23 +259,6 @@ class GaudiAttnBackend(AttentionBackend):
             (bs, num_blocks), dtype=torch.int32, device=self.device
         )
         self._gather_block_table(req_i32, block_table)
-
-        extend_seq_lens_list = None
-        is_uniform_extend = False
-        uniform_q_len = 0
-        if forward_batch.forward_mode.is_extend():
-            if forward_batch.extend_seq_lens_cpu is not None:
-                extend_seq_lens_list = [
-                    int(v) for v in forward_batch.extend_seq_lens_cpu
-                ]
-            elif forward_batch.extend_seq_lens is not None:
-                extend_seq_lens_list = [
-                    int(v) for v in forward_batch.extend_seq_lens.cpu().tolist()
-                ]
-            if extend_seq_lens_list:
-                first_q = extend_seq_lens_list[0]
-                is_uniform_extend = all(ql == first_q for ql in extend_seq_lens_list)
-                uniform_q_len = first_q if is_uniform_extend else 0
 
         out_loc = getattr(forward_batch, "out_cache_loc", None)
         out_loc_i32 = (
@@ -398,6 +436,172 @@ class GaudiAttnBackend(AttentionBackend):
             layer,
         )
         return out_3d.view(bs, num_q_heads * head_dim)
+
+
+class GaudiMultiStepDraftBackend:
+    """Multi-step Gaudi2 draft decode backend for EAGLE / MTP / STANDALONE (topk=1).
+
+    Shares ONE on-device `row_gather_out` block table across all `speculative_num_steps - 1`
+    autoregressive draft steps inside a single captured `torch.gaudi.graph`.
+    """
+
+    needs_cpu_seq_lens: bool = True
+
+    def __init__(
+        self,
+        model_runner: "ModelRunner",
+        topk: int,
+        speculative_num_steps: int,
+    ):
+        if int(topk) != 1:
+            raise ValueError(
+                f"GaudiMultiStepDraftBackend currently requires topk=1 with paged HND KV cache, got topk={topk}"
+            )
+        self.model_runner = model_runner
+        self.topk = int(topk)
+        self.speculative_num_steps = int(speculative_num_steps)
+        self.num_steps_run = max(0, self.speculative_num_steps - 1)
+        self.device = model_runner.device
+        self.attn_backends: list[GaudiAttnBackend] = [
+            GaudiAttnBackend(model_runner) for _ in range(self.num_steps_run)
+        ]
+        self.max_context_len = (
+            self.attn_backends[0].max_context_len
+            if self.attn_backends
+            else int(model_runner.model_config.context_len)
+        )
+        self.graph_kv_bucket_len = (
+            self.attn_backends[0].graph_kv_bucket_len
+            if self.attn_backends
+            else 2048
+        )
+        self._cg_req_pool_indices_i32: Optional[torch.Tensor] = None
+        self._cg_block_table: Optional[torch.Tensor] = None
+
+    def init_cuda_graph_state(self, max_bs: int, max_num_tokens: int) -> None:
+        if not self.attn_backends:
+            return
+        self._cg_req_pool_indices_i32 = torch.zeros(
+            (max_bs,), dtype=torch.int32, device=self.device
+        )
+        self._cg_block_table = torch.zeros(
+            (max_bs, self.attn_backends[0].graph_max_blocks),
+            dtype=torch.int32,
+            device=self.device,
+        )
+        for be in self.attn_backends:
+            be.init_cuda_graph_state(max_bs, max_num_tokens)
+            # Share the single gathered block_table buffer across all steps.
+            be._cg_block_table = self._cg_block_table
+            be._cg_req_pool_indices_i32 = self._cg_req_pool_indices_i32
+
+    def init_forward_metadata_out_graph(
+        self, forward_batch: ForwardBatch, in_capture: bool = False
+    ) -> None:
+        if not self.attn_backends:
+            return
+        bs = int(forward_batch.batch_size)
+        req_i32 = self._cg_req_pool_indices_i32[:bs]
+        bt = self._cg_block_table[:bs]
+        req_i32.copy_(forward_batch.req_pool_indices[:bs])
+
+        out_loc = getattr(forward_batch, "out_cache_loc", None)
+        per_step_loc = None
+        valid_bs = 0
+        if out_loc is not None and not in_capture:
+            from sglang.srt.speculative.eagle_utils import per_step_draft_out_cache_loc
+
+            stride = self.topk * self.speculative_num_steps
+            raw_bs = min(bs, int(out_loc.shape[0]) // stride)
+            num_padding = int(getattr(forward_batch, "num_padding", 0) or 0)
+            valid_bs = min(raw_bs, max(0, bs - num_padding))
+            if raw_bs > 0:
+                per_step_loc = per_step_draft_out_cache_loc(
+                    out_loc[: raw_bs * stride],
+                    raw_bs,
+                    self.topk,
+                    self.speculative_num_steps,
+                )
+
+        for i, be in enumerate(self.attn_backends):
+            seq_i32 = be._cg_seq_lens_i32[:bs]
+            seq_i32.copy_(forward_batch.seq_lens[:bs])
+            seq_i32.add_(i + 1)
+
+            loc_i32 = be._cg_out_cache_loc_i32[:bs]
+            if in_capture or per_step_loc is None or valid_bs == 0:
+                loc_i32.fill_(-1)
+            else:
+                if valid_bs < bs:
+                    loc_i32.fill_(-1)
+                loc_i32[:valid_bs].copy_(per_step_loc[i, :valid_bs])
+
+            be.forward_metadata = _GaudiForwardMetadata(
+                batch_size=bs,
+                req_pool_indices_i32=req_i32,
+                seq_lens_i32=seq_i32,
+                block_table=bt,
+                kv_bucket_len=be.graph_kv_bucket_len,
+                out_cache_loc_i32=loc_i32,
+            )
+
+    def init_forward_metadata_in_graph(self, forward_batch: ForwardBatch) -> None:
+        if not self.attn_backends:
+            return
+        # Gather live page IDs from `req_to_token` ONCE for all draft steps.
+        be0 = self.attn_backends[0]
+        assert be0.forward_metadata is not None
+        be0._gather_block_table(
+            be0.forward_metadata.req_pool_indices_i32,
+            be0.forward_metadata.block_table,
+        )
+
+    def init_forward_metadata(self, forward_batch: ForwardBatch) -> None:
+        if not self.attn_backends:
+            return
+        bs = int(forward_batch.batch_size)
+        be0 = self.attn_backends[0]
+        req_i32 = forward_batch.req_pool_indices.to(torch.int32).contiguous()
+        base_seq_i32 = forward_batch.seq_lens.to(torch.int32).contiguous()
+        if forward_batch.seq_lens_cpu is not None:
+            seq_list = [int(v) for v in forward_batch.seq_lens_cpu.tolist()]
+        else:
+            seq_list = [int(v) for v in forward_batch.seq_lens.cpu().tolist()]
+        max_seq = (max(seq_list) if seq_list else 1) + self.speculative_num_steps
+        kv_bucket = _bucket_kv_len(max_seq, be0.page_size, be0.max_context_len)
+        num_blocks = min(
+            max(1, (kv_bucket + be0.page_size - 1) // be0.page_size),
+            be0.max_blocks_full,
+        )
+        block_table = torch.empty(
+            (bs, num_blocks), dtype=torch.int32, device=self.device
+        )
+        be0._gather_block_table(req_i32, block_table)
+
+        out_loc = getattr(forward_batch, "out_cache_loc", None)
+        per_step_loc = None
+        if out_loc is not None:
+            from sglang.srt.speculative.eagle_utils import per_step_draft_out_cache_loc
+
+            per_step_loc = per_step_draft_out_cache_loc(
+                out_loc, bs, self.topk, self.speculative_num_steps
+            )
+
+        for i, be in enumerate(self.attn_backends):
+            step_seq = (base_seq_i32 + (i + 1)).contiguous()
+            step_loc = (
+                per_step_loc[i].to(torch.int32).contiguous()
+                if per_step_loc is not None
+                else None
+            )
+            be.forward_metadata = _GaudiForwardMetadata(
+                batch_size=bs,
+                req_pool_indices_i32=req_i32,
+                seq_lens_i32=step_seq,
+                block_table=block_table,
+                kv_bucket_len=kv_bucket,
+                out_cache_loc_i32=step_loc,
+            )
 
 
 @register_attention_backend("gaudi")

@@ -98,11 +98,61 @@ class GaudiGraphRunner(DecodeCudaGraphRunner):
             return False
 
         # Ensure every active sequence fits within the captured KV bucket length;
-        # longer sequences gracefully fall back to eager `forward_decode`.
+        # longer sequences gracefully fall back to eager `forward_decode` / `forward_extend`.
         bucket_limit = getattr(self.attn_backend, "graph_kv_bucket_len", None)
         if bucket_limit is not None:
+            extra = 0
+            if (
+                forward_batch.forward_mode.is_target_verify()
+                and forward_batch.spec_info is not None
+            ):
+                extra = int(getattr(forward_batch.spec_info, "draft_token_num", 0) or 0)
             seq_cpu = getattr(forward_batch, "seq_lens_cpu", None)
             if seq_cpu is not None and seq_cpu.numel() > 0:
-                if int(seq_cpu.max().item()) > int(bucket_limit):
+                if int(seq_cpu.max().item()) + extra > int(bucket_limit):
                     return False
         return True
+
+
+def _make_gaudi_draft_graph_runners():
+    from sglang.srt.speculative.eagle_draft_cuda_graph_runner import (
+        EAGLEDraftCudaGraphRunner,
+    )
+    from sglang.srt.speculative.eagle_draft_extend_cuda_graph_runner import (
+        EAGLEDraftExtendCudaGraphRunner,
+    )
+
+    class GaudiDraftGraphRunner(EAGLEDraftCudaGraphRunner):
+        """Single-graph Gaudi2 EAGLE/MTP/STANDALONE multi-step draft runner."""
+
+        def can_run_graph(self, forward_batch: "ForwardBatch") -> bool:
+            if not super().can_run_graph(forward_batch):
+                return False
+            bucket_limit = getattr(self.draft_attn_backend, "graph_kv_bucket_len", None)
+            if bucket_limit is not None:
+                seq_cpu = getattr(forward_batch, "seq_lens_cpu", None)
+                if seq_cpu is not None and seq_cpu.numel() > 0:
+                    if (
+                        int(seq_cpu.max().item()) + int(self.speculative_num_steps)
+                        > int(bucket_limit)
+                    ):
+                        return False
+            return True
+
+    class GaudiDraftExtendGraphRunner(EAGLEDraftExtendCudaGraphRunner):
+        """Single-graph Gaudi2 EAGLE/MTP/STANDALONE draft-extend runner."""
+
+        def can_run_graph(self, forward_batch: "ForwardBatch") -> bool:
+            if not super().can_run_graph(forward_batch):
+                return False
+            bucket_limit = getattr(
+                self.draft_extend_attn_backend, "graph_kv_bucket_len", None
+            )
+            if bucket_limit is not None:
+                seq_cpu = getattr(forward_batch, "seq_lens_cpu", None)
+                if seq_cpu is not None and seq_cpu.numel() > 0:
+                    if int(seq_cpu.max().item()) > int(bucket_limit):
+                        return False
+            return True
+
+    return GaudiDraftGraphRunner, GaudiDraftExtendGraphRunner

@@ -244,9 +244,28 @@ class GaudiSRTPlatform(SRTPlatform):
                     server_args.cuda_graph_config.decode.max_bs = 32
 
         # Ensure Gaudi attention/sampler/hooks are registered even in fresh worker procs.
+        # Default paged speculative decoding to linear chain (topk=1) when unset.
+        spec_algo = (
+            server_args.speculative_algorithm.upper()
+            if server_args.speculative_algorithm is not None
+            else None
+        )
+        if spec_algo in ("EAGLE", "EAGLE3", "NEXTN", "STANDALONE"):
+            if server_args.speculative_eagle_topk is None and int(server_args.page_size or 16) > 1:
+                server_args.speculative_eagle_topk = 1
+                if server_args.speculative_num_steps is None:
+                    server_args.speculative_num_steps = 3
+                if server_args.speculative_num_draft_tokens is None:
+                    server_args.speculative_num_draft_tokens = (
+                        int(server_args.speculative_num_steps) + 1
+                    )
+
         from sglang_gaudirt import register_plugins
 
         register_plugins()
+        from sglang.srt.plugins.hook_registry import HookRegistry
+
+        HookRegistry.apply_hooks()
 
     def init_backend(self) -> None:
         if self._backend_initialized:

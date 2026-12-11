@@ -179,6 +179,12 @@ def _hook_attn_backend_wrapper(original_fn, runner, full_attn_backend):
 
     cfg = hybrid_gdn_config(runner.model_config)
     if cfg is not None:
+        # MTP/EAGLE draft models for hybrid architectures (e.g. Qwen3_5ForCausalLMMTP)
+        # use pure full attention without a MambaPool; route them directly to GaudiAttnBackend.
+        if runner.is_draft_worker and getattr(
+            runner.req_to_token_pool, "mamba_pool", None
+        ) is None:
+            return full_attn_backend
         from sglang_gaudirt.hybrid_attn import (
             GaudiGDNBackend,
             GaudiHybridLinearAttnBackend,
@@ -420,5 +426,8 @@ def register_gaudi_hooks() -> None:
         _hook_fla_fused_rmsnorm_gated_forward,
         HookType.AROUND,
     )
+    from sglang_gaudirt.speculative import register_gaudi_speculative_hooks
+
+    register_gaudi_speculative_hooks()
     _HOOKS_REGISTERED = True
     logger.debug("Registered audited Gaudi HookRegistry entries")
