@@ -10,8 +10,15 @@ readme = "README.md"
 license = { text = "Apache-2.0" }
 requires-python = ">=3.10"
 dependencies = [
-    "sglang>=1.0.0,<2",
+    "numpy",
+    "sglang",
+    "torch>=2.5",
     "torch-gaudirt",
+]
+
+[project.optional-dependencies]
+dev = [
+    "pytest>=8.0",
 ]
 
 [project.entry-points."sglang.srt.platforms"]

@@ -8,13 +8,12 @@ speculative decoding inside single-graph `torch.gaudi.graph` decode/verify/draft
 from __future__ import annotations
 
 import logging
-import sys
 import time
-import types
-from typing import Optional, Tuple
+from typing import List, Optional, Tuple
 
 import numpy as np
 import torch
+import torch.nn.functional as F
 
 logger = logging.getLogger(__name__)
 
@@ -663,46 +662,697 @@ def gaudi_move_accept_tokens_to_target_kvcache(
     token_to_kv_pool_allocator.get_kvcache().move_kv_cache(tgt_cache_loc, src_cache_loc)
 
 
-# ── Lightweight `sgl_kernel` Fallback Shim (Only When `sgl_kernel` Is Absent) ─
+# ── Native Gaudi `eagle_sample` & `GaudiNGRAMWorker` (Zero `sgl_kernel` Imports) ─
 
 
-def install_gaudi_sgl_kernel_fallback() -> None:
-    """Install minimal `sgl_kernel` fallback module ONLY if `sgl_kernel` is not installed.
+def _derive_tree_links(
+    mask: np.ndarray, bs: int, draft_token_num: int
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Host-side `(retrieve_next_token, retrieve_next_sibling)` for grammar mask derivation."""
+    tree = mask.reshape(bs, draft_token_num, draft_token_num)
+    node_order = np.arange(draft_token_num)
+    ancestors = tree & (node_order < node_order[:, None])
+    parents = np.where(ancestors.any(-1), (ancestors * node_order).argmax(-1), -1)
 
-    Upstream `ngram_worker.py` performs an unconditional top-level
-    `from sgl_kernel.speculative import reconstruct_indices_from_tree_mask`,
-    and `eagle_utils.py` imports `top_k_renorm_prob` / `top_p_renorm_prob` /
-    `tree_speculative_sampling_target_only` from `sgl_kernel`.
-    """
-    if "sgl_kernel" in sys.modules:
-        return
-    try:
-        import sgl_kernel  # noqa: F401
+    next_token = np.full((bs, draft_token_num), -1, dtype=np.int64)
+    next_sibling = np.full((bs, draft_token_num), -1, dtype=np.int64)
+    for b in range(bs):
+        earliest_child_of: dict[int, int] = {}
+        for i in reversed(range(draft_token_num)):
+            next_token[b, i] = earliest_child_of.get(i, -1)
+            parent = int(parents[b, i])
+            if parent >= 0:
+                next_sibling[b, i] = earliest_child_of.get(parent, -1)
+                earliest_child_of[parent] = i
+    return torch.from_numpy(next_token), torch.from_numpy(next_sibling)
 
-        return
-    except ImportError:
-        pass
 
-    root_mod = types.ModuleType("sgl_kernel")
-    spec_mod = types.ModuleType("sgl_kernel.speculative")
-
-    spec_mod.reconstruct_indices_from_tree_mask = gaudi_reconstruct_indices_from_tree_mask
-    root_mod.speculative = spec_mod
-    root_mod.top_k_renorm_prob = gaudi_top_k_renorm_prob
-    root_mod.top_p_renorm_prob = gaudi_top_p_renorm_prob
-    root_mod.verify_tree_greedy = gaudi_verify_tree_greedy
-    root_mod.tree_speculative_sampling_target_only = (
-        lambda **kwargs: gaudi_speculative_sampling(
-            use_rejection_sampling=False, **kwargs
-        )
+def gaudi_eagle_sample(
+    verify_input,
+    batch,
+    logits_output,
+    vocab_mask: Optional[torch.Tensor] = None,
+) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Gaudi2 native speculative verify sampler (zero `sgl_kernel` / Triton imports)."""
+    from sglang.srt.distributed import get_tp_group
+    from sglang.srt.layers.dp_attention import is_dp_attention_enabled
+    from sglang.srt.runtime_context import get_parallel, get_server_args, get_spec
+    from sglang.srt.sampling.penaltylib.repetition_penalty import (
+        apply_scaling_penalties,
     )
+    from sglang.srt.speculative.eagle_utils import _verify_coins
+    from sglang.srt.speculative.spec_utils import (
+        SIMULATE_ACC_LEN,
+        SIMULATE_ACC_TOKEN_MODE,
+        generate_simulated_accept_index,
+    )
+    from sglang.srt.utils.async_probe import maybe_detect_nan, sanitize_nan_logits
 
-    sys.modules["sgl_kernel"] = root_mod
-    sys.modules["sgl_kernel.speculative"] = spec_mod
-    logger.debug("Installed Gaudi pure-PyTorch fallback shim for absent `sgl_kernel`")
+    device = batch.device
+    if batch.forward_mode.is_idle():
+        predict = torch.empty(0, dtype=torch.int32, device=device)
+        num_correct_drafts = torch.empty(0, dtype=torch.int32, device=device)
+        accept_index = torch.empty(0, dtype=torch.int32, device=device)
+        return predict, num_correct_drafts, accept_index
+
+    bs = len(batch.seq_lens)
+    sampling_info = batch.sampling_info
+    next_token_logits = logits_output.next_token_logits
+
+    sanitize_nan_logits(next_token_logits, "verify: target model logits")
+
+    if sampling_info.acc_additive_penalties is not None:
+        next_token_logits.add_(
+            torch.repeat_interleave(
+                sampling_info.acc_additive_penalties,
+                verify_input.draft_token_num,
+                dim=0,
+            )
+        )
+    if sampling_info.acc_scaling_penalties is not None:
+        apply_scaling_penalties(
+            next_token_logits,
+            torch.repeat_interleave(
+                sampling_info.acc_scaling_penalties,
+                verify_input.draft_token_num,
+                dim=0,
+            ),
+        )
+    if sampling_info.logit_bias is not None:
+        next_token_logits.add_(
+            torch.repeat_interleave(
+                sampling_info.logit_bias, verify_input.draft_token_num, dim=0
+            )
+        )
+
+    if vocab_mask is not None:
+        assert verify_input.grammar is not None
+        verify_input.grammar.apply_vocab_mask(
+            logits=next_token_logits, vocab_mask=vocab_mask
+        )
+
+    candidates = verify_input.draft_token.reshape(bs, verify_input.draft_token_num)
+    predict_shape = list(next_token_logits.shape)[:-1]
+    predict = torch.zeros(predict_shape, dtype=torch.int32, device=device).flatten()
+    accept_index = torch.full(
+        (bs, verify_input.max_tree_depth), -1, dtype=torch.int32, device=device
+    )
+    num_correct_drafts = torch.empty((bs,), dtype=torch.int32, device=device)
+
+    target_predict = None
+    if sampling_info.is_all_greedy:
+        target_predict = torch.argmax(next_token_logits, dim=-1).reshape(
+            bs, verify_input.draft_token_num
+        )
+        predict, accept_index, num_correct_drafts = gaudi_verify_tree_greedy(
+            predicts=predict,
+            accept_index=accept_index,
+            accept_token_num=num_correct_drafts,
+            candidates=candidates,
+            retrieve_index=verify_input.retrieve_index,
+            retrieve_next_token=verify_input.retrieve_next_token,
+            retrieve_next_sibling=verify_input.retrieve_next_sibling,
+            target_predict=target_predict,
+            topk=verify_input.tree_topk,
+        )
+    else:
+        use_rejection_sampling = get_server_args().speculative_use_rejection_sampling
+
+        expanded_temperature = torch.repeat_interleave(
+            sampling_info.temperatures, verify_input.draft_token_num, dim=0
+        )
+        target_probs = F.softmax(next_token_logits / expanded_temperature, dim=-1)
+        maybe_detect_nan(target_probs, "v2 verify: target_probs after softmax")
+        if sampling_info.need_top_k_sampling:
+            target_probs = gaudi_top_k_renorm_prob(
+                target_probs,
+                torch.repeat_interleave(
+                    sampling_info.top_ks, verify_input.draft_token_num, dim=0
+                ),
+            )
+            maybe_detect_nan(target_probs, "v2 verify: target_probs after top_k_renorm")
+        if sampling_info.need_top_p_sampling:
+            target_probs = gaudi_top_p_renorm_prob(
+                target_probs,
+                torch.repeat_interleave(
+                    sampling_info.top_ps, verify_input.draft_token_num, dim=0
+                ),
+            )
+            maybe_detect_nan(target_probs, "v2 verify: target_probs after top_p_renorm")
+
+        target_probs = target_probs.reshape(bs, verify_input.draft_token_num, -1)
+        draft_probs = (
+            verify_input.draft_probs
+            if use_rejection_sampling
+            else torch.zeros_like(target_probs)
+        )
+        if use_rejection_sampling and (
+            draft_probs is None or draft_probs.shape[-1] != target_probs.shape[-1]
+        ):
+            raise ValueError(
+                "Rejection sampling requires a target-vocab draft proposal "
+                "distribution; the current speculative algorithm/draft worker "
+                "does not produce one (draft_probs missing or vocab-mismatched)."
+            )
+
+        coins, coins_for_final_sampling = _verify_coins(
+            sampling_info=sampling_info,
+            seq_lens=batch.seq_lens,
+            draft_token_num=verify_input.draft_token_num,
+            candidates=candidates,
+            device=device,
+        )
+        gaudi_speculative_sampling(
+            predicts=predict,
+            accept_index=accept_index,
+            accept_token_num=num_correct_drafts,
+            candidates=candidates,
+            retrive_index=verify_input.retrieve_index,
+            retrive_next_token=verify_input.retrieve_next_token,
+            retrive_next_sibling=verify_input.retrieve_next_sibling,
+            uniform_samples=coins,
+            uniform_samples_for_final_sampling=coins_for_final_sampling,
+            target_probs=target_probs,
+            draft_probs=draft_probs,
+            threshold_single=get_spec().speculative_accept_threshold_single,
+            threshold_acc=get_spec().speculative_accept_threshold_acc,
+            deterministic=True,
+            use_rejection_sampling=use_rejection_sampling,
+        )
+
+        tp_group = (
+            get_parallel().attn_tp_group
+            if is_dp_attention_enabled()
+            else get_tp_group()
+        )
+        if tp_group.world_size > 1:
+            tp_group.broadcast(predict, src=0)
+            tp_group.broadcast(accept_index, src=0)
+            tp_group.broadcast(num_correct_drafts, src=0)
+
+    if SIMULATE_ACC_LEN > 0:
+        if SIMULATE_ACC_TOKEN_MODE not in ("fixed", "real-draft-token"):
+            raise ValueError(
+                "Invalid SGLANG_SIMULATE_ACC_TOKEN_MODE "
+                f"{SIMULATE_ACC_TOKEN_MODE!r}; expected 'fixed' or 'real-draft-token'."
+            )
+        if SIMULATE_ACC_TOKEN_MODE == "real-draft-token":
+            if verify_input.tree_topk != 1:
+                raise ValueError(
+                    "SGLANG_SIMULATE_ACC_LEN with real draft tokens currently "
+                    "requires speculative_eagle_topk=1."
+                )
+            if target_predict is None:
+                target_predict = torch.argmax(next_token_logits, dim=-1).reshape(
+                    bs, verify_input.draft_token_num
+                )
+        accept_index = generate_simulated_accept_index(
+            accept_index=accept_index,
+            predict=predict,
+            num_correct_drafts=num_correct_drafts,
+            candidates=candidates,
+            target_predict=target_predict,
+            simulate_acc_len=SIMULATE_ACC_LEN,
+            simulate_acc_token_mode=SIMULATE_ACC_TOKEN_MODE,
+            bs=bs,
+            spec_steps=verify_input.max_tree_depth - 1,
+        )
+
+    return predict, num_correct_drafts + 1, accept_index
+
+
+_GAUDI_NGRAM_WORKER_CLS = None
+
+
+def _get_gaudi_ngram_worker_cls():
+    """Return the native Gaudi `BaseSpecWorker` for NGRAM (zero `sgl_kernel` import)."""
+    global _GAUDI_NGRAM_WORKER_CLS
+    if _GAUDI_NGRAM_WORKER_CLS is not None:
+        return _GAUDI_NGRAM_WORKER_CLS
+
+    from sglang.srt.layers.logprob_processor import compute_spec_v2_logprobs
+    from sglang.srt.managers.scheduler import GenerationBatchResult
+    from sglang.srt.model_executor.forward_batch_info import ForwardMode
+    from sglang.srt.observability.req_time_stats import set_time_batch
+    from sglang.srt.speculative.base_spec_worker import (
+        BaseSpecWorker,
+        EagleDraftWorkerBase,
+    )
+    from sglang.srt.speculative.cpp_ngram.ngram_corpus import NgramCorpus
+    from sglang.srt.speculative.ngram_info import NgramVerifyInput
+    from sglang.srt.speculative.spec_utils import (
+        GrammarTree,
+        build_grammar_vocab_mask,
+        commit_mamba_states_after_verify,
+        prepare_mamba_track_for_verify,
+        record_stream_for_v2_verify,
+    )
+    from sglang.srt.utils.async_probe import maybe_detect_inf, maybe_detect_nan
+
+    class GaudiNGRAMWorker(BaseSpecWorker):
+        """Native Gaudi2 NGRAM speculative worker implementing `BaseSpecWorker` directly."""
+
+        def alloc_memory_pool(self, **kwargs):
+            self.req_to_token_pool, self.token_to_kv_pool_allocator = (
+                self._target_worker.get_memory_pool()
+            )
+            self.max_batch_size = self.model_runner.max_running_requests
+            self._init_preallocated_tensors()
+
+        def __init__(self, server_args, gpu_id: int, ps, nccl_port: int, target_worker):
+            self.server_args = server_args
+            self.enable_overlap = not server_args.disable_overlap_schedule
+            self._target_worker = target_worker
+            self.model_runner = target_worker.model_runner
+            self.tp_rank = ps.tp_rank
+            self.page_size = server_args.page_size
+            self.draft_token_num: int = server_args.speculative_num_draft_tokens
+            self.max_trie_depth: int = server_args.speculative_ngram_max_trie_depth
+            self.speculative_num_draft_tokens = server_args.speculative_num_draft_tokens
+            self.topk = server_args.speculative_eagle_topk
+            self.speculative_num_steps = server_args.speculative_num_steps
+            self.device = server_args.device
+
+            self.adaptive_controller = None
+            self._prev_decode_rids: set = set()
+            self.grammar_tree_host: Optional[tuple] = None
+            self._gaudi_chain_inited: set[tuple[int, int]] = set()
+
+            self.ngram_corpus = NgramCorpus(
+                min_bfs_breadth=server_args.speculative_ngram_min_bfs_breadth,
+                max_bfs_breadth=server_args.speculative_ngram_max_bfs_breadth,
+                match_type=server_args.speculative_ngram_match_type,
+                capacity=server_args.speculative_ngram_capacity,
+                max_trie_depth=server_args.speculative_ngram_max_trie_depth,
+                draft_token_num=server_args.speculative_num_draft_tokens,
+                external_sam_budget=server_args.speculative_ngram_external_sam_budget,
+                external_corpus_max_tokens=server_args.speculative_ngram_external_corpus_max_tokens,
+            )
+            if server_args.speculative_ngram_external_corpus_path is not None:
+                from sglang.srt.speculative.cpp_ngram.external_corpus import (
+                    iter_external_corpus_chunks,
+                )
+
+                corpus_path = server_args.speculative_ngram_external_corpus_path
+                chunks = list(
+                    iter_external_corpus_chunks(
+                        corpus_path,
+                        target_worker.tokenizer,
+                        server_args.speculative_ngram_external_corpus_max_tokens,
+                    )
+                )
+                loaded = self.add_external_corpus(corpus_path, chunks)
+                self.commit_corpus_load(corpus_path, loaded)
+                logger.info(
+                    "Loaded external ngram corpus '%s' (%d tokens).",
+                    corpus_path,
+                    loaded,
+                )
+
+        @property
+        def draft_worker(self) -> Optional[EagleDraftWorkerBase]:
+            return None
+
+        def clear_cache_pool(self):
+            self.ngram_corpus.reset()
+            self._prev_decode_rids = set()
+
+        def update_weights_from_tensor(self, recv_req):
+            return self.target_worker.update_weights_from_tensor(recv_req)
+
+        def add_external_corpus(
+            self, corpus_id: str, token_chunks: list[list[int]]
+        ) -> int:
+            return self.ngram_corpus.load_external_corpus_named(corpus_id, token_chunks)
+
+        def commit_corpus_load(self, corpus_id: str, loaded_token_count: int) -> None:
+            self.ngram_corpus.commit_external_corpus_load(corpus_id, loaded_token_count)
+
+        def remove_external_corpus(self, corpus_id: str) -> None:
+            self.ngram_corpus.remove_external_corpus(corpus_id)
+
+        def list_external_corpora(self) -> dict[str, int]:
+            return self.ngram_corpus.list_external_corpora()
+
+        def _efficient_concat_last_n(self, seq1: List[int], seq2: List[int], n: int):
+            if len(seq2) >= n:
+                return seq2[-n:]
+            return seq1[-(n - len(seq2)) :] + seq2
+
+        def _init_preallocated_tensors(self):
+            max_total_drafts = self.max_batch_size * self.draft_token_num
+            max_total_mask_size = (
+                self.max_batch_size * self.draft_token_num * self.draft_token_num
+            )
+            self.draft_tokens = torch.empty(
+                (max_total_drafts,), dtype=torch.int64, device=self.device
+            )
+            self.retrieve_indexes = torch.empty(
+                (self.max_batch_size, self.draft_token_num),
+                dtype=torch.int64,
+                device=self.device,
+            )
+            self.retrieve_next_token = torch.empty(
+                (self.max_batch_size, self.draft_token_num),
+                dtype=torch.int64,
+                device=self.device,
+            )
+            self.retrieve_next_sibling = torch.empty(
+                (self.max_batch_size, self.draft_token_num),
+                dtype=torch.int64,
+                device=self.device,
+            )
+            self.positions = torch.empty(
+                (max_total_drafts,), dtype=torch.int64, device=self.device
+            )
+            self.tree_mask = torch.empty(
+                (max_total_mask_size,), dtype=torch.bool, device=self.device
+            )
+
+            self.draft_tokens_batch = []
+            self.tree_mask_batch = []
+            self.retrieve_indexes_batch = []
+            self.retrieve_next_token_batch = []
+            self.retrieve_next_sibling_batch = []
+            self.positions_batch = []
+            for bs in range(0, self.max_batch_size + 1):
+                self.retrieve_indexes_batch.append(self.retrieve_indexes[:bs, :])
+                self.retrieve_next_token_batch.append(self.retrieve_next_token[:bs, :])
+                self.retrieve_next_sibling_batch.append(
+                    self.retrieve_next_sibling[:bs, :]
+                )
+                self.positions_batch.append(self.positions[: bs * self.draft_token_num])
+                self.draft_tokens_batch.append(
+                    self.draft_tokens[: bs * self.draft_token_num]
+                )
+                self.tree_mask_batch.append(
+                    self.tree_mask[: bs * self.draft_token_num * self.draft_token_num]
+                )
+
+        def on_verify_complete_cpu(
+            self, num_correct_drafts_per_req: list[int], batch_size: int = 0
+        ) -> None:
+            if self.adaptive_controller is not None:
+                self.adaptive_controller.on_verify_complete(num_correct_drafts_per_req)
+
+        def _prepare_draft_tokens(self, batch) -> tuple[np.ndarray, np.ndarray]:
+            bs = len(batch.reqs)
+            stride = self.draft_token_num
+            prev_token_ids, prev_accept_lens = (
+                batch.spec_info.accept_tokens,
+                batch.spec_info.accept_lens,
+            )
+            if not prev_token_ids.is_cpu:
+                prev_token_ids = prev_token_ids.cpu()
+                prev_accept_lens = prev_accept_lens.cpu()
+            self.prev_token_ids = prev_token_ids.tolist()
+            self.prev_accept_lens = prev_accept_lens.tolist()
+
+            self.ngram_corpus.synchronize()
+            req_ids = []
+            batch_tokens = []
+            total_lens = []
+            assert len(batch.reqs) == len(self.prev_accept_lens)
+            use_prev_tokens = self.enable_overlap and not batch.grammar_needs_sync()
+            for i, req in enumerate(batch.reqs):
+                prev_tokens = (
+                    self.prev_token_ids[
+                        i * stride : i * stride + self.prev_accept_lens[i]
+                    ]
+                    if use_prev_tokens
+                    else []
+                )
+                check_token = self._efficient_concat_last_n(
+                    list(req.origin_input_ids),
+                    list(req.output_ids[-self.max_trie_depth :]) + prev_tokens,
+                    self.max_trie_depth,
+                )
+                req_ids.append(req.rid)
+                batch_tokens.append(check_token)
+                total_lens.append(
+                    len(req.origin_input_ids) + len(req.output_ids) + len(prev_tokens)
+                )
+            req_drafts, mask = self.ngram_corpus.batch_get(
+                req_ids, batch_tokens, total_lens
+            )
+            assert len(req_drafts) == bs * self.draft_token_num, (
+                f"{len(req_drafts)=}, {bs=}, {self.draft_token_num=}"
+            )
+            return req_drafts, mask
+
+        def _prepare_for_speculative_decoding(self, batch):
+            if not batch.forward_mode.is_decode():
+                return
+
+            bs = len(batch.reqs)
+            k = int(self.draft_token_num)
+            retrieve_index = self.retrieve_indexes_batch[bs]
+            retrieve_next_token = self.retrieve_next_token_batch[bs]
+            retrieve_next_sibling = self.retrieve_next_sibling_batch[bs]
+            positions = self.positions_batch[bs]
+            tree_mask = self.tree_mask_batch[bs]
+            draft_tokens = self.draft_tokens_batch[bs]
+
+            req_drafts, mask = self._prepare_draft_tokens(batch)
+            draft_tokens.copy_(torch.from_numpy(req_drafts), non_blocking=True)
+
+            is_linear_chain = int(self.topk) == 1
+            if is_linear_chain:
+                if batch.has_grammar:
+                    tril_np = np.broadcast_to(
+                        np.tril(np.ones((k, k), dtype=np.bool_)), (bs, k, k)
+                    ).copy()
+                    self.grammar_tree_host = (
+                        tril_np.reshape(-1).astype(np.int64),
+                        req_drafts,
+                    )
+                else:
+                    self.grammar_tree_host = None
+                offs = _cached_arange(k, torch.int64, self.device)
+                positions.copy_(
+                    (
+                        batch.seq_lens.to(torch.int64).unsqueeze(1) + offs.unsqueeze(0)
+                    ).reshape(-1)
+                )
+                if (bs, k) not in self._gaudi_chain_inited:
+                    retrieve_index.copy_(
+                        torch.arange(
+                            bs * k, dtype=retrieve_index.dtype, device=self.device
+                        ).view(bs, k)
+                    )
+                    nxt = torch.arange(
+                        1, k + 1, dtype=retrieve_next_token.dtype, device=self.device
+                    )
+                    nxt[-1] = -1
+                    retrieve_next_token.copy_(nxt.unsqueeze(0).expand(bs, k))
+                    retrieve_next_sibling.fill_(-1)
+                    self._gaudi_chain_inited.add((bs, k))
+                retrieve_next_token._gaudi_is_linear_chain = True
+            else:
+                tree_mask.copy_(
+                    torch.from_numpy(mask.astype(np.bool_)), non_blocking=True
+                )
+                self.grammar_tree_host = (
+                    (mask, req_drafts) if batch.has_grammar else None
+                )
+                gaudi_reconstruct_indices_from_tree_mask(
+                    tree_mask,
+                    batch.seq_lens,
+                    positions,
+                    retrieve_index,
+                    retrieve_next_token,
+                    retrieve_next_sibling,
+                    bs,
+                    k,
+                )
+
+            batch.forward_mode = ForwardMode.TARGET_VERIFY
+            batch.input_ids = draft_tokens
+            batch.out_cache_loc = gaudi_assign_extend_cache_locs(
+                req_pool_indices=batch.req_pool_indices,
+                req_to_token=batch.req_to_token_pool.req_to_token,
+                start_offset=batch.seq_lens,
+                end_offset=batch.seq_lens + k,
+                batch_size=bs,
+                draft_token_num=k,
+                device=self.device,
+            )
+            prepare_mamba_track_for_verify(batch)
+            spec_info = NgramVerifyInput(
+                draft_token=draft_tokens,
+                custom_mask=tree_mask,
+                positions=positions,
+                retrieve_index=retrieve_index,
+                retrieve_next_token=retrieve_next_token,
+                retrieve_next_sibling=retrieve_next_sibling,
+                draft_token_num=k,
+            )
+            if is_linear_chain:
+                spec_info._gaudi_is_linear_chain = True
+            batch.spec_info = spec_info
+
+        def _update_ngram_corpus(self, batch):
+            batch_tokens = []
+            stride = self.draft_token_num
+            use_prev_tokens = self.enable_overlap and not batch.grammar_needs_sync()
+            for i, req in enumerate(batch.reqs):
+                prev_tokens = (
+                    self.prev_token_ids[
+                        i * stride : i * stride + self.prev_accept_lens[i]
+                    ]
+                    if use_prev_tokens
+                    else []
+                )
+                put_ids = self._efficient_concat_last_n(
+                    list(req.origin_input_ids),
+                    list(req.output_ids[-self.max_trie_depth :]) + prev_tokens,
+                    self.max_trie_depth,
+                )
+                batch_tokens.append(put_ids)
+            self.ngram_corpus.batch_put(batch_tokens)
+
+        def forward_batch_generation(self, batch, on_publish=None):
+            fwd_stream = torch.get_device_module(self.device).current_stream()
+            record_stream_for_v2_verify(batch, None, fwd_stream)
+            bs = len(batch.reqs)
+
+            set_time_batch(batch.reqs, "set_spec_draft_start_time", trace_only=True)
+            self._prepare_for_speculative_decoding(batch)
+            set_time_batch(batch.reqs, "set_spec_draft_end_time", trace_only=True)
+
+            accept_lens = torch.ones(bs, dtype=torch.int32, device=self.device)
+            if batch.forward_mode.is_target_verify():
+                batch_result = self.target_worker.forward_batch_generation(
+                    batch, is_verify=True
+                )
+                logits_output, can_run_cuda_graph = (
+                    batch_result.logits_output,
+                    batch_result.can_run_cuda_graph,
+                )
+
+                verify_input = batch.spec_info
+                vocab_mask = None
+                if batch.has_grammar:
+                    mask, req_drafts = self.grammar_tree_host
+                    retrieve_next_token_cpu, retrieve_next_sibling_cpu = (
+                        _derive_tree_links(mask, bs, self.draft_token_num)
+                    )
+                    vocab_mask = build_grammar_vocab_mask(
+                        reqs=batch.reqs,
+                        verify_input=verify_input,
+                        tree=GrammarTree.from_host(
+                            retrieve_next_token_cpu,
+                            retrieve_next_sibling_cpu,
+                            torch.from_numpy(req_drafts).to(torch.int64).view(bs, -1),
+                        ),
+                        sampling_info=batch.sampling_info,
+                        device=verify_input.retrieve_next_token.device,
+                    )
+
+                maybe_detect_nan(
+                    logits_output.next_token_logits, "verify: target model logits"
+                )
+                maybe_detect_inf(
+                    logits_output.next_token_logits, "verify: target model logits"
+                )
+                predict, accept_lens, accept_index = gaudi_eagle_sample(
+                    verify_input, batch, logits_output, vocab_mask
+                )
+                new_seq_lens = batch.seq_lens + accept_lens
+                commit_mamba_states_after_verify(
+                    self.target_worker,
+                    batch,
+                    accept_lens,
+                    accept_index,
+                    self.draft_token_num,
+                )
+                accept_tokens = predict[accept_index].flatten()
+                next_token_ids = accept_tokens
+
+                num_correct_drafts_per_req = accept_lens - 1
+                gaudi_move_accept_tokens_to_target_kvcache(
+                    batch,
+                    accept_index,
+                    num_correct_drafts_per_req,
+                    self.token_to_kv_pool_allocator,
+                )
+                if batch.return_logprob:
+                    compute_spec_v2_logprobs(
+                        batch,
+                        logits_output,
+                        predict,
+                        accept_index,
+                        self.draft_token_num - 1,
+                    )
+
+                if on_publish is not None:
+                    on_publish(new_seq_lens)
+
+                self._update_ngram_corpus(batch)
+                cur_rids = {req.rid for req in batch.reqs}
+                departed_rids = self._prev_decode_rids - cur_rids
+                if departed_rids:
+                    self.ngram_corpus.erase_match_state(list(departed_rids))
+                self._prev_decode_rids = cur_rids
+                batch.forward_mode = ForwardMode.DECODE
+            else:
+                batch_result = self.target_worker.forward_batch_generation(batch)
+                logits_output, predict, can_run_cuda_graph = (
+                    batch_result.logits_output,
+                    batch_result.next_token_ids,
+                    batch_result.can_run_cuda_graph,
+                )
+                new_seq_lens = batch.seq_lens.clone()
+
+                accept_tokens = torch.zeros(
+                    bs, self.draft_token_num, dtype=torch.int32, device=self.device
+                )
+                accept_tokens[:, 0] = predict
+                accept_tokens = accept_tokens.flatten()
+                next_token_ids = predict
+
+                if on_publish is not None:
+                    on_publish(new_seq_lens)
+
+            next_draft_input = NgramVerifyInput(
+                draft_token_num=self.draft_token_num,
+                new_seq_lens=new_seq_lens,
+                accept_tokens=accept_tokens,
+                accept_lens=accept_lens,
+            )
+            return GenerationBatchResult(
+                logits_output=logits_output,
+                next_token_ids=next_token_ids,
+                can_run_cuda_graph=can_run_cuda_graph,
+                accept_lens=accept_lens,
+                new_seq_lens=new_seq_lens,
+                next_draft_input=next_draft_input,
+                speculative_num_draft_tokens=self.speculative_num_draft_tokens,
+            )
+
+    _GAUDI_NGRAM_WORKER_CLS = GaudiNGRAMWorker
+    return _GAUDI_NGRAM_WORKER_CLS
 
 
 # ── Audited HookRegistry Wrappers (Strictly Gated on `device == "gaudi"`) ─────
+
+
+def _hook_spec_algo_create_worker(original_fn, self, server_args):
+    if server_args.device == "gaudi" and self.is_ngram():
+        return _get_gaudi_ngram_worker_cls()
+    return original_fn(self, server_args)
+
+
+def _hook_eagle_sample(
+    original_fn,
+    verify_input,
+    batch,
+    logits_output,
+    vocab_mask: Optional[torch.Tensor] = None,
+):
+    if str(batch.device).startswith("gaudi"):
+        return gaudi_eagle_sample(verify_input, batch, logits_output, vocab_mask)
+    return original_fn(verify_input, batch, logits_output, vocab_mask)
 
 
 def _hook_handle_ngram(original_fn, server_args):
@@ -763,105 +1413,6 @@ def _hook_handle_ngram(original_fn, server_args):
         raise ValueError(
             "Currently ngram speculative decoding does not support dp attention."
         )
-
-
-def _hook_ngram_prepare_for_spec(original_fn, self, batch):
-    """Exact linear-chain NGRAM verify prep on Gaudi:
-    1. Converts `result.cpp` zero-padding siblings (`prevs=0`) into a strict causal
-       linear chain when `max_bfs_breadth == 1` so hardware causal attention and
-       linear-chain GDN verify are 100% mathematically exact on EVERY node `[0..K-1]`.
-    2. Skips the unused CUDA FlashInfer `USE_FULL_MASK` `[K, seq_len]` allocation loop.
-    """
-    if self.device != "gaudi" or not batch.forward_mode.is_decode():
-        return original_fn(self, batch)
-
-    from sglang.srt.model_executor.forward_batch_info import ForwardMode
-    from sglang.srt.speculative.ngram_info import NgramVerifyInput
-    from sglang.srt.speculative.spec_utils import prepare_mamba_track_for_verify
-
-    bs = len(batch.reqs)
-    k = int(self.draft_token_num)
-    retrieve_index = self.retrieve_indexes_batch[bs]
-    retrieve_next_token = self.retrieve_next_token_batch[bs]
-    retrieve_next_sibling = self.retrieve_next_sibling_batch[bs]
-    positions = self.positions_batch[bs]
-    tree_mask = self.tree_mask_batch[bs]
-    draft_tokens = self.draft_tokens_batch[bs]
-
-    req_drafts, mask = self._prepare_draft_tokens(batch)
-    draft_tokens.copy_(torch.from_numpy(req_drafts), non_blocking=True)
-
-    is_linear_chain = int(self.topk) == 1
-    if is_linear_chain:
-        # Strict lower-triangular causal chain for all [0..K-1] (including padding tail).
-        if batch.has_grammar:
-            tril_np = np.broadcast_to(
-                np.tril(np.ones((k, k), dtype=np.bool_)), (bs, k, k)
-            ).copy()
-            self.grammar_tree_host = (tril_np.reshape(-1).astype(np.int64), req_drafts)
-        else:
-            self.grammar_tree_host = None
-        offs = _cached_arange(k, torch.int64, self.device)
-        positions.copy_(
-            (batch.seq_lens.to(torch.int64).unsqueeze(1) + offs.unsqueeze(0)).reshape(-1)
-        )
-        # Retrieve links for a linear chain are invariant for fixed (bs, k); initialize once.
-        inited = getattr(self, "_gaudi_chain_inited", None)
-        if inited is None:
-            inited = set()
-            self._gaudi_chain_inited = inited
-        if (bs, k) not in inited:
-            retrieve_index.copy_(
-                torch.arange(bs * k, dtype=retrieve_index.dtype, device=self.device).view(
-                    bs, k
-                )
-            )
-            nxt = torch.arange(1, k + 1, dtype=retrieve_next_token.dtype, device=self.device)
-            nxt[-1] = -1
-            retrieve_next_token.copy_(nxt.unsqueeze(0).expand(bs, k))
-            retrieve_next_sibling.fill_(-1)
-            inited.add((bs, k))
-        retrieve_next_token._gaudi_is_linear_chain = True
-    else:
-        tree_mask.copy_(
-            torch.from_numpy(mask.astype(np.bool_)), non_blocking=True
-        )
-        self.grammar_tree_host = (mask, req_drafts) if batch.has_grammar else None
-        gaudi_reconstruct_indices_from_tree_mask(
-            tree_mask,
-            batch.seq_lens,
-            positions,
-            retrieve_index,
-            retrieve_next_token,
-            retrieve_next_sibling,
-            bs,
-            k,
-        )
-
-    batch.forward_mode = ForwardMode.TARGET_VERIFY
-    batch.input_ids = draft_tokens
-    batch.out_cache_loc = gaudi_assign_extend_cache_locs(
-        req_pool_indices=batch.req_pool_indices,
-        req_to_token=batch.req_to_token_pool.req_to_token,
-        start_offset=batch.seq_lens,
-        end_offset=batch.seq_lens + k,
-        batch_size=bs,
-        draft_token_num=k,
-        device=self.device,
-    )
-    prepare_mamba_track_for_verify(batch)
-    spec_info = NgramVerifyInput(
-        draft_token=draft_tokens,
-        custom_mask=tree_mask,
-        positions=positions,
-        retrieve_index=retrieve_index,
-        retrieve_next_token=retrieve_next_token,
-        retrieve_next_sibling=retrieve_next_sibling,
-        draft_token_num=k,
-    )
-    if is_linear_chain:
-        spec_info._gaudi_is_linear_chain = True
-    batch.spec_info = spec_info
 
 
 def _hook_mamba_pool_init(original_fn, self, *args, **kwargs):
@@ -1296,13 +1847,19 @@ def register_gaudi_speculative_hooks() -> None:
     """Register all audited Gaudi speculative `HookRegistry` entries."""
     from sglang.srt.plugins.hook_registry import HookRegistry, HookType
 
-    install_gaudi_sgl_kernel_fallback()
-
     hooks = [
         ("sglang.srt.arg_groups.speculative_hook._handle_ngram", _hook_handle_ngram),
         (
-            "sglang.srt.speculative.ngram_worker.NGRAMWorker._prepare_for_speculative_decoding",
-            _hook_ngram_prepare_for_spec,
+            "sglang.srt.speculative.spec_info.SpeculativeAlgorithm.create_worker",
+            _hook_spec_algo_create_worker,
+        ),
+        (
+            "sglang.srt.speculative.eagle_utils.eagle_sample",
+            _hook_eagle_sample,
+        ),
+        (
+            "sglang.srt.speculative.eagle_worker_common.eagle_sample",
+            _hook_eagle_sample,
         ),
         ("sglang.srt.mem_cache.memory_pool.MambaPool.__init__", _hook_mamba_pool_init),
         (
@@ -1311,10 +1868,6 @@ def register_gaudi_speculative_hooks() -> None:
         ),
         (
             "sglang.kernels.ops.speculative.cache_locs.assign_extend_cache_locs_func",
-            _hook_assign_extend_cache_locs_func,
-        ),
-        (
-            "sglang.srt.speculative.ngram_worker.assign_extend_cache_locs_func",
             _hook_assign_extend_cache_locs_func,
         ),
         (
@@ -1331,10 +1884,6 @@ def register_gaudi_speculative_hooks() -> None:
         ),
         (
             "sglang.srt.speculative.spec_utils.move_accept_tokens_to_target_kvcache",
-            _hook_move_accept_tokens_to_target_kvcache,
-        ),
-        (
-            "sglang.srt.speculative.ngram_worker.move_accept_tokens_to_target_kvcache",
             _hook_move_accept_tokens_to_target_kvcache,
         ),
         (

@@ -14,7 +14,10 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: "3.12"
-      - name: Install pytest
-        run: pip install pytest
+      - name: Install host test dependencies (pytest + numpy + CPU PyTorch)
+        run: |
+          pip install --upgrade pip
+          pip install pytest numpy
+          pip install --index-url https://download.pytorch.org/whl/cpu torch
       - name: Run architecture boundary & host unit tests
         run: pytest -v tests/

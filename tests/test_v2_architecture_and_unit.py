@@ -1,20 +1,44 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Host-side architectural boundary & unit tests for `sglang-gaudirt` v2.0."""
+"""Host-side architectural boundary & unit tests for `sglang-gaudirt` v2.0.
+
+Dependency tiers:
+  1. Pure-stdlib boundary & AST syntax guards (always run, zero torch/sglang needed).
+  2. Pure-PyTorch speculative & helper math tests (run whenever `torch` + `numpy` are installed).
+  3. SGLang OOT contract tests (run whenever upstream `sglang` with `SRTPlatform` +
+     `HookRegistry` is installed; cleanly skipped in minimal host CI without SGLang).
+"""
 
 from __future__ import annotations
 
+import ast
+import importlib
 import pathlib
 import re
 from types import SimpleNamespace
 
 import pytest
-import torch
 
 PKG_ROOT = pathlib.Path(__file__).resolve().parents[1] / "sglang_gaudirt"
 
 
+def _require_torch():
+    return pytest.importorskip("torch", reason="requires PyTorch")
+
+
+def _require_sglang_oot():
+    _require_torch()
+    try:
+        importlib.import_module("sglang.srt.platforms.interface")
+        importlib.import_module("sglang.srt.plugins.hook_registry")
+        importlib.import_module("sglang.srt.model_executor.forward_batch_info")
+    except Exception as exc:
+        pytest.skip(
+            f"requires a compatible SGLang runtime environment with OOT SRTPlatform ({exc})"
+        )
+
+
 def test_zero_legacy_debt_boundaries() -> None:
-    """Enforce zero Synapse, HCL, Dynamo/FX, direct `gaudirt` bridge, or model-name hacks."""
+    """Enforce zero Synapse, HCL, Dynamo/FX, direct `gaudirt`, `sys.modules` or `sgl_kernel` hacks."""
     forbidden_patterns = [
         r"\bimport\s+gaudirt\b",
         r"\bfrom\s+gaudirt\b",
@@ -25,18 +49,99 @@ def test_zero_legacy_debt_boundaries() -> None:
         r"\bmsgspec\b",
         r"\bdeepseek_v4\b",
         r"\bDeepseekV4\b",
+        r"\bsys\.modules\b",
+        r"\bimport\s+sgl_kernel\b",
+        r"\bfrom\s+sgl_kernel\b",
     ]
     py_files = sorted(PKG_ROOT.glob("*.py"))
     assert len(py_files) >= 8, f"Expected v2.0 package modules, got {py_files}"
     for path in py_files:
         text = path.read_text(encoding="utf-8")
+        # Syntax validity check across every plugin module (zero runtime deps).
+        ast.parse(text, filename=str(path))
         for pat in forbidden_patterns:
             assert not re.search(pat, text), (
                 f"Forbidden legacy pattern {pat!r} found in {path.name}"
             )
 
 
+def test_speculative_pure_pytorch_kernels() -> None:
+    """Verify pure-PyTorch speculative tree/sampling kernels with zero `sgl_kernel` or `sglang`."""
+    torch = _require_torch()
+    pytest.importorskip("numpy")
+    from sglang_gaudirt.speculative import (
+        gaudi_reconstruct_indices_from_tree_mask,
+        gaudi_speculative_sampling,
+        gaudi_top_k_renorm_prob,
+        gaudi_top_p_renorm_prob,
+        gaudi_verify_tree_greedy,
+    )
+
+    # 1. Tree reconstruction for a linear chain of length K=4
+    bs, k = 2, 4
+    tril = torch.tril(torch.ones((k, k), dtype=torch.bool)).unsqueeze(0).expand(bs, k, k).reshape(-1)
+    seq_lens = torch.tensor([10, 20], dtype=torch.int64)
+    positions = torch.empty((bs * k,), dtype=torch.int64)
+    r_idx = torch.empty((bs, k), dtype=torch.int64)
+    r_nxt = torch.empty((bs, k), dtype=torch.int64)
+    r_sib = torch.empty((bs, k), dtype=torch.int64)
+    gaudi_reconstruct_indices_from_tree_mask(
+        tril, seq_lens, positions, r_idx, r_nxt, r_sib, bs, k
+    )
+    assert positions.tolist() == [10, 11, 12, 13, 20, 21, 22, 23]
+    assert r_nxt[0].tolist() == [1, 2, 3, -1]
+    assert r_sib[0].tolist() == [-1, -1, -1, -1]
+
+    # 2. Exact greedy tree verify: req 0 matches 2 drafts, req 1 matches 0 drafts
+    candidates = torch.tensor([[5, 6, 7, 8], [1, 2, 3, 4]], dtype=torch.int64)
+    target_pred = torch.tensor([[6, 7, 99, 0], [42, 0, 0, 0]], dtype=torch.int64)
+    predicts = torch.zeros((bs * k,), dtype=torch.int32)
+    acc_idx = torch.full((bs, k), -1, dtype=torch.int32)
+    acc_num = torch.zeros((bs,), dtype=torch.int32)
+    gaudi_verify_tree_greedy(
+        predicts, acc_idx, acc_num, candidates, r_idx, r_nxt, r_sib, target_pred, topk=1
+    )
+    assert acc_num.tolist() == [2, 0]
+    assert acc_idx[0, :3].tolist() == [0, 1, 2]
+    assert predicts[acc_idx[0, :3]].tolist() == [6, 7, 99]
+    assert acc_idx[1, :1].tolist() == [4]
+    assert predicts[4].item() == 42
+
+    # 3. Top-k / top-p renorm + deterministic target-only stochastic verify
+    probs = torch.tensor([[0.5, 0.3, 0.15, 0.05]], dtype=torch.float32)
+    pk = gaudi_top_k_renorm_prob(probs, torch.tensor([2]))
+    assert torch.allclose(pk, torch.tensor([[0.625, 0.375, 0.0, 0.0]]), atol=1e-5)
+    pp = gaudi_top_p_renorm_prob(probs, torch.tensor([0.75]))
+    assert torch.allclose(pp, torch.tensor([[0.625, 0.375, 0.0, 0.0]]), atol=1e-5)
+
+    tp = torch.zeros((1, 4, 4), dtype=torch.float32)
+    tp[0, 0, 1] = 1.0  # accepts cand[0,1]=1
+    tp[0, 1, 2] = 1.0  # accepts cand[0,2]=2
+    tp[0, 2, 3] = 1.0  # rejects cand[0,3]=0 -> final samples 3
+    dp = torch.zeros_like(tp)
+    s_pred = torch.zeros((4,), dtype=torch.int32)
+    s_acc = torch.full((1, 4), -1, dtype=torch.int32)
+    s_num = torch.zeros((1,), dtype=torch.int32)
+    gaudi_speculative_sampling(
+        predicts=s_pred,
+        accept_index=s_acc,
+        accept_token_num=s_num,
+        candidates=torch.tensor([[0, 1, 2, 0]], dtype=torch.int64),
+        retrive_index=r_idx[:1],
+        retrive_next_token=r_nxt[:1],
+        retrive_next_sibling=r_sib[:1],
+        uniform_samples=torch.full((1, 4), 0.5, dtype=torch.float32),
+        uniform_samples_for_final_sampling=torch.tensor([0.5], dtype=torch.float32),
+        target_probs=tp,
+        draft_probs=dp,
+        use_rejection_sampling=False,
+    )
+    assert s_num.tolist() == [2]
+    assert s_pred[s_acc[0, :3]].tolist() == [1, 2, 3]
+
+
 def test_kv_bucket_len_alignment_and_clamping() -> None:
+    _require_sglang_oot()
     from sglang_gaudirt.attention import _bucket_kv_len
 
     assert _bucket_kv_len(1, 16, 4096) == 64
@@ -49,6 +154,8 @@ def test_kv_bucket_len_alignment_and_clamping() -> None:
 
 
 def test_paged_allocator_extend_and_decode_exact_on_cpu() -> None:
+    _require_sglang_oot()
+    torch = _require_torch()
     from sglang_gaudirt.kv_pool import GaudiPagedTokenToKVPoolAllocator
 
     class _DummyKV:
@@ -107,6 +214,8 @@ def test_paged_allocator_extend_and_decode_exact_on_cpu() -> None:
 
 
 def test_gdn_qkvzba_split_hooks_math() -> None:
+    _require_sglang_oot()
+    torch = _require_torch()
     from sglang_gaudirt.plugins import (
         _hook_fused_qkvzba_split_contiguous,
         _hook_fused_qkvzba_split_interleaved,
@@ -123,7 +232,6 @@ def test_gdn_qkvzba_split_hooks_math() -> None:
     # Contiguous format (Qwen3.5): [all_q | all_k | all_v | all_z], [all_b | all_a]
     mixed_qkvz_c = torch.cat([q, k, v, z], dim=-1)
     mixed_ba_c = torch.cat([b, a], dim=-1)
-    # Invoke the inner logic by checking a mock gaudi device check via direct math path:
     # Verify non-gaudi passes through to original_fn unchanged.
     called = []
     _hook_fused_qkvzba_split_contiguous(
@@ -157,6 +265,7 @@ def test_gdn_qkvzba_split_hooks_math() -> None:
 
 
 def test_platform_contract_metadata() -> None:
+    _require_sglang_oot()
     from sglang.srt.platforms.interface import PlatformEnum
     from sglang_gaudirt.graph_runner import GaudiGraphRunner
     from sglang_gaudirt.kv_pool import (
@@ -182,17 +291,13 @@ def test_platform_contract_metadata() -> None:
 
 
 def test_graph_runner_bucket_admission() -> None:
+    _require_sglang_oot()
+    torch = _require_torch()
     from sglang_gaudirt.graph_runner import GaudiGraphRunner
 
-    # Build a minimal stub runner bypassing __init__ capture to unit-test can_run_graph gate.
     runner = object.__new__(GaudiGraphRunner)
     runner.attn_backend = SimpleNamespace(graph_kv_bucket_len=1024)
 
-    # Monkeypatch super().can_run_graph via subclass probe:
-    class _ProbeRunner(GaudiGraphRunner):
-        pass
-
-    # Verify directly that seq_lens > bucket returns False while seq_lens <= bucket passes.
     fb_ok = SimpleNamespace(seq_lens_cpu=torch.tensor([128, 1024], dtype=torch.int64))
     fb_big = SimpleNamespace(seq_lens_cpu=torch.tensor([128, 1025], dtype=torch.int64))
 
