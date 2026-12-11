@@ -21,6 +21,18 @@ _HOOKS_REGISTERED = False
 _SGLANG_DIST_PRIV1_LIB = None
 
 
+def _is_2d_row_strided(t: torch.Tensor) -> bool:
+    if t.is_contiguous():
+        return True
+    if t.dim() == 2:
+        rows, cols = int(t.shape[0]), int(t.shape[1])
+        return (cols <= 1 or t.stride(1) == 1) and (rows <= 1 or t.stride(0) >= cols)
+    if t.dim() == 3 and int(t.shape[1]) == 1:
+        rows, cols = int(t.shape[0]), int(t.shape[2])
+        return (cols <= 1 or t.stride(2) == 1) and (rows <= 1 or t.stride(0) >= cols)
+    return False
+
+
 def _register_sglang_dist_privateuse1_ops() -> None:
     """Bind PrivateUse1 kernels for SGLang's distributed custom ops.
 
@@ -196,10 +208,17 @@ def _hook_fused_sigmoid_mul(
     if attn_output.device.type != "gaudi":
         return original_fn(attn_output, gate, inplace=inplace)
 
-    gate_c = gate.reshape(attn_output.shape).contiguous()
-    x_c = attn_output if attn_output.is_contiguous() else attn_output.contiguous()
-    out = x_c if inplace else torch.empty_like(x_c)
-    torch.ops.gaudi.gated_mul_add_out(x_c, gate_c, out, None, True, False)
+    x_in = attn_output if _is_2d_row_strided(attn_output) else attn_output.contiguous()
+    if gate.shape == x_in.shape and _is_2d_row_strided(gate):
+        gate_in = gate
+    else:
+        gate_r = gate.reshape(x_in.shape)
+        gate_in = gate_r if _is_2d_row_strided(gate_r) else gate_r.contiguous()
+    if inplace and x_in.is_contiguous():
+        out = x_in
+    else:
+        out = torch.empty(x_in.shape, dtype=x_in.dtype, device=x_in.device)
+    torch.ops.gaudi.gated_mul_add_out(x_in, gate_in, out, None, True, False)
     if inplace and out.data_ptr() != attn_output.data_ptr():
         attn_output.copy_(out)
         return attn_output
@@ -220,17 +239,18 @@ def _hook_fused_qkvzba_split_contiguous(
             mixed_qkvz, mixed_ba, num_heads_qk, num_heads_v, head_qk, head_v
         )
     # Contiguous layout (Qwen3.5): mixed_qkvz = [all_q | all_k | all_v | all_z],
-    # mixed_ba = [all_b | all_a]. Pure view/split + contiguous (zero Triton!).
+    # mixed_ba = [all_b | all_a]. Pure zero-copy strided views consumed natively by
+    # GaudiRT TPC TensorDesc strides (zero EDMA copies on mixed_qkv, b, a).
     T = int(mixed_qkvz.shape[0])
     qkv_dim = num_heads_qk * head_qk * 2 + num_heads_v * head_v
     z_dim = num_heads_v * head_v
     mixed_qkv, z_flat = torch.split(mixed_qkvz, [qkv_dim, z_dim], dim=-1)
     b, a = torch.split(mixed_ba, [num_heads_v, num_heads_v], dim=-1)
     return (
-        mixed_qkv.contiguous(),
-        z_flat.contiguous().view(T, num_heads_v, head_v),
-        b.contiguous(),
-        a.contiguous(),
+        mixed_qkv,
+        z_flat.view(T, num_heads_v, head_v),
+        b,
+        a,
     )
 
 
@@ -272,22 +292,22 @@ def _gaudi_rms_norm_gated(
     norm_before_gate: bool,
 ) -> torch.Tensor:
     orig_shape = x.shape
-    x_c = x.contiguous()
-    w_c = weight.contiguous()
+    x_in = x if _is_2d_row_strided(x) else x.contiguous()
+    w_c = weight if weight.is_contiguous() else weight.contiguous()
     if z is None:
-        out = torch.empty_like(x_c)
-        if w_c.dtype != x_c.dtype:
-            w_c = w_c.to(x_c.dtype)
-        torch.ops.gaudi.rms_norm_out(x_c, w_c, out, float(eps), 0.0)
+        out = torch.empty(x_in.shape, dtype=x_in.dtype, device=x_in.device)
+        if w_c.dtype != x_in.dtype:
+            w_c = w_c.to(x_in.dtype)
+        torch.ops.gaudi.rms_norm_out(x_in, w_c, out, float(eps), 0.0)
         return out.view(orig_shape)
 
-    z_c = z.contiguous()
-    if z_c.dtype != x_c.dtype:
-        z_c = z_c.to(x_c.dtype)
-    out = torch.empty_like(x_c)
+    z_in = z if _is_2d_row_strided(z) else z.contiguous()
+    if z_in.dtype != x_in.dtype:
+        z_in = z_in.to(x_in.dtype)
+    out = torch.empty(x_in.shape, dtype=x_in.dtype, device=x_in.device)
     sigmoid_gate = activation == "sigmoid"
     torch.ops.gaudi.rms_norm_gated_out(
-        x_c, z_c, w_c, out, float(eps), sigmoid_gate, bool(norm_before_gate)
+        x_in, z_in, w_c, out, float(eps), sigmoid_gate, bool(norm_before_gate)
     )
     return out.view(orig_shape)
 

@@ -53,6 +53,11 @@ class GaudiSRTPlatform(SRTPlatform):
     def is_available(self) -> bool:
         return hasattr(torch, "gaudi") and bool(torch.gaudi.is_available())
 
+    def get_device(self, device_id: Optional[int] = None) -> str:
+        if device_id is None:
+            return "gaudi"
+        return f"gaudi:{device_id}"
+
     def get_device_count(self) -> int:
         return int(torch.gaudi.device_count())
 

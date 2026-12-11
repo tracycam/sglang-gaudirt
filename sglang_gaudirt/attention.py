@@ -149,8 +149,9 @@ class GaudiAttnBackend(AttentionBackend):
         seq_i32 = self._cg_seq_lens_i32[:bs]
         bt = self._cg_block_table[:bs]
 
-        req_i32.copy_(forward_batch.req_pool_indices[:bs].to(torch.int32))
-        seq_i32.copy_(forward_batch.seq_lens[:bs].to(torch.int32))
+        # Direct int64 -> int32 zero-allocation 2D-EDMA narrowing inside gaudi::_copy_from.
+        req_i32.copy_(forward_batch.req_pool_indices[:bs])
+        seq_i32.copy_(forward_batch.seq_lens[:bs])
 
         out_loc = getattr(forward_batch, "out_cache_loc", None)
         out_loc_i32 = None
@@ -165,7 +166,7 @@ class GaudiAttnBackend(AttentionBackend):
             if not in_capture and valid_tok > 0:
                 if valid_tok < bs:
                     out_loc_i32.fill_(-1)
-                out_loc_i32[:valid_tok].copy_(out_loc[:valid_tok].to(torch.int32))
+                out_loc_i32[:valid_tok].copy_(out_loc[:valid_tok])
             else:
                 out_loc_i32.fill_(-1)
 

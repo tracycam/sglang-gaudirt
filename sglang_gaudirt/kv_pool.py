@@ -100,19 +100,33 @@ class GaudiMHATokenToKVPool(MHATokenToKVPool):
         k_buf = self.k_buffer[local_idx]
         v_buf = self.v_buffer[local_idx]
 
-        # Normalize K/V to contiguous [T, H_kv, D] BF16.
+        # Normalize K/V to [T, H_kv, D] BF16 (preserve zero-copy 3D token-strided views).
         if cache_k.dim() == 2:
-            cache_k = cache_k.view(-1, self.head_num, self.head_dim)
+            if cache_k.is_contiguous() or int(cache_k.shape[1]) <= 1 or cache_k.stride(1) == 1:
+                cache_k = cache_k.view(-1, self.head_num, self.head_dim)
+            else:
+                cache_k = cache_k.contiguous().view(-1, self.head_num, self.head_dim)
         if cache_v.dim() == 2:
-            cache_v = cache_v.view(-1, self.head_num, self.v_head_dim)
+            if cache_v.is_contiguous() or int(cache_v.shape[1]) <= 1 or cache_v.stride(1) == 1:
+                cache_v = cache_v.view(-1, self.head_num, self.v_head_dim)
+            else:
+                cache_v = cache_v.contiguous().view(-1, self.head_num, self.v_head_dim)
         if cache_k.dtype != k_buf.dtype:
             cache_k = cache_k.to(k_buf.dtype)
         if cache_v.dtype != v_buf.dtype:
             cache_v = cache_v.to(v_buf.dtype)
-        if not cache_k.is_contiguous():
-            cache_k = cache_k.contiguous()
-        if not cache_v.is_contiguous():
-            cache_v = cache_v.contiguous()
+
+        def _ensure_3d_tok_strided(t: torch.Tensor) -> torch.Tensor:
+            if t.is_contiguous():
+                return t
+            if t.dim() == 3:
+                T, H, D = int(t.shape[0]), int(t.shape[1]), int(t.shape[2])
+                if (D <= 1 or t.stride(2) == 1) and (H <= 1 or t.stride(1) == D) and (T <= 1 or t.stride(0) >= H * D):
+                    return t
+            return t.contiguous()
+
+        cache_k = _ensure_3d_tok_strided(cache_k)
+        cache_v = _ensure_3d_tok_strided(cache_v)
 
         slots_i32 = loc if loc.dtype == torch.int32 else loc.to(torch.int32)
         if not slots_i32.is_contiguous():
@@ -250,11 +264,13 @@ class GaudiPagedTokenToKVPoolAllocator(PagedTokenToKVPoolAllocator):
         if bs == 0:
             return torch.empty((0,), dtype=torch.int64, device=self.device)
 
+        # Common fast path (63/64 decode steps at page_size=64): zero new pages needed.
+        if num_new_pages == 0:
+            return last_loc + 1
+
         # Fully vectorized on-device decode slot assignment (zero host sync, zero Triton):
         # A request needs a new page iff (seq_len - 1) % page_size == 0.
         need_new_mask = ((seq_lens - 1) % page_size) == 0
-        if num_new_pages == 0:
-            return last_loc + 1
 
         new_page_pos = torch.cumsum(need_new_mask.to(torch.int32), dim=0) - 1
         safe_pos = new_page_pos.clamp(min=0)

@@ -84,13 +84,20 @@ def test_paged_allocator_extend_and_decode_exact_on_cpu() -> None:
     assert dec_out is not None and dec_out.tolist() == [36, 64]
     assert len(alloc.free_pages) == 6  # pages 5..10 remain
 
-    # Extend continuation on partial page: req 0 goes 21->35 (11 slots in page 2 + 3 slots in page 5).
-    pre2 = torch.tensor([21], dtype=torch.int64)
+    # Pure in-page decode fast path (num_new_pages == 0): req 0 goes 21->22, req 1 goes 17->18.
+    dec_seq2 = torch.tensor([22, 18], dtype=torch.int64)
+    dec_last2 = torch.tensor([36, 64], dtype=torch.int64)
+    dec_out2 = alloc.alloc_decode(dec_seq2, dec_seq2, dec_last2)
+    assert dec_out2 is not None and dec_out2.tolist() == [37, 65]
+    assert len(alloc.free_pages) == 6
+
+    # Extend continuation on partial page: req 0 goes 22->35 (10 slots in page 2 + 3 slots in page 5).
+    pre2 = torch.tensor([22], dtype=torch.int64)
     seq2 = torch.tensor([35], dtype=torch.int64)
-    last2 = torch.tensor([36], dtype=torch.int64)
-    out2 = alloc.alloc_extend(pre2, pre2, seq2, seq2, last2, extend_num_tokens=14)
+    last2 = torch.tensor([37], dtype=torch.int64)
+    out2 = alloc.alloc_extend(pre2, pre2, seq2, seq2, last2, extend_num_tokens=13)
     assert out2 is not None
-    assert out2.tolist() == list(range(37, 48)) + [80, 81, 82]
+    assert out2.tolist() == list(range(38, 48)) + [80, 81, 82]
     assert len(alloc.free_pages) == 5
 
     # OOM check: requesting more pages than free returns None cleanly.
@@ -162,6 +169,8 @@ def test_platform_contract_metadata() -> None:
     assert plat._enum == PlatformEnum.OOT
     assert plat.device_type == "gaudi"
     assert plat.device_name == "gaudi"
+    assert plat.get_device() == "gaudi"
+    assert plat.get_device(2) == "gaudi:2"
     assert plat.get_dispatch_key_name() == "gaudi"
     assert plat.get_torch_distributed_backend_str() == "gaudi"
     assert plat.get_default_attention_backend() == "gaudi"

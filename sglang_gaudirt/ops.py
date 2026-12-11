@@ -16,6 +16,39 @@ logger = logging.getLogger(__name__)
 _OPS_REGISTERED = False
 
 
+def _is_2d_row_strided(t: torch.Tensor) -> bool:
+    if t.is_contiguous():
+        return True
+    if t.dim() == 2:
+        rows, cols = int(t.shape[0]), int(t.shape[1])
+        return (cols <= 1 or t.stride(1) == 1) and (rows <= 1 or t.stride(0) >= cols)
+    if t.dim() == 3 and int(t.shape[1]) == 1:
+        rows, cols = int(t.shape[0]), int(t.shape[2])
+        return (cols <= 1 or t.stride(2) == 1) and (rows <= 1 or t.stride(0) >= cols)
+    return False
+
+
+def _as_3d_tok_strided(t: torch.Tensor, num_tokens: int, head_size: int) -> torch.Tensor:
+    if t.dim() == 3 and int(t.shape[0]) == num_tokens and int(t.shape[2]) == head_size:
+        t3 = t
+    elif t.dim() == 2 and int(t.shape[0]) == num_tokens and (
+        t.is_contiguous() or (int(t.shape[1]) <= 1 or t.stride(1) == 1)
+    ):
+        t3 = t.view(num_tokens, -1, head_size)
+    else:
+        return t.contiguous().view(num_tokens, -1, head_size)
+    if t3.is_contiguous():
+        return t3
+    H = int(t3.shape[1])
+    if (
+        (head_size <= 1 or t3.stride(2) == 1)
+        and (H <= 1 or t3.stride(1) == head_size)
+        and (num_tokens <= 1 or t3.stride(0) >= H * head_size)
+    ):
+        return t3
+    return t3.contiguous()
+
+
 def _rms_norm_gaudi(
     self,
     x: torch.Tensor,
@@ -39,27 +72,29 @@ def _rms_norm_gaudi(
     ):
         return self.forward_native(x, residual, post_residual_addition)
 
-    if not x.is_contiguous():
-        x = x.contiguous()
     w = self.weight.data
     if not w.is_contiguous():
         w = w.contiguous()
 
     if residual is not None:
+        if not x.is_contiguous():
+            x = x.contiguous()
         if post_residual_addition is not None:
             residual = residual + post_residual_addition
         if residual.dtype != torch.bfloat16:
             return self.forward_native(x, residual, None)
         if not residual.is_contiguous():
             residual = residual.contiguous()
-        res_out = torch.empty_like(x)
-        norm_out = torch.empty_like(x)
+        res_out = torch.empty(x.shape, dtype=x.dtype, device=x.device)
+        norm_out = torch.empty(x.shape, dtype=x.dtype, device=x.device)
         torch.ops.gaudi.fused_add_rms_norm_out(
             x, residual, w, res_out, norm_out, float(self.variance_epsilon), 0.0
         )
         return norm_out, res_out
 
-    out = torch.empty_like(x)
+    if not _is_2d_row_strided(x):
+        x = x.contiguous()
+    out = torch.empty(x.shape, dtype=x.dtype, device=x.device)
     torch.ops.gaudi.rms_norm_out(x, w, out, float(self.variance_epsilon), 0.0)
     return out
 
@@ -80,28 +115,30 @@ def _gemma_rms_norm_gaudi(
     if x.dtype != torch.bfloat16 or self.weight.dtype != torch.bfloat16:
         return self.forward_native(x, residual, post_residual_addition)
 
-    if not x.is_contiguous():
-        x = x.contiguous()
     w = self.weight.data
     if not w.is_contiguous():
         w = w.contiguous()
 
     # GaudiRT natively fuses (1.0 + weight) via weight_offset=1.0 in the VLIW kernel.
     if residual is not None:
+        if not x.is_contiguous():
+            x = x.contiguous()
         if post_residual_addition is not None:
             residual = residual + post_residual_addition
         if residual.dtype != torch.bfloat16:
             return self.forward_native(x, residual, None)
         if not residual.is_contiguous():
             residual = residual.contiguous()
-        res_out = torch.empty_like(x)
-        norm_out = torch.empty_like(x)
+        res_out = torch.empty(x.shape, dtype=x.dtype, device=x.device)
+        norm_out = torch.empty(x.shape, dtype=x.dtype, device=x.device)
         torch.ops.gaudi.fused_add_rms_norm_out(
             x, residual, w, res_out, norm_out, float(self.variance_epsilon), 1.0
         )
         return norm_out, res_out
 
-    out = torch.empty_like(x)
+    if not _is_2d_row_strided(x):
+        x = x.contiguous()
+    out = torch.empty(x.shape, dtype=x.dtype, device=x.device)
     torch.ops.gaudi.rms_norm_out(x, w, out, float(self.variance_epsilon), 1.0)
     return out
 
@@ -173,16 +210,16 @@ def _rotary_embedding_gaudi(
         return query, key
 
     head_size = int(self.head_size)
-    q_3d = query.contiguous().view(num_tokens, -1, head_size)
-    k_3d = key.contiguous().view(num_tokens, -1, head_size)
+    q_3d = _as_3d_tok_strided(query, num_tokens, head_size)
+    k_3d = _as_3d_tok_strided(key, num_tokens, head_size)
     pos_i32 = (
         eff_pos.contiguous()
         if eff_pos.dtype == torch.int32
         else eff_pos.to(torch.int32).contiguous()
     )
 
-    q_out = torch.empty_like(q_3d)
-    k_out = torch.empty_like(k_3d)
+    q_out = torch.empty(q_3d.shape, dtype=q_3d.dtype, device=q_3d.device)
+    k_out = torch.empty(k_3d.shape, dtype=k_3d.dtype, device=k_3d.device)
     torch.ops.gaudi.rotary_pos_out(
         q_3d, k_3d, pos_i32, cos_sin, q_out, k_out, bool(self.is_neox_style)
     )

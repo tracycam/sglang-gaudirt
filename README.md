@@ -22,30 +22,28 @@ Out-of-tree **GaudiRT v2.0** hardware platform plugin for upstream **SGLang 1.0+
 
 ## Verified Silicon Results (Intel Gaudi2 HL-225, Upstream SGLang 1.0+)
 
-Measured end-to-end via unmodified `python3 -m sglang.launch_server` on a 64-layer 27B BF16 hybrid linear/full-attention VLM (`Qwen3_5ForConditionalGeneration`, 48 GDN linear-attention + 16 full-attention layers + 27-layer ViT, `--page-size 64`, `--cuda-graph-bs-decode 1 2 4 8`, Overlap Scheduler enabled, single-graph `torch.gaudi.graph` decode capture across all 64 layers including native RDMA `all_reduce`):
+Measured end-to-end via unmodified `python3 -m sglang.launch_server` (zero `--device gaudi` flag, native **`262,144`** context length via pure-VLIW `sin`/`cos` RoPE, automatic local PCIe NUMA CPU affinity in `torch.gaudi.set_device()`, native hardware-strided TPC input views with zero `.contiguous()` copies on the hot path, `--page-size 64`, `--cuda-graph-bs-decode 1 2 4 8`, Overlap Scheduler enabled) on a 64-layer 27B BF16 hybrid linear/full-attention VLM (`Qwen3_5ForConditionalGeneration`, 48 GDN linear-attention + 16 full-attention layers + 27-layer ViT):
 
-| Config | Weights / Card | Weight Load | Single-Graph Capture (`bs=[1,2,4,8]`) | B=1 Greedy (128 tok) | Concurrent B=8 (512 tok) |
+| Config | Weights / Card | Weight Load | Single-Graph Capture (`bs=[1,2,4,8]`) | B=1 Greedy (128 tok, HTTP / Server Decode) | Concurrent B=8 (512 tok, HTTP / Server Decode) |
 |---|---:|---:|---:|---:|---:|
-| **TP=1** (1× Gaudi2) | `51.01 GB` | `59.3 s` | `3.35 s` (`0.36 GB`) | `23.92 tok/s` (`41.81 ms/tok`) | `127.46 tok/s` (`62.77 ms/step`) |
-| **TP=2** (2× Gaudi2) | `25.60 GB` | `30.4 s` | `4.32 s` (`0.23 GB`) | `26.97 tok/s` (`37.08 ms/tok`) | `138.85 tok/s` (`57.62 ms/step`) |
-| **TP=4** (4× Gaudi2) | `12.97 GB` | `14.7 s` | `3.36 s` (`0.16 GB`) | `27.37 tok/s` (`36.53 ms/tok`) | `297.51 tok/s` (`26.89 ms/step`) |
+| **TP=1** (1× Gaudi2) | `51.01 GB` | `47.2 s` | `2.05 s` (`0.34 GB`) | `27.27 tok/s` (`36.67 ms/tok`) / `30.33 tok/s` | `171.25 tok/s` (`46.71 ms/step`) / `196.63 tok/s` |
+| **TP=2** (2× Gaudi2) | `25.60 GB` | `25.0 s` | `2.22 s` (`0.22 GB`) | `49.44 tok/s` (`20.23 ms/tok`) / `50.99 tok/s` | `265.10 tok/s` (`29.71 ms/step`) / `255.42 tok/s` |
+| **TP=4** (4× Gaudi2) | `12.97 GB` | `12.8 s` | `2.17 s` (`0.15 GB`) | **`58.01 tok/s` (`17.24 ms/tok`)** / **`61.72 tok/s`** | **`322.84 tok/s` (`24.78 ms/step`)** / **`370.98 tok/s`** |
 
-All configurations passed multimodal warmup, greedy and stochastic `/generate`, 8-way concurrent arithmetic verification with zero cross-request leakage, and OpenAI-compatible `/v1/chat/completions`.
+All configurations passed native 262K-context boot, warmed-up greedy `/generate`, 8-way concurrent arithmetic verification (`8/8` exact, zero cross-request leakage), and OpenAI-compatible `/v1/chat/completions`.
 
 ## Quick Start
 
 ```bash
-# Single-card serving (attention & sampler backends default to `gaudi` automatically)
+# Single-card serving (platform, attention, sampler, and local PCIe NUMA affinity auto-configure)
 python3 -m sglang.launch_server \
     --model-path <hf-model-or-local-path> \
-    --device gaudi \
     --page-size 64 \
     --port 30000
 
 # Tensor-parallel serving (TP=2 / TP=4 / TP=8)
 python3 -m sglang.launch_server \
     --model-path <hf-model-or-local-path> \
-    --device gaudi \
     --page-size 64 \
     --tp 4 \
     --port 30000

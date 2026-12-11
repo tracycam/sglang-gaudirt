@@ -22,6 +22,15 @@ logger = logging.getLogger(__name__)
 _PAD_SLOT_ID = -1
 
 
+def _is_2d_row_strided(t: torch.Tensor) -> bool:
+    if t.is_contiguous():
+        return True
+    if t.dim() != 2:
+        return False
+    rows, cols = int(t.shape[0]), int(t.shape[1])
+    return (cols <= 1 or t.stride(1) == 1) and (rows <= 1 or t.stride(0) >= cols)
+
+
 @dataclass
 class _GDNForwardMetadata:
     batch_size: int
@@ -127,11 +136,15 @@ class GaudiGDNBackend(AttentionBackend):
             (max_bs,), dtype=torch.int64, device=self.device
         )
 
-    def _resolve_mamba_indices(self, req_pool_indices: torch.Tensor) -> torch.Tensor:
+    def _resolve_mamba_indices(
+        self, req_pool_indices: torch.Tensor, as_int32: bool = True
+    ) -> torch.Tensor:
         idx = self.req_to_token_pool.get_mamba_indices(req_pool_indices)
         if hasattr(self.req_to_token_pool, "translate_mamba_indices"):
             idx = self.req_to_token_pool.translate_mamba_indices(idx)
-        return idx.to(torch.int32).contiguous()
+        if as_int32 and idx.dtype != torch.int32:
+            idx = idx.to(torch.int32)
+        return idx if idx.is_contiguous() else idx.contiguous()
 
     def init_forward_metadata_out_graph(
         self,
@@ -145,16 +158,18 @@ class GaudiGDNBackend(AttentionBackend):
             else int(getattr(forward_batch, "num_padding", 0) or 0)
         )
         req_idx = forward_batch.req_pool_indices[:bs]
+        static_idx = self._cg_state_indices_list[bs - 1]
         if num_padding > 0:
             req_idx = req_idx.clone()
             req_idx[bs - num_padding :] = 0
-        mamba_idx = self._resolve_mamba_indices(req_idx)
-        if num_padding > 0:
+            mamba_idx = self._resolve_mamba_indices(req_idx, as_int32=True)
             mamba_idx = mamba_idx.clone()
             mamba_idx[bs - num_padding :] = _PAD_SLOT_ID
-
-        static_idx = self._cg_state_indices_list[bs - 1]
-        static_idx.copy_(mamba_idx)
+            static_idx.copy_(mamba_idx)
+        else:
+            # Direct int64 -> int32 zero-allocation 2D-EDMA narrowing into static_idx.
+            mamba_idx = self._resolve_mamba_indices(req_idx, as_int32=False)
+            static_idx.copy_(mamba_idx)
 
         track_indices = getattr(forward_batch, "mamba_track_indices", None)
         track_buf = None
@@ -264,8 +279,8 @@ class GaudiGDNBackend(AttentionBackend):
         bias = layer.bias.contiguous() if layer.bias is not None else None
         apply_silu = layer.activation in ("silu", "swish")
 
-        x_conv = mixed_qkv.contiguous()
-        conv_out = torch.empty_like(x_conv)
+        x_conv = mixed_qkv if _is_2d_row_strided(mixed_qkv) else mixed_qkv.contiguous()
+        conv_out = torch.empty(x_conv.shape, dtype=x_conv.dtype, device=x_conv.device)
         torch.ops.gaudi.causal_conv1d_update_out(
             x_conv,
             conv_w,
@@ -277,15 +292,18 @@ class GaudiGDNBackend(AttentionBackend):
             _PAD_SLOT_ID,
         )
 
+        # Zero-copy 3D token-strided views directly over `conv_out` (consumed natively by GaudiRT).
         q_flat, k_flat, v_flat = torch.split(
             conv_out, [layer.q_dim, layer.k_dim, layer.v_dim], dim=-1
         )
-        q = q_flat.contiguous().view(bs, layer.num_q_heads, layer.head_q_dim)
-        k = k_flat.contiguous().view(bs, layer.num_k_heads, layer.head_k_dim)
-        v = v_flat.contiguous().view(bs, layer.num_v_heads, layer.head_v_dim)
+        q = q_flat.view(bs, layer.num_q_heads, layer.head_q_dim)
+        k = k_flat.view(bs, layer.num_k_heads, layer.head_k_dim)
+        v = v_flat.view(bs, layer.num_v_heads, layer.head_v_dim)
 
-        a_c = a.contiguous().view(bs, layer.num_v_heads)
-        b_c = b.contiguous().view(bs, layer.num_v_heads)
+        a_2d = a if a.dim() == 2 else a.view(bs, layer.num_v_heads)
+        b_2d = b if b.dim() == 2 else b.view(bs, layer.num_v_heads)
+        a_c = a_2d if _is_2d_row_strided(a_2d) else a_2d.contiguous()
+        b_c = b_2d if _is_2d_row_strided(b_2d) else b_2d.contiguous()
         a_log_f32, dt_bias_f32 = self._get_gate_params(layer)
         log_decay = torch.empty(
             (bs, layer.num_v_heads), dtype=torch.float32, device=x_conv.device
@@ -345,8 +363,8 @@ class GaudiGDNBackend(AttentionBackend):
         bias = layer.bias.contiguous() if layer.bias is not None else None
         apply_silu = layer.activation in ("silu", "swish")
 
-        x_conv = mixed_qkv.contiguous()
-        conv_out = torch.empty_like(x_conv)
+        x_conv = mixed_qkv if _is_2d_row_strided(mixed_qkv) else mixed_qkv.contiguous()
+        conv_out = torch.empty(x_conv.shape, dtype=x_conv.dtype, device=x_conv.device)
         torch.ops.gaudi.causal_conv1d_prefill_out(
             x_conv,
             conv_w,
@@ -363,12 +381,14 @@ class GaudiGDNBackend(AttentionBackend):
         q_flat, k_flat, v_flat = torch.split(
             conv_out, [layer.q_dim, layer.k_dim, layer.v_dim], dim=-1
         )
-        q = q_flat.contiguous().view(seq_len, layer.num_q_heads, layer.head_q_dim)
-        k = k_flat.contiguous().view(seq_len, layer.num_k_heads, layer.head_k_dim)
-        v = v_flat.contiguous().view(seq_len, layer.num_v_heads, layer.head_v_dim)
+        q = q_flat.view(seq_len, layer.num_q_heads, layer.head_q_dim)
+        k = k_flat.view(seq_len, layer.num_k_heads, layer.head_k_dim)
+        v = v_flat.view(seq_len, layer.num_v_heads, layer.head_v_dim)
 
-        a_c = a.contiguous().view(seq_len, layer.num_v_heads)
-        b_c = b.contiguous().view(seq_len, layer.num_v_heads)
+        a_2d = a if a.dim() == 2 else a.view(seq_len, layer.num_v_heads)
+        b_2d = b if b.dim() == 2 else b.view(seq_len, layer.num_v_heads)
+        a_c = a_2d if _is_2d_row_strided(a_2d) else a_2d.contiguous()
+        b_c = b_2d if _is_2d_row_strided(b_2d) else b_2d.contiguous()
         a_log_f32, dt_bias_f32 = self._get_gate_params(layer)
         log_decay = torch.empty(
             (seq_len, layer.num_v_heads), dtype=torch.float32, device=x_conv.device
