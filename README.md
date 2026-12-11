@@ -17,8 +17,9 @@ Out-of-tree **GaudiRT v2.0** hardware platform plugin for upstream **SGLang 1.0+
 | `sglang_gaudirt/hybrid_attn.py` | `GaudiGDNBackend` & `GaudiHybridLinearAttnBackend` for hybrid linear-attention models (`causal_conv1d_*`, `delta_rule_prefill_wy_out`, `delta_rule_recurrent_out`) |
 | `sglang_gaudirt/ops.py` | Official `MultiPlatformOp` OOT forwards (`RMSNorm`, `GemmaRMSNorm`, `SiluAndMul`, `GeluAndMul`, `RotaryEmbedding`, `MRotaryEmbedding`, `UnquantizedFusedMoEMethod`) |
 | `sglang_gaudirt/sampler.py` | `GaudiSampler` registered via `register_sampler_backend("gaudi", ...)` |
-| `sglang_gaudirt/graph_runner.py` | `GaudiFullGraphBackend` & `GaudiGraphRunner(DecodeCudaGraphRunner)` |
-| `sglang_gaudirt/plugins.py` | Minimal audited `HookRegistry` entries for upstream SGLang non-OOT Triton call sites |
+| `sglang_gaudirt/graph_runner.py` | `GaudiFullGraphBackend` & `GaudiGraphRunner(DecodeCudaGraphRunner)` (decode, verify, draft & draft-extend) |
+| `sglang_gaudirt/speculative.py` | Native Gaudi speculative decoding (`GaudiNGRAMWorker`, `gaudi_eagle_sample`, EAGLE/NEXTN/STANDALONE, zero `sgl_kernel`) |
+| `sglang_gaudirt/plugins.py` | Minimal audited `HookRegistry` entries for upstream SGLang non-OOT Triton call sites & `MambaRadixCache` |
 
 ## Verified Silicon Results (Intel Gaudi2 HL-225, Upstream SGLang 1.0+)
 
@@ -32,10 +33,21 @@ Measured end-to-end via unmodified `python3 -m sglang.launch_server` (zero `--de
 
 All configurations passed native 262K-context boot, warmed-up greedy `/generate`, 8-way concurrent arithmetic verification (`8/8` exact, zero cross-request leakage), and OpenAI-compatible `/v1/chat/completions`.
 
+### FP8 Prefill Overlap, ViT, Speculative Decoding & `MambaRadixCache` (`ScarletKc-2.0` 27B FP8)
+
+Verified end-to-end via unmodified `python3 -m sglang.launch_server --quantization fp8` (stream-ordered `GaudiCachingAllocator`, non-blocking `ProcessGroupGaudi` collectives, `Stream::run_batched()` multi-op eager coalescing, and 2-slot SRAM ping-pong `fp8_linear`):
+
+| Capability | Config | Measured Result |
+|---|---|---|
+| **Long-Context Prefill + Needle** (`chunked-prefill=4096`) | `TP=4` (`4K / 16K / 32K`) | 4K: **`686.8 ms`** (`6,021 tok/s`) · 16K: **`2,603.8 ms`** (`6,316 tok/s`) · 32K: **`5,872.8 ms`** (`5,590 tok/s`) · `3/3` needles exact |
+| **Multimodal ViT** (`/v1/chat/completions`, real PNGs) | `TP=4` (`red_square`, `blue_circle`, `digits_74`, mixed `B=4`) | `331.7–368.3 ms` TTFT · mixed text+image `B=4` `280.4 ms` · `4/4` exact |
+| **NGRAM Speculative Decoding** (`GaudiNGRAMWorker`, zero `sgl_kernel`) | `TP=4`, `B=4` `code_copy` (`K=4 / K=8`) | `244.21` → **`520.30 tok/s` (`2.13×`)** / **`721.70 tok/s` (`2.96×`)** · greedy exact & stochastic pass |
+| **Hybrid `MambaRadixCache`** (`UnifiedRadixCache`, `page_size=64`) | `TP=2` (`4K / 16K` prefix + 256-tok decode track + `B=4`) | 4K: `901.7 → 149.2 ms` (**`6.0×`**) · 16K: `3,796.2 → 213.5 ms` (**`17.8×`**) · decode-tracked `cached=256/323` (`62.4 tok/s` graph decode) |
+
 ## Quick Start
 
 ```bash
-# Single-card serving (platform, attention, sampler, and local PCIe NUMA affinity auto-configure)
+# Single-card serving (platform, attention, sampler, MambaRadixCache, and NUMA affinity auto-configure)
 python3 -m sglang.launch_server \
     --model-path <hf-model-or-local-path> \
     --page-size 64 \
@@ -48,8 +60,6 @@ python3 -m sglang.launch_server \
     --tp 4 \
     --port 30000
 ```
-
-> **Note for hybrid linear-attention models**: Upstream SGLang's `extra_buffer` Mamba radix-cache validation currently hardcodes CUDA/MUSA/NPU/ROCm when `page_size > 1`; pass `--disable-radix-cache` for hybrid GDN/Mamba models to keep paged KV (`page_size=64`) and Overlap Scheduler enabled.
 
 ## License
 
