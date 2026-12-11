@@ -143,6 +143,34 @@ class GaudiSRTPlatform(SRTPlatform):
     def support_piecewise_cuda_graph(self) -> bool:
         return False
 
+    def supports_fp8(self) -> bool:
+        return True
+
+    def supports_compressed_w8a8_fp8(self, weight_quant, input_quant) -> Optional[bool]:
+        return True
+
+    def get_quantization_config(self, quantization: str):
+        if quantization in ("fp8", "w8a8_fp8"):
+            from sglang_gaudirt.quantization import GaudiFp8Config
+
+            return GaudiFp8Config
+        return None
+
+    def prepare_w8a8_fp8_weight(self, layer, strategy, scale_name: str) -> bool:
+        from sglang_gaudirt.quantization import prepare_w8a8_fp8_weight
+
+        return prepare_w8a8_fp8_weight(layer, strategy, scale_name)
+
+    def get_w8a8_fp8_linear(self):
+        from sglang_gaudirt.quantization import gaudi_w8a8_fp8_linear
+
+        return gaudi_w8a8_fp8_linear
+
+    def get_w8a8_block_fp8_linear(self):
+        from sglang_gaudirt.quantization import gaudi_w8a8_block_fp8_linear
+
+        return gaudi_w8a8_block_fp8_linear
+
     def get_graph_runner_cls(self) -> type:
         from sglang_gaudirt.graph_runner import GaudiGraphRunner
 

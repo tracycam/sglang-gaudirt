@@ -226,16 +226,137 @@ def _rotary_embedding_gaudi(
     return q_out.view(q_orig_shape), k_out.view(k_orig_shape)
 
 
+def _topk_gaudi(
+    self,
+    hidden_states: torch.Tensor,
+    router_logits: torch.Tensor,
+    *,
+    num_token_non_padded=None,
+    expert_location_dispatch_info=None,
+):
+    """Native 0-LUT VPU TopK router on Gaudi2 (`torch.ops.gaudi.moe_router_topk_out`)."""
+    from sglang.srt.layers.moe.topk import StandardTopKOutput
+
+    cfg = self.topk_config
+    scoring = str(cfg.scoring_func or "softmax").lower()
+    if (
+        cfg.use_grouped_topk
+        or cfg.custom_routing_function is not None
+        or cfg.num_fused_shared_experts > 0
+        or expert_location_dispatch_info is not None
+        or scoring not in ("softmax", "sigmoid")
+        or router_logits.dim() != 2
+        or router_logits.dtype not in (torch.float32, torch.bfloat16)
+    ):
+        return self.forward_native(
+            hidden_states,
+            router_logits,
+            num_token_non_padded=num_token_non_padded,
+            expert_location_dispatch_info=expert_location_dispatch_info,
+        )
+
+    T = int(router_logits.shape[0])
+    K = int(cfg.top_k)
+    dev = router_logits.device
+    logits_c = router_logits if router_logits.is_contiguous() else router_logits.contiguous()
+    cb = cfg.correction_bias
+    if cb is not None:
+        cb = cb if (cb.device == dev and cb.dtype == torch.float32 and cb.is_contiguous()) else cb.to(device=dev, dtype=torch.float32).contiguous()
+
+    routed_scale = float(cfg.routed_scaling_factor) if cfg.routed_scaling_factor is not None else 1.0
+    if cfg.apply_routed_scaling_factor_on_output:
+        routed_scale = 1.0
+
+    out_w = torch.empty((T, K), dtype=torch.float32, device=dev)
+    out_ids = torch.empty((T, K), dtype=torch.int32, device=dev)
+    torch.ops.gaudi.moe_router_topk_out(
+        logits_c, out_w, out_ids, K, cb, scoring, bool(cfg.renormalize), routed_scale
+    )
+    out = StandardTopKOutput(
+        topk_weights=out_w, topk_ids=out_ids, router_logits=router_logits
+    )
+    return self._apply_waterfill(out, T)
+
+
 def _unquantized_moe_gaudi(self, layer: torch.nn.Module, dispatch_output):
-    """BF16 FusedMoE execution on Gaudi2 using `torch.ops.gaudi.moe_block_out` or pure ATen."""
+    """Native BF16 FusedMoE execution on Gaudi2 via `torch.ops.gaudi.moe_routed_experts_out`."""
     from sglang.srt.layers.moe.token_dispatcher import StandardCombineInput
+    from sglang_gaudirt.quantization import map_sglang_moe_act
 
     x = dispatch_output.hidden_states
     topk_output = dispatch_output.topk_output
     topk_weights = topk_output.topk_weights
     topk_ids = topk_output.topk_ids
+    if x.numel() == 0:
+        return StandardCombineInput(hidden_states=torch.empty_like(x))
 
-    num_tokens, hidden_size = x.shape
+    cfg = getattr(layer, "moe_runner_config", None)
+    is_gated = bool(getattr(cfg, "is_gated", True)) if cfg is not None else True
+    with_bias = bool(getattr(layer, "with_bias", False))
+
+    # Fast native GaudiRT MoE path (zero Python loop, zero host sync, 100% Graph-capturable).
+    if is_gated and not with_bias and x.dtype == torch.bfloat16:
+        if not getattr(layer, "_gaudi_moe_transposed", False):
+            # Transpose weights ONCE in-place to GaudiRT canonical FCD-first layouts:
+            #   w13: [E, 2*I, H] -> [E, H, 2*I],  w2: [E, H, I] -> [E, I, H]
+            dev = layer.w13_weight.device
+            w13_t = layer.w13_weight.data.cpu().transpose(1, 2).contiguous().to(dev)
+            w2_t = layer.w2_weight.data.cpu().transpose(1, 2).contiguous().to(dev)
+            layer.w13_weight = torch.nn.Parameter(w13_t, requires_grad=False)
+            layer.w2_weight = torch.nn.Parameter(w2_t, requires_grad=False)
+            layer._gaudi_moe_transposed = True
+
+        x_in = x if x.is_contiguous() else x.contiguous()
+        ids_i32 = (
+            topk_ids
+            if (topk_ids.dtype == torch.int32 and topk_ids.is_contiguous())
+            else topk_ids.to(torch.int32).contiguous()
+        )
+        w_f32 = (
+            topk_weights
+            if (topk_weights.dtype == torch.float32 and topk_weights.is_contiguous())
+            else topk_weights.to(torch.float32).contiguous()
+        )
+        if cfg is not None and getattr(cfg, "apply_router_weight_on_input", False):
+            if int(ids_i32.shape[1]) != 1:
+                raise NotImplementedError(
+                    "apply_router_weight_on_input is only supported for top_k == 1"
+                )
+            x_in = (x_in * w_f32.to(x_in.dtype)).contiguous()
+            w_f32 = torch.ones_like(w_f32)
+
+        act_mode = map_sglang_moe_act(
+            getattr(cfg, "activation", "silu") if cfg is not None else "silu"
+        )
+        clamp_limit = float(
+            (getattr(cfg, "gemm1_clamp_limit", None) if cfg is not None else None) or 0.0
+        )
+        num_local = int(layer.w13_weight.shape[0])
+        num_global = max(int(getattr(layer, "num_experts", num_local)), num_local)
+        out = torch.empty(x_in.shape, dtype=torch.bfloat16, device=x_in.device)
+        torch.ops.gaudi.moe_routed_experts_out(
+            x_in,
+            ids_i32,
+            w_f32,
+            layer.w13_weight,
+            layer.w2_weight,
+            out,
+            None,
+            None,
+            None,
+            num_global,
+            0,  # StandardDispatcher already remapped EP expert IDs to [0..num_local-1] / -1
+            num_local,
+            "bf16",
+            act_mode,
+            "auto",
+            0,
+            clamp_limit,
+        )
+        return StandardCombineInput(hidden_states=out)
+
+    # General ATen fallback for biased / non-gated MoE layers.
+    num_tokens = x.shape[0]
     top_k = topk_ids.shape[1]
     w13 = layer.w13_weight
     w2 = layer.w2_weight
@@ -243,7 +364,6 @@ def _unquantized_moe_gaudi(self, layer: torch.nn.Module, dispatch_output):
     inter_size = w2.shape[2]
 
     out = torch.zeros_like(x)
-    # Clean general fallback over active local experts (supports arbitrary routing/bias/activation).
     flat_ids = topk_ids.reshape(-1)
     flat_weights = topk_weights.reshape(-1).to(x.dtype)
     tok_indices = (
@@ -268,7 +388,6 @@ def _unquantized_moe_gaudi(self, layer: torch.nn.Module, dispatch_output):
         else:
             act = F.silu(gu)
         y_e = F.linear(act, w2[e_idx]) * flat_weights[sel].unsqueeze(-1)
-        # Accumulate per token (a token can route to at most one copy of expert e_idx).
         out[t_idx] = out[t_idx] + y_e
 
     return StandardCombineInput(hidden_states=out)
@@ -282,6 +401,7 @@ def register_gaudi_ops() -> None:
 
     from sglang.srt.layers.activation import GeluAndMul, SiluAndMul
     from sglang.srt.layers.layernorm import GemmaRMSNorm, RMSNorm
+    from sglang.srt.layers.moe.topk import TopK
     from sglang.srt.layers.quantization.unquant import UnquantizedFusedMoEMethod
     from sglang.srt.layers.rotary_embedding.base import RotaryEmbedding
     from sglang.srt.layers.rotary_embedding.mrope import MRotaryEmbedding
@@ -296,6 +416,7 @@ def register_gaudi_ops() -> None:
     MultiPlatformOp.register_oot_forward(
         MRotaryEmbedding, _rotary_embedding_gaudi, "gaudi"
     )
+    MultiPlatformOp.register_oot_forward(TopK, _topk_gaudi, "gaudi")
     MultiPlatformOp.register_oot_forward(
         UnquantizedFusedMoEMethod, _unquantized_moe_gaudi, "gaudi"
     )
