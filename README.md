@@ -22,13 +22,13 @@ Out-of-tree **GaudiRT v2.0** hardware platform plugin for upstream **SGLang 1.0+
 
 ## Verified Silicon Results (Intel Gaudi2 HL-225, Upstream SGLang 1.0+)
 
-Measured end-to-end via unmodified `python3 -m sglang.launch_server` (zero `--device gaudi` flag, native **`262,144`** context length via pure-VLIW `sin`/`cos` RoPE, automatic local PCIe NUMA CPU affinity in `torch.gaudi.set_device()`, native hardware-strided TPC input views with zero `.contiguous()` copies on the hot path, `--page-size 64`, `--cuda-graph-bs-decode 1 2 4 8`, Overlap Scheduler enabled) on a 64-layer 27B BF16 hybrid linear/full-attention VLM (`Qwen3_5ForConditionalGeneration`, 48 GDN linear-attention + 16 full-attention layers + 27-layer ViT):
+Measured end-to-end via unmodified `python3 -m sglang.launch_server` (zero `--device gaudi` flag, native **`262,144`** context length via pure-VLIW `sin`/`cos` RoPE, automatic local PCIe NUMA CPU affinity in `torch.gaudi.set_device()`, native hardware-strided TPC input views with zero `.contiguous()` copies on the hot path, hardware stream-ordered batched async H2D/D2H + 2-submit deep composite `GraphExec` launch with zero-blocking overlap pipeline, `--page-size 64`, `--cuda-graph-bs-decode 1 2 4 8`, Overlap Scheduler enabled) on a 64-layer 27B BF16 hybrid linear/full-attention VLM (`Qwen3_5ForConditionalGeneration`, 48 GDN linear-attention + 16 full-attention layers + 27-layer ViT):
 
 | Config | Weights / Card | Weight Load | Single-Graph Capture (`bs=[1,2,4,8]`) | B=1 Greedy (128 tok, HTTP / Server Decode) | Concurrent B=8 (512 tok, HTTP / Server Decode) |
 |---|---:|---:|---:|---:|---:|
-| **TP=1** (1× Gaudi2) | `51.01 GB` | `47.2 s` | `2.05 s` (`0.34 GB`) | `27.27 tok/s` (`36.67 ms/tok`) / `30.33 tok/s` | `171.25 tok/s` (`46.71 ms/step`) / `196.63 tok/s` |
-| **TP=2** (2× Gaudi2) | `25.60 GB` | `25.0 s` | `2.22 s` (`0.22 GB`) | `49.44 tok/s` (`20.23 ms/tok`) / `50.99 tok/s` | `265.10 tok/s` (`29.71 ms/step`) / `255.42 tok/s` |
-| **TP=4** (4× Gaudi2) | `12.97 GB` | `12.8 s` | `2.17 s` (`0.15 GB`) | **`58.01 tok/s` (`17.24 ms/tok`)** / **`61.72 tok/s`** | **`322.84 tok/s` (`24.78 ms/step`)** / **`370.98 tok/s`** |
+| **TP=1** (1× Gaudi2) | `51.01 GB` | `47.2 s` | `2.05 s` (`0.34 GB`) | `37.17 tok/s` (`26.90 ms/tok`) / `37.93 tok/s` | `214.75 tok/s` (`37.25 ms/step`) / `228.66 tok/s` |
+| **TP=2** (2× Gaudi2) | `25.60 GB` | `24.8 s` | `2.11 s` (`0.22 GB`) | `55.64 tok/s` (`17.97 ms/tok`) / `57.60 tok/s` | `303.56 tok/s` (`26.35 ms/step`) / `323.27 tok/s` |
+| **TP=4** (4× Gaudi2) | `12.97 GB` | `12.8 s` | `2.17 s` (`0.15 GB`) | **`79.73 tok/s` (`12.54 ms/tok`)** / **`83.50 tok/s`** | **`401.65 tok/s` (`19.92 ms/step`)** / **`435.88 tok/s`** |
 
 All configurations passed native 262K-context boot, warmed-up greedy `/generate`, 8-way concurrent arithmetic verification (`8/8` exact, zero cross-request leakage), and OpenAI-compatible `/v1/chat/completions`.
 
