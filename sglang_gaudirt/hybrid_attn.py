@@ -32,6 +32,24 @@ def _is_2d_row_strided(t: torch.Tensor) -> bool:
 
 
 @dataclass
+class _ExtendTrackPlan:
+    """Precomputed MambaRadixCache `extra_buffer` checkpoint plan for an extend batch."""
+
+    track_src_i64: torch.Tensor
+    track_dst_i64: torch.Tensor
+    is_split: bool = False
+    # Fast-path zero-copy single-sequence split `[0:single_split_pos]` / `[single_split_pos:]`.
+    single_split_pos: int = 0
+    # General multi-sequence split indices/metadata (computed once per batch, reused across all GDN layers).
+    pass1_tok_idx: Optional[torch.Tensor] = None
+    pass2_tok_idx: Optional[torch.Tensor] = None
+    qsl1_i32: Optional[torch.Tensor] = None
+    qsl2_i32: Optional[torch.Tensor] = None
+    cache2_i32: Optional[torch.Tensor] = None
+    has_init2_i32: Optional[torch.Tensor] = None
+
+
+@dataclass
 class _GDNForwardMetadata:
     batch_size: int
     query_start_loc_i32: torch.Tensor
@@ -39,6 +57,9 @@ class _GDNForwardMetadata:
     has_initial_state_i32: torch.Tensor
     mamba_track_indices: Optional[torch.Tensor] = None
     mamba_track_mask: Optional[torch.Tensor] = None
+    decode_track_src_i64: Optional[torch.Tensor] = None
+    decode_track_dst_i64: Optional[torch.Tensor] = None
+    extend_track_plan: Optional[_ExtendTrackPlan] = None
     is_target_verify: bool = False
     draft_token_num: int = 1
     parent_idx_i32: Optional[torch.Tensor] = None
@@ -257,16 +278,192 @@ class GaudiGDNBackend(AttentionBackend):
                 track_indices
             )
 
+        track_mask = getattr(forward_batch, "mamba_track_mask", None)
+        decode_track_src = None
+        decode_track_dst = None
+        extend_track_plan = None
+
+        if (
+            forward_batch.forward_mode.is_decode()
+            and not is_verify
+            and track_mask is not None
+            and track_indices is not None
+        ):
+            decode_track_src, decode_track_dst = self._build_decode_track_pairs(
+                forward_batch, mamba_idx, track_indices, track_mask
+            )
+        elif (
+            forward_batch.forward_mode.is_extend()
+            and not is_verify
+            and track_mask is not None
+            and track_indices is not None
+            and getattr(forward_batch, "mamba_track_seqlens", None) is not None
+        ):
+            extend_track_plan = self._build_extend_track_plan(
+                forward_batch, mamba_idx, track_indices, track_mask
+            )
+
         self.forward_metadata = _GDNForwardMetadata(
             batch_size=bs,
             query_start_loc_i32=qsl,
             cache_indices_i32=mamba_idx,
             has_initial_state_i32=has_init,
             mamba_track_indices=track_indices,
-            mamba_track_mask=getattr(forward_batch, "mamba_track_mask", None),
+            mamba_track_mask=track_mask,
+            decode_track_src_i64=decode_track_src,
+            decode_track_dst_i64=decode_track_dst,
+            extend_track_plan=extend_track_plan,
             is_target_verify=is_verify,
             draft_token_num=draft_token_num,
             parent_idx_i32=None,
+        )
+
+    def _build_decode_track_pairs(
+        self,
+        forward_batch: ForwardBatch,
+        cache_indices_i32: torch.Tensor,
+        track_indices: torch.Tensor,
+        track_mask: torch.Tensor,
+    ) -> Tuple[Optional[torch.Tensor], Optional[torch.Tensor]]:
+        """Resolve `(src_slots, dst_slots)` for decode track crossings with zero sync on non-crossing steps."""
+        raw_bs = int(
+            getattr(forward_batch, "_original_batch_size", None)
+            or forward_batch.batch_size
+        )
+        seq_cpu = getattr(forward_batch, "seq_lens_cpu", None)
+        interval = int(
+            getattr(self.model_runner.server_args, "mamba_track_interval", 0) or 0
+        )
+        if seq_cpu is not None and interval > 0 and seq_cpu.numel() >= raw_bs:
+            cpu_mask = (seq_cpu[:raw_bs] % interval) == 0
+            if not bool(cpu_mask.any().item()):
+                return None, None
+            mask_idx = torch.nonzero(cpu_mask, as_tuple=False).reshape(-1).to(self.device)
+        else:
+            mask_idx = torch.nonzero(track_mask[:raw_bs], as_tuple=False).reshape(-1)
+            if mask_idx.numel() == 0:
+                return None, None
+        src = cache_indices_i32[:raw_bs].index_select(0, mask_idx).to(torch.int64)
+        dst = track_indices[:raw_bs].index_select(0, mask_idx).to(torch.int64)
+        valid = (src >= 0) & (dst >= 0)
+        if not bool(valid.all().item()):
+            src = src[valid]
+            dst = dst[valid]
+        if src.numel() == 0:
+            return None, None
+        return src, dst
+
+    def _build_extend_track_plan(
+        self,
+        forward_batch: ForwardBatch,
+        cache_indices_i32: torch.Tensor,
+        track_indices: torch.Tensor,
+        track_mask: torch.Tensor,
+    ) -> Optional[_ExtendTrackPlan]:
+        """Build exact zero-extra-HBM checkpoint plan for extend/prefill MambaRadixCache."""
+        bs = int(forward_batch.batch_size)
+        mask_cpu = track_mask[:bs].to("cpu").tolist()
+        if not any(mask_cpu):
+            return None
+
+        chunk_sz = int(self.model_runner.server_args.mamba_cache_chunk_size)
+        ext_cpu = (
+            [int(x) for x in forward_batch.extend_seq_lens_cpu]
+            if getattr(forward_batch, "extend_seq_lens_cpu", None) is not None
+            else [int(x) for x in forward_batch.extend_seq_lens[:bs].to("cpu").tolist()]
+        )
+        pref_cpu = (
+            [int(x) for x in forward_batch.extend_prefix_lens_cpu]
+            if getattr(forward_batch, "extend_prefix_lens_cpu", None) is not None
+            else [int(x) for x in forward_batch.extend_prefix_lens[:bs].to("cpu").tolist()]
+        )
+        tseq_cpu = [
+            int(x) for x in forward_batch.mamba_track_seqlens[:bs].to("cpu").tolist()
+        ]
+        src_cpu = [int(x) for x in cache_indices_i32[:bs].to("cpu").tolist()]
+        dst_cpu = [int(x) for x in track_indices[:bs].to("cpu").tolist()]
+
+        track_src_list: List[int] = []
+        track_dst_list: List[int] = []
+        seg1_lens: List[int] = []
+        pass2_seqs: List[Tuple[int, int, int, int]] = []  # (b, start_tok, tail_len, slot)
+
+        tok_off = 0
+        for b in range(bs):
+            elen = ext_cpu[b]
+            if mask_cpu[b] and src_cpu[b] >= 0 and dst_cpu[b] >= 0 and elen > 0:
+                t_len = ((tseq_cpu[b] - pref_cpu[b]) // chunk_sz) * chunk_sz
+                t_len = max(0, min(t_len, elen))
+                if t_len > 0:
+                    track_src_list.append(src_cpu[b])
+                    track_dst_list.append(dst_cpu[b])
+                    seg1_lens.append(t_len)
+                    if t_len < elen:
+                        pass2_seqs.append((b, tok_off + t_len, elen - t_len, src_cpu[b]))
+                else:
+                    seg1_lens.append(elen)
+            else:
+                seg1_lens.append(elen)
+            tok_off += elen
+
+        if not track_src_list:
+            return None
+
+        track_src_t = torch.tensor(track_src_list, dtype=torch.int64, device=self.device)
+        track_dst_t = torch.tensor(track_dst_list, dtype=torch.int64, device=self.device)
+        if not pass2_seqs:
+            return _ExtendTrackPlan(
+                track_src_i64=track_src_t,
+                track_dst_i64=track_dst_t,
+                is_split=False,
+            )
+
+        # Single-sequence zero-copy fast path (`[0:t_len]` + `[t_len:elen]`).
+        if bs == 1:
+            t_len = seg1_lens[0]
+            tail_len = ext_cpu[0] - t_len
+            return _ExtendTrackPlan(
+                track_src_i64=track_src_t,
+                track_dst_i64=track_dst_t,
+                is_split=True,
+                single_split_pos=t_len,
+                qsl1_i32=torch.tensor([0, t_len], dtype=torch.int32, device=self.device),
+                qsl2_i32=torch.tensor([0, tail_len], dtype=torch.int32, device=self.device),
+                cache2_i32=cache_indices_i32[:1].contiguous(),
+                has_init2_i32=torch.ones((1,), dtype=torch.int32, device=self.device),
+            )
+
+        # General multi-sequence split: precompute gather/scatter indices once per batch.
+        p1_idx: List[int] = []
+        p2_idx: List[int] = []
+        qsl1 = [0]
+        cur_off = 0
+        for b in range(bs):
+            s1 = seg1_lens[b]
+            p1_idx.extend(range(cur_off, cur_off + s1))
+            qsl1.append(qsl1[-1] + s1)
+            cur_off += ext_cpu[b]
+
+        qsl2 = [0]
+        cache2: List[int] = []
+        for _b, st_tok, tlen, slot in pass2_seqs:
+            p2_idx.extend(range(st_tok, st_tok + tlen))
+            qsl2.append(qsl2[-1] + tlen)
+            cache2.append(slot)
+
+        return _ExtendTrackPlan(
+            track_src_i64=track_src_t,
+            track_dst_i64=track_dst_t,
+            is_split=True,
+            single_split_pos=0,
+            pass1_tok_idx=torch.tensor(p1_idx, dtype=torch.int64, device=self.device),
+            pass2_tok_idx=torch.tensor(p2_idx, dtype=torch.int64, device=self.device),
+            qsl1_i32=torch.tensor(qsl1, dtype=torch.int32, device=self.device),
+            qsl2_i32=torch.tensor(qsl2, dtype=torch.int32, device=self.device),
+            cache2_i32=torch.tensor(cache2, dtype=torch.int32, device=self.device),
+            has_init2_i32=torch.ones(
+                (len(cache2),), dtype=torch.int32, device=self.device
+            ),
         )
 
     def _maybe_track_state(
@@ -275,20 +472,11 @@ class GaudiGDNBackend(AttentionBackend):
         ssm_states: torch.Tensor,
         meta: _GDNForwardMetadata,
     ) -> None:
-        if meta.mamba_track_mask is None or meta.mamba_track_indices is None:
-            return
         if torch.gaudi.is_capturing():
             return
-        mask_idx = torch.nonzero(meta.mamba_track_mask).reshape(-1)
-        if mask_idx.numel() == 0:
-            return
-        src = meta.cache_indices_i32[mask_idx].to(torch.int64)
-        dst = meta.mamba_track_indices[mask_idx].to(torch.int64)
-        valid = src >= 0
-        if not bool(valid.all().item()):
-            src = src[valid]
-            dst = dst[valid]
-        if src.numel() > 0:
+        src = meta.decode_track_src_i64
+        dst = meta.decode_track_dst_i64
+        if src is not None and dst is not None and src.numel() > 0:
             conv_states[dst] = conv_states[src]
             ssm_states[dst] = ssm_states[src]
 
@@ -373,6 +561,101 @@ class GaudiGDNBackend(AttentionBackend):
         self._maybe_track_state(conv_states, ssm_states, meta)
         return out
 
+    def _run_prefill_segment(
+        self,
+        layer: "RadixLinearAttention",
+        x_seg: torch.Tensor,
+        a_seg: torch.Tensor,
+        b_seg: torch.Tensor,
+        conv_w: torch.Tensor,
+        bias: Optional[torch.Tensor],
+        apply_silu: bool,
+        a_log_f32: torch.Tensor,
+        dt_bias_f32: torch.Tensor,
+        qsl_i32: torch.Tensor,
+        cache_indices_i32: torch.Tensor,
+        has_init_i32: torch.Tensor,
+        conv_states: torch.Tensor,
+        ssm_states: torch.Tensor,
+        out_seg: torch.Tensor,
+    ) -> torch.Tensor:
+        seg_len = int(x_seg.shape[0])
+        if seg_len == 0:
+            return out_seg
+        x_c = x_seg if _is_2d_row_strided(x_seg) else x_seg.contiguous()
+        conv_out = torch.empty(x_c.shape, dtype=x_c.dtype, device=x_c.device)
+        torch.ops.gaudi.causal_conv1d_prefill_out(
+            x_c,
+            conv_w,
+            bias,
+            qsl_i32,
+            cache_indices_i32,
+            has_init_i32,
+            conv_states,
+            conv_out,
+            apply_silu,
+            _PAD_SLOT_ID,
+        )
+        q_flat, k_flat, v_flat = torch.split(
+            conv_out, [layer.q_dim, layer.k_dim, layer.v_dim], dim=-1
+        )
+        q = q_flat.view(seg_len, layer.num_q_heads, layer.head_q_dim)
+        k = k_flat.view(seg_len, layer.num_k_heads, layer.head_k_dim)
+        v = v_flat.view(seg_len, layer.num_v_heads, layer.head_v_dim)
+
+        a_2d = a_seg if a_seg.dim() == 2 else a_seg.view(seg_len, layer.num_v_heads)
+        b_2d = b_seg if b_seg.dim() == 2 else b_seg.view(seg_len, layer.num_v_heads)
+        a_c = a_2d if _is_2d_row_strided(a_2d) else a_2d.contiguous()
+        b_c = b_2d if _is_2d_row_strided(b_2d) else b_2d.contiguous()
+        log_decay = torch.empty(
+            (seg_len, layer.num_v_heads), dtype=torch.float32, device=x_c.device
+        )
+        beta = torch.empty(
+            (seg_len, layer.num_v_heads), dtype=torch.float32, device=x_c.device
+        )
+        torch.ops.gaudi.delta_rule_prepare_gates_out(
+            a_c, b_c, a_log_f32, dt_bias_f32, log_decay, beta
+        )
+        use_wy = (
+            seg_len >= 16
+            and layer.head_k_dim >= 8
+            and (layer.head_k_dim % 8) == 0
+        )
+        if use_wy:
+            torch.ops.gaudi.delta_rule_prefill_wy_out(
+                q,
+                k,
+                v,
+                log_decay,
+                beta,
+                qsl_i32,
+                cache_indices_i32,
+                has_init_i32,
+                ssm_states,
+                out_seg,
+                True,  # l2_norm_qk
+                None,
+                _PAD_SLOT_ID,
+            )
+        else:
+            torch.ops.gaudi.delta_rule_recurrent_out(
+                q,
+                k,
+                v,
+                log_decay,
+                beta,
+                qsl_i32,
+                cache_indices_i32,
+                has_init_i32,
+                ssm_states,
+                out_seg,
+                "scalar",
+                True,  # l2_norm_qk
+                None,
+                _PAD_SLOT_ID,
+            )
+        return out_seg
+
     def forward_extend(
         self,
         layer: "RadixLinearAttention",
@@ -396,12 +679,16 @@ class GaudiGDNBackend(AttentionBackend):
         conv_w = self._get_conv_weight(layer)
         bias = layer.bias.contiguous() if layer.bias is not None else None
         apply_silu = layer.activation in ("silu", "swish")
-
-        x_conv = mixed_qkv if _is_2d_row_strided(mixed_qkv) else mixed_qkv.contiguous()
-        conv_out = torch.empty(x_conv.shape, dtype=x_conv.dtype, device=x_conv.device)
+        a_log_f32, dt_bias_f32 = self._get_gate_params(layer)
 
         is_verify = forward_batch.forward_mode.is_target_verify()
         if is_verify:
+            x_conv = (
+                mixed_qkv if _is_2d_row_strided(mixed_qkv) else mixed_qkv.contiguous()
+            )
+            conv_out = torch.empty(
+                x_conv.shape, dtype=x_conv.dtype, device=x_conv.device
+            )
             inter_conv = layer_cache.intermediate_conv_window[0]
             inter_ssm = layer_cache.intermediate_ssm
             assert inter_conv is not None and inter_ssm is not None, (
@@ -419,48 +706,31 @@ class GaudiGDNBackend(AttentionBackend):
                 apply_silu,
                 _PAD_SLOT_ID,
             )
-        else:
-            torch.ops.gaudi.causal_conv1d_prefill_out(
-                x_conv,
-                conv_w,
-                bias,
-                meta.query_start_loc_i32,
-                meta.cache_indices_i32,
-                meta.has_initial_state_i32,
-                conv_states,
-                conv_out,
-                apply_silu,
-                _PAD_SLOT_ID,
+            q_flat, k_flat, v_flat = torch.split(
+                conv_out, [layer.q_dim, layer.k_dim, layer.v_dim], dim=-1
             )
+            q = q_flat.view(seq_len, layer.num_q_heads, layer.head_q_dim)
+            k = k_flat.view(seq_len, layer.num_k_heads, layer.head_k_dim)
+            v = v_flat.view(seq_len, layer.num_v_heads, layer.head_v_dim)
 
-        q_flat, k_flat, v_flat = torch.split(
-            conv_out, [layer.q_dim, layer.k_dim, layer.v_dim], dim=-1
-        )
-        q = q_flat.view(seq_len, layer.num_q_heads, layer.head_q_dim)
-        k = k_flat.view(seq_len, layer.num_k_heads, layer.head_k_dim)
-        v = v_flat.view(seq_len, layer.num_v_heads, layer.head_v_dim)
-
-        a_2d = a if a.dim() == 2 else a.view(seq_len, layer.num_v_heads)
-        b_2d = b if b.dim() == 2 else b.view(seq_len, layer.num_v_heads)
-        a_c = a_2d if _is_2d_row_strided(a_2d) else a_2d.contiguous()
-        b_c = b_2d if _is_2d_row_strided(b_2d) else b_2d.contiguous()
-        a_log_f32, dt_bias_f32 = self._get_gate_params(layer)
-        log_decay = torch.empty(
-            (seq_len, layer.num_v_heads), dtype=torch.float32, device=x_conv.device
-        )
-        beta = torch.empty(
-            (seq_len, layer.num_v_heads), dtype=torch.float32, device=x_conv.device
-        )
-        torch.ops.gaudi.delta_rule_prepare_gates_out(
-            a_c, b_c, a_log_f32, dt_bias_f32, log_decay, beta
-        )
-
-        out = torch.empty(
-            (seq_len, layer.num_v_heads, layer.head_v_dim),
-            dtype=x_conv.dtype,
-            device=x_conv.device,
-        )
-        if is_verify:
+            a_2d = a if a.dim() == 2 else a.view(seq_len, layer.num_v_heads)
+            b_2d = b if b.dim() == 2 else b.view(seq_len, layer.num_v_heads)
+            a_c = a_2d if _is_2d_row_strided(a_2d) else a_2d.contiguous()
+            b_c = b_2d if _is_2d_row_strided(b_2d) else b_2d.contiguous()
+            log_decay = torch.empty(
+                (seq_len, layer.num_v_heads), dtype=torch.float32, device=x_conv.device
+            )
+            beta = torch.empty(
+                (seq_len, layer.num_v_heads), dtype=torch.float32, device=x_conv.device
+            )
+            torch.ops.gaudi.delta_rule_prepare_gates_out(
+                a_c, b_c, a_log_f32, dt_bias_f32, log_decay, beta
+            )
+            out = torch.empty(
+                (seq_len, layer.num_v_heads, layer.head_v_dim),
+                dtype=x_conv.dtype,
+                device=x_conv.device,
+            )
             torch.ops.gaudi.delta_rule_verify_out(
                 q,
                 k,
@@ -479,44 +749,130 @@ class GaudiGDNBackend(AttentionBackend):
             )
             return out
 
-        use_wy = (
-            seq_len >= 16
-            and layer.head_k_dim >= 8
-            and (layer.head_k_dim % 8) == 0
+        out = torch.empty(
+            (seq_len, layer.num_v_heads, layer.head_v_dim),
+            dtype=mixed_qkv.dtype,
+            device=mixed_qkv.device,
         )
-        if use_wy:
-            torch.ops.gaudi.delta_rule_prefill_wy_out(
-                q,
-                k,
-                v,
-                log_decay,
-                beta,
+        tplan = meta.extend_track_plan
+        if tplan is None or not tplan.is_split:
+            self._run_prefill_segment(
+                layer,
+                mixed_qkv,
+                a,
+                b,
+                conv_w,
+                bias,
+                apply_silu,
+                a_log_f32,
+                dt_bias_f32,
                 meta.query_start_loc_i32,
                 meta.cache_indices_i32,
                 meta.has_initial_state_i32,
+                conv_states,
                 ssm_states,
                 out,
-                True,  # l2_norm_qk
-                None,
-                _PAD_SLOT_ID,
             )
-        else:
-            torch.ops.gaudi.delta_rule_recurrent_out(
-                q,
-                k,
-                v,
-                log_decay,
-                beta,
-                meta.query_start_loc_i32,
+            if tplan is not None:
+                conv_states[tplan.track_dst_i64] = conv_states[tplan.track_src_i64]
+                ssm_states[tplan.track_dst_i64] = ssm_states[tplan.track_src_i64]
+            return out
+
+        # Unaligned / branching extend tracking: split into exact checkpoint prefix + tail.
+        a_2d = a if a.dim() == 2 else a.view(seq_len, layer.num_v_heads)
+        b_2d = b if b.dim() == 2 else b.view(seq_len, layer.num_v_heads)
+        if tplan.single_split_pos > 0:
+            p = tplan.single_split_pos
+            self._run_prefill_segment(
+                layer,
+                mixed_qkv[:p],
+                a_2d[:p],
+                b_2d[:p],
+                conv_w,
+                bias,
+                apply_silu,
+                a_log_f32,
+                dt_bias_f32,
+                tplan.qsl1_i32,
                 meta.cache_indices_i32,
                 meta.has_initial_state_i32,
+                conv_states,
                 ssm_states,
-                out,
-                "scalar",
-                True,  # l2_norm_qk
-                None,
-                _PAD_SLOT_ID,
+                out[:p],
             )
+            conv_states[tplan.track_dst_i64] = conv_states[tplan.track_src_i64]
+            ssm_states[tplan.track_dst_i64] = ssm_states[tplan.track_src_i64]
+            self._run_prefill_segment(
+                layer,
+                mixed_qkv[p:],
+                a_2d[p:],
+                b_2d[p:],
+                conv_w,
+                bias,
+                apply_silu,
+                a_log_f32,
+                dt_bias_f32,
+                tplan.qsl2_i32,
+                tplan.cache2_i32,
+                tplan.has_init2_i32,
+                conv_states,
+                ssm_states,
+                out[p:],
+            )
+            return out
+
+        # Multi-sequence mixed split extend.
+        p1_idx = tplan.pass1_tok_idx
+        p2_idx = tplan.pass2_tok_idx
+        assert p1_idx is not None and p2_idx is not None
+        out1 = torch.empty(
+            (int(p1_idx.shape[0]), layer.num_v_heads, layer.head_v_dim),
+            dtype=mixed_qkv.dtype,
+            device=mixed_qkv.device,
+        )
+        self._run_prefill_segment(
+            layer,
+            mixed_qkv.index_select(0, p1_idx),
+            a_2d.index_select(0, p1_idx),
+            b_2d.index_select(0, p1_idx),
+            conv_w,
+            bias,
+            apply_silu,
+            a_log_f32,
+            dt_bias_f32,
+            tplan.qsl1_i32,
+            meta.cache_indices_i32,
+            meta.has_initial_state_i32,
+            conv_states,
+            ssm_states,
+            out1,
+        )
+        conv_states[tplan.track_dst_i64] = conv_states[tplan.track_src_i64]
+        ssm_states[tplan.track_dst_i64] = ssm_states[tplan.track_src_i64]
+        out2 = torch.empty(
+            (int(p2_idx.shape[0]), layer.num_v_heads, layer.head_v_dim),
+            dtype=mixed_qkv.dtype,
+            device=mixed_qkv.device,
+        )
+        self._run_prefill_segment(
+            layer,
+            mixed_qkv.index_select(0, p2_idx),
+            a_2d.index_select(0, p2_idx),
+            b_2d.index_select(0, p2_idx),
+            conv_w,
+            bias,
+            apply_silu,
+            a_log_f32,
+            dt_bias_f32,
+            tplan.qsl2_i32,
+            tplan.cache2_i32,
+            tplan.has_init2_i32,
+            conv_states,
+            ssm_states,
+            out2,
+        )
+        out[p1_idx] = out1
+        out[p2_idx] = out2
         return out
 
 
@@ -680,6 +1036,30 @@ class GaudiHybridLinearAttnBackend(AttentionBackend):
             b,
             **kwargs,
         )
+
+    def track_decode_states_after_graph(self, forward_batch: ForwardBatch) -> None:
+        """Snapshot MambaRadixCache `extra_buffer` checkpoints after single-graph decode replay.
+
+        Zero device sync on the 255/256 decode steps where no sequence crosses
+        `mamba_track_interval`; copies all linear layers in one `MambaPool.copy_from`
+        on crossing steps.
+        """
+        track_mask = getattr(forward_batch, "mamba_track_mask", None)
+        track_indices = getattr(forward_batch, "mamba_track_indices", None)
+        if track_mask is None or track_indices is None:
+            return
+        meta = self.linear_attn_backend.forward_metadata
+        if meta is None:
+            return
+        if hasattr(self.req_to_token_pool, "translate_mamba_indices"):
+            track_indices = self.req_to_token_pool.translate_mamba_indices(
+                track_indices
+            )
+        src, dst = self.linear_attn_backend._build_decode_track_pairs(
+            forward_batch, meta.cache_indices_i32, track_indices, track_mask
+        )
+        if src is not None and dst is not None and src.numel() > 0:
+            self.req_to_token_pool.mamba_pool.copy_from(src, dst)
 
     def update_mamba_state_after_mtp_verify(
         self,

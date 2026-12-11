@@ -158,6 +158,42 @@ def _gelu_and_mul_gaudi(self, x: torch.Tensor) -> torch.Tensor:
     return self.forward_native(x)
 
 
+# Per-device zero-sync MRoPE uniformity cache populated once per forward pass
+# from ForwardBatch host metadata in AttentionBackend.init_forward_metadata*().
+# Avoids any device-to-host `.item()` sync across all full-attention layers.
+_MROPE_UNIFORM_HINT: dict[int, tuple[int, int, bool]] = {}
+
+
+def note_forward_batch_mrope(forward_batch) -> None:
+    """Record whether `forward_batch.mrope_positions` has identical 3 axes using host metadata only."""
+    mrope_pos = getattr(forward_batch, "mrope_positions", None)
+    if mrope_pos is None or mrope_pos.ndim != 2 or mrope_pos.shape[0] != 3:
+        return
+    dev_idx = mrope_pos.device.index if mrope_pos.device.index is not None else 0
+    mm_list = getattr(forward_batch, "mm_inputs", None)
+    is_uniform = True
+    if mm_list:
+        fmode = getattr(forward_batch, "forward_mode", None)
+        is_dec = bool(fmode is not None and fmode.is_decode_or_idle())
+        seq_cpu = getattr(forward_batch, "seq_lens_cpu", None)
+        for i, m in enumerate(mm_list):
+            if m is None:
+                continue
+            mp = getattr(m, "mrope_positions", None)
+            if mp is None:
+                continue
+            if is_dec and seq_cpu is not None and i < int(seq_cpu.numel()):
+                if int(mp.shape[1]) < int(seq_cpu[i].item()):
+                    continue  # Standard scalar delta repeat across 3 axes.
+            is_uniform = False
+            break
+    _MROPE_UNIFORM_HINT[dev_idx] = (
+        int(mrope_pos.data_ptr()),
+        int(mrope_pos.numel()),
+        is_uniform,
+    )
+
+
 def _rotary_embedding_gaudi(
     self,
     positions: torch.Tensor,
@@ -166,6 +202,7 @@ def _rotary_embedding_gaudi(
     offsets: Optional[torch.Tensor] = None,
     fused_set_kv_buffer_arg=None,
 ) -> Tuple[torch.Tensor, torch.Tensor]:
+    orig_pos = positions
     if offsets is not None:
         positions = positions + offsets
 
@@ -178,19 +215,22 @@ def _rotary_embedding_gaudi(
         cos_sin = cos_sin.contiguous()
         self.cos_sin_cache = cos_sin
 
-    # Collapse uniform 3-axis MRoPE positions [3, T] (all text prefills and all
-    # decode steps) to 1D [T] so they use the single-kernel Gaudi2 VLIW RoPE op;
-    # true multimodal image/video prefills with distinct axes run exact forward_native.
+    # Collapse uniform 3-axis MRoPE positions [3, T] (all text prefills and standard
+    # decode steps) to 1D [T] with ZERO device-to-host sync using the host-side
+    # ForwardBatch hint; true multimodal image/video prefills run exact forward_native.
     eff_pos = positions
     if eff_pos.ndim == 2 and eff_pos.shape[0] == 3:
         if torch.gaudi.is_capturing():
             eff_pos = eff_pos[0]
         else:
-            same_axes = bool(
-                (eff_pos[0] == eff_pos[1]).all().item()
-                and (eff_pos[0] == eff_pos[2]).all().item()
-            )
-            if same_axes:
+            dev_idx = orig_pos.device.index if orig_pos.device.index is not None else 0
+            hint = _MROPE_UNIFORM_HINT.get(dev_idx)
+            if (
+                hint is not None
+                and hint[0] == int(orig_pos.data_ptr())
+                and hint[1] == int(orig_pos.numel())
+                and hint[2]
+            ):
                 eff_pos = eff_pos[0]
 
     if (

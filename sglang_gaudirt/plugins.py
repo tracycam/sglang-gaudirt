@@ -171,6 +171,39 @@ def _hook_resolve_decode_backend(original_fn, cuda_graph_runner):
     return original_fn(cuda_graph_runner)
 
 
+def _hook_validate_mamba_extra_buffer(original_fn, self, view, model_arch: str):
+    """Allow `MambaRadixCache` `extra_buffer` strategy on `device == 'gaudi'`.
+
+    Upstream `_validate_mamba_extra_buffer` enforces all real structural invariants
+    and then checks `is_cuda() or is_musa() or is_npu() or is_hip()`. On Gaudi2,
+    `GaudiGDNBackend` implements exact extend/decode/verify checkpoint tracking
+    natively in GaudiRT without FLA/Triton.
+    """
+    if getattr(self, "device", None) != "gaudi":
+        return original_fn(self, view, model_arch)
+
+    from sglang.srt.arg_groups.overrides import supports_mamba_cache_extra_buffer
+
+    assert supports_mamba_cache_extra_buffer(
+        view, model_arch
+    ), f"extra_buffer is not supported for {model_arch}; use no_buffer."
+    if view.mamba_radix_cache_strategy == "extra_buffer_lazy":
+        assert view.disaggregation_mode == "null", (
+            "extra_buffer_lazy unsupported under PD disaggregation; use "
+            "--mamba-radix-cache-strategy extra_buffer."
+        )
+        algo = (view.speculative_algorithm or "").upper()
+        assert algo != "DFLASH", (
+            f"extra_buffer_lazy unsupported with {view.speculative_algorithm}; "
+            "use --mamba-radix-cache-strategy extra_buffer."
+        )
+    if view.speculative_num_draft_tokens is not None:
+        assert view.mamba_track_interval >= view.speculative_num_draft_tokens
+    if view.page_size is not None:
+        assert view.mamba_track_interval % view.page_size == 0
+        assert self.mamba_cache_chunk_size is not None
+
+
 def _hook_attn_backend_wrapper(original_fn, runner, full_attn_backend):
     if runner.device != "gaudi":
         return original_fn(runner, full_attn_backend)
@@ -394,6 +427,11 @@ def register_gaudi_hooks() -> None:
     HookRegistry.register(
         "sglang.srt.model_executor.runner_backend.utils.resolve_decode_backend",
         _hook_resolve_decode_backend,
+        HookType.AROUND,
+    )
+    HookRegistry.register(
+        "sglang.srt.server_args.ServerArgs._validate_mamba_extra_buffer",
+        _hook_validate_mamba_extra_buffer,
         HookType.AROUND,
     )
     HookRegistry.register(

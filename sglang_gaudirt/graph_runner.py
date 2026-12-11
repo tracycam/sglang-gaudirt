@@ -113,6 +113,20 @@ class GaudiGraphRunner(DecodeCudaGraphRunner):
                     return False
         return True
 
+    def execute(
+        self,
+        forward_batch: "ForwardBatch",
+        pp_proxy_tensors: Optional[Any] = None,
+    ) -> Any:
+        out = super().execute(forward_batch, pp_proxy_tensors)
+        if forward_batch.forward_mode.is_decode():
+            track_fn = getattr(
+                self.attn_backend, "track_decode_states_after_graph", None
+            )
+            if track_fn is not None:
+                track_fn(forward_batch)
+        return out
+
 
 def _make_gaudi_draft_graph_runners():
     from sglang.srt.speculative.eagle_draft_cuda_graph_runner import (
