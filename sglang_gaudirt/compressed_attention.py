@@ -21,6 +21,7 @@ touching upstream CUDA/HIP backends:
 from __future__ import annotations
 
 import logging
+import os
 from typing import Literal, Optional, Sequence, Tuple, Union
 
 import torch
@@ -288,7 +289,11 @@ def _gaudi_decode_scores(
     weights = indexer.head_weights(inputs.x)  # [bs, H] BF16
     j = torch.arange(lmax, device=pos.device)
     valid = j[None, :] < lens[:, None]
-    slots = req_to_token[req[:, None], (j * ratio)[None, :]].to(torch.int64) // ratio
+    raw_slots = req_to_token[req[:, None], (j * ratio)[None, :]]
+    if ratio == 1:
+        slots = raw_slots.to(torch.int64)
+    else:
+        slots = (raw_slots.to(torch.int32) // ratio).to(torch.int64)
     slots = slots.masked_fill(~valid, 0)
     k = token_to_kv_pool.get_low_ratio_index_k_dequant(
         inputs.layer_id, slots.reshape(-1)
@@ -402,6 +407,14 @@ class GaudiCompressedAttnBackend(DeepseekV4AttnBackend):
             speculative_num_steps=speculative_num_steps,
         )
         self.trtllm_attn = False
+        env_bucket = os.environ.get("SGLANG_GAUDI_GRAPH_KV_BUCKET_LEN")
+        raw_bucket = int(env_bucket) if env_bucket is not None else 2048
+        max_cap = int(self.req_to_token.shape[1])
+        self.graph_kv_bucket_len = min(
+            ((raw_bucket + self.page_size - 1) // self.page_size) * self.page_size,
+            max_cap,
+        )
+        self.MAX_SEQ_LEN_FOR_CAPTURE = self.graph_kv_bucket_len
         cfg = model_runner.model_config.hf_text_config
         self.full_topk_indexer = _GaudiFullTopKIndexer(
             token_to_kv_pool=self.token_to_kv_pool,
@@ -415,6 +428,114 @@ class GaudiCompressedAttnBackend(DeepseekV4AttnBackend):
         )
         self.prefill_candidates = cand
         self.decode_candidates = cand
+        os.environ.setdefault("SGLANG_FP8_PAGED_MQA_LOGITS_TORCH", "1")
+
+    def _build_forward_metadata(
+        self,
+        forward_batch: ForwardBatch,
+        *,
+        max_seq_len_override: Optional[int] = None,
+        use_prefill_cuda_graph: bool = False,
+    ):
+        if (
+            max_seq_len_override is None
+            and forward_batch.max_seq_len_override is None
+            and forward_batch.seq_lens_cpu is None
+            and not torch.gaudi.is_capturing()
+            and forward_batch.seq_lens is not None
+            and forward_batch.seq_lens.numel() > 0
+        ):
+            max_seq_len_override = max(1, int(forward_batch.seq_lens.max().item()))
+        return super()._build_forward_metadata(
+            forward_batch,
+            max_seq_len_override=max_seq_len_override,
+            use_prefill_cuda_graph=use_prefill_cuda_graph,
+        )
+
+    def init_forward_metadata_decode(
+        self,
+        max_seq_len: int,
+        req_pool_indices: torch.Tensor,
+        seq_lens: torch.Tensor,
+        out_cache_loc: torch.Tensor,
+    ):
+        raw = super().init_forward_metadata_decode(
+            max_seq_len=max_seq_len,
+            req_pool_indices=req_pool_indices,
+            seq_lens=seq_lens,
+            out_cache_loc=out_cache_loc,
+        )
+        raw._gaudi_max_seq_len = max(1, int(max_seq_len))
+        return raw
+
+    def make_forward_metadata_from_raw_decode(self, raw_metadata):
+        prev_max = self.MAX_SEQ_LEN_FOR_CAPTURE
+        target_max = int(getattr(raw_metadata, "_gaudi_max_seq_len", prev_max))
+        self.MAX_SEQ_LEN_FOR_CAPTURE = target_max
+        try:
+            return super().make_forward_metadata_from_raw_decode(raw_metadata)
+        finally:
+            self.MAX_SEQ_LEN_FOR_CAPTURE = prev_max
+
+    def init_forward_metadata_indexer(
+        self,
+        core_attn_metadata: DSV4AttnMetadata,
+        *,
+        compress_ratio: int = 4,
+        use_prefill_cuda_graph: bool = False,
+        rows_per_request: int = 1,
+    ):
+        from sglang.srt.layers.attention.deepseek_v4_backend import (
+            expand_index_page_table,
+        )
+        from sglang.srt.layers.attention.dsv4.metadata import PagedIndexerMetadata
+
+        page_table = core_attn_metadata.page_table
+        index_page_size = 0
+        if compress_ratio == 4:
+            c_seq_lens = core_attn_metadata.c4_topk_lengths_raw
+        elif compress_ratio in (1, 2):
+            c_seq_lens = (
+                core_attn_metadata.c1_topk_lengths_clamp1
+                if compress_ratio == 1
+                else core_attn_metadata.c2_topk_lengths_clamp1
+            )
+            index_page_size = self.token_to_kv_pool.get_index_k_page_size(
+                compress_ratio
+            )
+            page_table = expand_index_page_table(
+                page_table,
+                full_page_size=self.page_size,
+                compress_ratio=compress_ratio,
+                index_page_size=index_page_size,
+            )
+        else:
+            raise ValueError(f"Unsupported indexer {compress_ratio = }")
+        return PagedIndexerMetadata(
+            page_size=self.page_size,
+            compressed_page_size=index_page_size or self.page_size // compress_ratio,
+            page_table=page_table,
+            compressed_seq_lens=c_seq_lens,
+            use_topk_v2=False,
+            force_deep_gemm_metadata=False,
+            use_prefill_cuda_graph=use_prefill_cuda_graph,
+            compress_ratio=compress_ratio,
+            rows_per_request=rows_per_request,
+        )
+
+    def on_after_cuda_graph_warmup(self):
+        # Gaudi2 executes attention natively via `sparse_kv_attention_sram_out` without
+        # FlashMLA metadata; only restore raw metadata so capture re-runs raw->full upgrade.
+        current_raw = getattr(self, "_current_capture_raw", None)
+        if current_raw is not None:
+            self.forward_metadata = current_raw
+
+    def _use_sparse_prefill(
+        self, forward_batch: ForwardBatch, *, num_qo_tokens: int
+    ) -> bool:
+        # Gaudi2 executes both prefill and decode directly via `sparse_kv_attention_sram_out`
+        # over the native BF16 paged KV pool; bypass CUDA FlashMLA sparse-prefill staging.
+        return False
 
     def make_core_attn_metadata(
         self,

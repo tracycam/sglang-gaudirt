@@ -273,17 +273,29 @@ def _topk_gaudi(
     *,
     num_token_non_padded=None,
     expert_location_dispatch_info=None,
+    dynamic_expert_bias=None,
+    router_logits_partials=None,
 ):
     """Native 0-LUT VPU TopK router on Gaudi2 (`torch.ops.gaudi.moe_router_topk_out`)."""
     from sglang.srt.layers.moe.topk import StandardTopKOutput
 
     cfg = self.topk_config
     scoring = str(cfg.scoring_func or "softmax").lower()
+    num_shared_slots = int(
+        getattr(
+            cfg,
+            "num_fused_shared_experts",
+            getattr(cfg, "num_shared_topk_slots", 0),
+        )
+        or 0
+    )
     if (
         cfg.use_grouped_topk
         or cfg.custom_routing_function is not None
-        or cfg.num_fused_shared_experts > 0
+        or num_shared_slots > 0
         or expert_location_dispatch_info is not None
+        or dynamic_expert_bias is not None
+        or router_logits_partials is not None
         or scoring not in ("softmax", "sigmoid", "sqrtsoftplus", "sqrt_softplus")
         or router_logits.dim() != 2
         or router_logits.dtype not in (torch.float32, torch.bfloat16)
@@ -303,9 +315,14 @@ def _topk_gaudi(
     if cb is not None:
         cb = cb if (cb.device == dev and cb.dtype == torch.float32 and cb.is_contiguous()) else cb.to(device=dev, dtype=torch.float32).contiguous()
 
-    routed_scale = float(cfg.routed_scaling_factor) if cfg.routed_scaling_factor is not None else 1.0
-    if cfg.apply_routed_scaling_factor_on_output:
-        routed_scale = 1.0
+    routed_scale = (
+        float(cfg.routed_scaling_factor)
+        if (
+            cfg.apply_routed_scaling_factor_on_output
+            and cfg.routed_scaling_factor is not None
+        )
+        else 1.0
+    )
 
     out_w = torch.empty((T, K), dtype=torch.float32, device=dev)
     out_ids = torch.empty((T, K), dtype=torch.int32, device=dev)
@@ -315,7 +332,8 @@ def _topk_gaudi(
     out = StandardTopKOutput(
         topk_weights=out_w, topk_ids=out_ids, router_logits=router_logits
     )
-    return self._apply_waterfill(out, T)
+    apply_waterfill = getattr(self, "_apply_waterfill", None)
+    return apply_waterfill(out, T) if apply_waterfill is not None else out
 
 
 def _unquantized_moe_gaudi(self, layer: torch.nn.Module, dispatch_output):
@@ -369,7 +387,13 @@ def _unquantized_moe_gaudi(self, layer: torch.nn.Module, dispatch_output):
             getattr(cfg, "activation", "silu") if cfg is not None else "silu"
         )
         clamp_limit = float(
-            (getattr(cfg, "gemm1_clamp_limit", None) if cfg is not None else None) or 0.0
+            (
+                getattr(cfg, "gemm1_clamp_limit", None)
+                or getattr(cfg, "swiglu_limit", None)
+                or 0.0
+            )
+            if cfg is not None
+            else 0.0
         )
         num_local = int(layer.w13_weight.shape[0])
         num_global = max(int(getattr(layer, "num_experts", num_local)), num_local)

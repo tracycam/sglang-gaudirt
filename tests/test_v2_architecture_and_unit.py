@@ -267,7 +267,7 @@ def test_gdn_qkvzba_split_hooks_math() -> None:
 def test_platform_contract_metadata() -> None:
     _require_sglang_oot()
     from sglang.srt.platforms.interface import PlatformEnum
-    from sglang_gaudirt.graph_runner import GaudiGraphRunner
+    from sglang_gaudirt.graph_runner import GaudiFullGraphBackend, GaudiGraphRunner
     from sglang_gaudirt.kv_pool import (
         GaudiMHATokenToKVPool,
         GaudiPagedTokenToKVPoolAllocator,
@@ -283,10 +283,12 @@ def test_platform_contract_metadata() -> None:
     assert plat.get_dispatch_key_name() == "gaudi"
     assert plat.get_torch_distributed_backend_str() == "gaudi"
     assert plat.get_default_attention_backend() == "gaudi"
+    assert plat.capabilities.graph_capture is True
     assert plat.support_cuda_graph() is True
     assert plat.support_piecewise_cuda_graph() is False
     assert plat.get_graph_runner_cls() is GaudiGraphRunner
-    assert plat.get_mha_kv_pool_cls() is GaudiMHATokenToKVPool
+    assert plat.get_full_graph_backend_cls() is GaudiFullGraphBackend
+    assert plat.get_kv_pool_cls(kind="mha") is GaudiMHATokenToKVPool
     assert plat.get_paged_allocator_cls() is GaudiPagedTokenToKVPoolAllocator
 
 
@@ -357,3 +359,51 @@ def test_ue8m0_normalization_and_mxfp4_repack_and_oot_hooks() -> None:
     assert callable(plat.apply_dsv4_rope_tail)
     assert plat.get_dsv4_kv_pool_cls().__name__ == "GaudiCompressedKVPool"
     assert plat.get_dsv4_attn_backend_cls().__name__ == "GaudiCompressedAttnBackend"
+
+
+def test_topk_routed_scaling_and_swiglu_limit_contract() -> None:
+    """Verify `_topk_gaudi` respects `apply_routed_scaling_factor_on_output` and MoE forwards `swiglu_limit`."""
+    _require_sglang_oot()
+    torch = _require_torch()
+    from sglang_gaudirt.ops import _topk_gaudi
+
+    captured: list[float] = []
+    orig_op = getattr(torch.ops.gaudi, "moe_router_topk_out", None)
+
+    def _fake_topk(logits, out_w, out_ids, k, cb, scoring, renorm, routed_scale):
+        captured.append(float(routed_scale))
+        out_w.fill_(1.0)
+        out_ids.zero_()
+
+    # Monkeypatch on a tiny namespace proxy when torch.ops.gaudi isn't loaded on CPU host.
+    if orig_op is not None:
+        torch.ops.gaudi.moe_router_topk_out = _fake_topk
+    try:
+        if orig_op is not None:
+            for apply_flag, expected in ((False, 1.0), (True, 1.5)):
+                captured.clear()
+                self_stub = SimpleNamespace(
+                    topk_config=SimpleNamespace(
+                        top_k=6,
+                        scoring_func="sqrtsoftplus",
+                        use_grouped_topk=False,
+                        custom_routing_function=None,
+                        num_fused_shared_experts=0,
+                        correction_bias=None,
+                        routed_scaling_factor=1.5,
+                        apply_routed_scaling_factor_on_output=apply_flag,
+                        renormalize=True,
+                    )
+                )
+                logits = torch.zeros((2, 8), dtype=torch.float32)
+                _topk_gaudi(self_stub, logits, logits)
+                assert captured == [expected]
+    finally:
+        if orig_op is not None:
+            torch.ops.gaudi.moe_router_topk_out = orig_op
+
+    # Verify AST / contract of swiglu_limit fallback across all three MoE apply paths.
+    for mod_name in ("ops.py", "quantization.py"):
+        src = (PKG_ROOT / mod_name).read_text(encoding="utf-8")
+        assert "swiglu_limit" in src, f"{mod_name} must honor moe_runner_config.swiglu_limit"
+

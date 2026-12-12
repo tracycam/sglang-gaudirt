@@ -429,11 +429,14 @@ def register_gaudi_hooks() -> None:
         _hook_resolve_decode_backend,
         HookType.AROUND,
     )
-    HookRegistry.register(
-        "sglang.srt.server_args.ServerArgs._validate_mamba_extra_buffer",
-        _hook_validate_mamba_extra_buffer,
-        HookType.AROUND,
-    )
+    from sglang.srt.server_args import ServerArgs
+
+    if hasattr(ServerArgs, "_validate_mamba_extra_buffer"):
+        HookRegistry.register(
+            "sglang.srt.server_args.ServerArgs._validate_mamba_extra_buffer",
+            _hook_validate_mamba_extra_buffer,
+            HookType.AROUND,
+        )
     HookRegistry.register(
         "sglang.srt.layers.attention.attention_registry.attn_backend_wrapper",
         _hook_attn_backend_wrapper,

@@ -9,7 +9,11 @@ from typing import TYPE_CHECKING, Any, Optional, Tuple, Union
 
 import torch
 
-from sglang.srt.platforms.interface import PlatformEnum, SRTPlatform
+from sglang.srt.platforms.interface import (
+    PlatformCapabilities,
+    PlatformEnum,
+    SRTPlatform,
+)
 
 if TYPE_CHECKING:
     from sglang.srt.server_args import ServerArgs
@@ -45,6 +49,7 @@ class GaudiSRTPlatform(SRTPlatform):
     device_name: str = "gaudi"
     device_type: str = "gaudi"
     device_control_env_var: str = "GAUDI_VISIBLE_DEVICES"
+    capabilities: PlatformCapabilities = PlatformCapabilities(graph_capture=True)
 
     _backend_initialized: bool = False
 
@@ -176,10 +181,17 @@ class GaudiSRTPlatform(SRTPlatform):
 
         return GaudiGraphRunner
 
-    def get_mha_kv_pool_cls(self) -> type:
-        from sglang_gaudirt.kv_pool import GaudiMHATokenToKVPool
+    def get_full_graph_backend_cls(self) -> type:
+        from sglang_gaudirt.graph_runner import GaudiFullGraphBackend
 
-        return GaudiMHATokenToKVPool
+        return GaudiFullGraphBackend
+
+    def get_kv_pool_cls(self, *, kind: str) -> Optional[type]:
+        if kind == "mha":
+            from sglang_gaudirt.kv_pool import GaudiMHATokenToKVPool
+
+            return GaudiMHATokenToKVPool
+        return None
 
     def get_paged_allocator_cls(self) -> type:
         from sglang_gaudirt.kv_pool import GaudiPagedTokenToKVPoolAllocator
@@ -205,6 +217,15 @@ class GaudiSRTPlatform(SRTPlatform):
         from sglang_gaudirt.compressed_attention import GaudiCompressedKVPool
 
         return GaudiCompressedKVPool
+
+    def get_dsv4_kv_token_bytes(
+        self,
+        head_dim: int,
+        index_head_dim: int,
+        compress_ratio: int = 0,
+    ) -> tuple[int, int]:
+        # Matches GaudiSingleBF16KVPool (head_dim * 2B) & GaudiIndexerBF16Pool (index_head_dim * 2B).
+        return (int(head_dim) * 2, int(index_head_dim) * 2)
 
     def get_dsv4_attn_backend_cls(self):
         from sglang_gaudirt.compressed_attention import GaudiCompressedAttnBackend
@@ -285,12 +306,11 @@ class GaudiSRTPlatform(SRTPlatform):
 
     @contextmanager
     def rope_cache_initialization_context(self):
-        # Compute cos/sin tables accurately on CPU in FP32, then move once to Gaudi.
-        with torch.device("cpu"):
-            yield
+        # Gaudi2 executes pow/cos/sin/polar natively in FP32 with full accuracy on device.
+        yield
 
     def prepare_rope_cache(self, cache: torch.Tensor) -> torch.Tensor:
-        out = cache.to(torch.bfloat16).contiguous()
+        out = cache.contiguous() if cache.is_complex() else cache.to(torch.bfloat16).contiguous()
         if hasattr(torch, "gaudi") and torch.gaudi.is_available():
             idx = int(torch.gaudi.current_device())
             if torch.gaudi.is_initialized(idx):
@@ -300,21 +320,70 @@ class GaudiSRTPlatform(SRTPlatform):
     # ── ServerArgs Defaults & Backend Initialization ──────────────────────────
 
     def apply_server_args_defaults(self, server_args: "ServerArgs") -> None:
+        import json
+        import os
+        from sglang.srt.environ import envs
         from sglang.srt.model_executor.cuda_graph_config import Backend
 
         if server_args.device != "gaudi":
             server_args.device = "gaudi"
 
-        # Gaudi2 HND paged attention natively uses page_size=16 (or larger power of 2).
-        if server_args.page_size is None or server_args.page_size == 1:
-            server_args.page_size = 16
+        # Detect compressed-KV / multi-stream architectures structurally from config.json
+        # so defaults align with page_size=256, compressed attention, and Host PMMU tables.
+        is_compressed_kv = server_args.attention_backend == "dsv4"
+        has_engram = False
+        model_path = getattr(server_args, "model_path", None)
+        if isinstance(model_path, str):
+            cfg_path = os.path.join(model_path, "config.json")
+            if os.path.isfile(cfg_path):
+                try:
+                    with open(cfg_path, "r", encoding="utf-8") as fh:
+                        hf_raw = json.load(fh)
+                    tc = hf_raw.get("text_config") if isinstance(hf_raw.get("text_config"), dict) else hf_raw
+                    if (
+                        tc.get("compress_ratios")
+                        or tc.get("kv_source_layer_ids")
+                        or tc.get("hc_mult")
+                    ):
+                        is_compressed_kv = True
+                    if tc.get("engram_layer_ids") or hf_raw.get("engram_layer_ids"):
+                        has_engram = True
+                except Exception:
+                    pass
 
-        if server_args.attention_backend is None:
-            server_args.attention_backend = "gaudi"
+        if is_compressed_kv:
+            if server_args.page_size is None or server_args.page_size == 1:
+                server_args.page_size = 256
+            if server_args.attention_backend is None:
+                server_args.attention_backend = "dsv4"
+            if server_args.kv_cache_dtype in (None, "auto"):
+                server_args.kv_cache_dtype = "bfloat16"
+            if hasattr(envs, "SGLANG_FP8_PAGED_MQA_LOGITS_TORCH"):
+                if not envs.SGLANG_FP8_PAGED_MQA_LOGITS_TORCH.is_set():
+                    envs.SGLANG_FP8_PAGED_MQA_LOGITS_TORCH.set(True)
+                    os.environ.setdefault("SGLANG_FP8_PAGED_MQA_LOGITS_TORCH", "1")
+            if has_engram and hasattr(envs, "SGLANG_ENABLE_DSV41_ENGRAM_HOST_TABLE"):
+                if not envs.SGLANG_ENABLE_DSV41_ENGRAM_HOST_TABLE.is_set():
+                    envs.SGLANG_ENABLE_DSV41_ENGRAM_HOST_TABLE.set(True)
+                    os.environ.setdefault("SGLANG_ENABLE_DSV41_ENGRAM_HOST_TABLE", "1")
+            if has_engram and hasattr(envs, "SGLANG_DSV41_ENGRAM_HOST_TABLE_LAYOUT"):
+                if not envs.SGLANG_DSV41_ENGRAM_HOST_TABLE_LAYOUT.is_set():
+                    # Anonymous per-rank shards use 2 MiB THP + 1/TP Host PMMU span
+                    # (standard Linux leaves shmem THP disabled, causing 4 KiB PMMU stalls).
+                    envs.SGLANG_DSV41_ENGRAM_HOST_TABLE_LAYOUT.set("per_rank")
+                    os.environ.setdefault("SGLANG_DSV41_ENGRAM_HOST_TABLE_LAYOUT", "per_rank")
+        else:
+            # Gaudi2 HND paged attention natively uses page_size=16 (or larger power of 2).
+            if server_args.page_size is None or server_args.page_size == 1:
+                server_args.page_size = 16
+            if server_args.attention_backend is None:
+                server_args.attention_backend = "gaudi"
+
+        default_attn = server_args.attention_backend or "gaudi"
         if server_args.prefill_attention_backend is None:
-            server_args.prefill_attention_backend = "gaudi"
+            server_args.prefill_attention_backend = default_attn
         if server_args.decode_attention_backend is None:
-            server_args.decode_attention_backend = "gaudi"
+            server_args.decode_attention_backend = default_attn
 
         if server_args.sampling_backend is None:
             server_args.sampling_backend = "gaudi"

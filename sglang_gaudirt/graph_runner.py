@@ -29,11 +29,23 @@ logger = logging.getLogger(__name__)
 class GaudiFullGraphBackend(BaseCudaGraphBackend):
     """Captures the ENTIRE decode forward (including TP collectives) into ONE `torch.gaudi.graph` per shape."""
 
-    def __init__(self, cuda_graph_runner: "BaseCudaGraphRunner") -> None:
+    def __init__(
+        self,
+        cuda_graph_runner: "BaseCudaGraphRunner",
+        *,
+        enable_memory_saver: bool = False,
+        reuse_output_buffer: bool = False,
+        **_kwargs: Any,
+    ) -> None:
         self._graphs: Dict[Any, Any] = {}
         self._outputs: Dict[Any, Any] = {}
+        self._capture_inputs: Dict[Any, Any] = {}
         self._device_idx = int(torch.gaudi.current_device())
-        self._tp_group = cuda_graph_runner.model_runner.tp_group
+        self._tp_group = getattr(cuda_graph_runner.model_runner, "tp_group", None)
+        if self._tp_group is None:
+            from sglang.srt.runtime_context import get_parallel
+
+            self._tp_group = get_parallel().tp_group
 
     @contextmanager
     def capture_session(self, stream: Any):
@@ -63,6 +75,8 @@ class GaudiFullGraphBackend(BaseCudaGraphBackend):
 
         self._graphs[shape_key] = g
         self._outputs[shape_key] = out
+        if capture_inputs is not None:
+            self._capture_inputs[shape_key] = capture_inputs
 
     def can_run(self, forward_batch: "ForwardBatch", shape_key: "ShapeKey") -> bool:
         return shape_key in self._graphs
@@ -88,6 +102,7 @@ class GaudiFullGraphBackend(BaseCudaGraphBackend):
                 pass
         self._graphs.clear()
         self._outputs.clear()
+        self._capture_inputs.clear()
 
 
 class GaudiGraphRunner(DecodeCudaGraphRunner):
@@ -111,6 +126,16 @@ class GaudiGraphRunner(DecodeCudaGraphRunner):
             if seq_cpu is not None and seq_cpu.numel() > 0:
                 if int(seq_cpu.max().item()) + extra > int(bucket_limit):
                     return False
+            else:
+                seq_dev = getattr(forward_batch, "seq_lens", None)
+                max_ctx = getattr(self.attn_backend, "max_context_len", None)
+                if (
+                    seq_dev is not None
+                    and seq_dev.numel() > 0
+                    and (max_ctx is None or int(bucket_limit) < int(max_ctx))
+                ):
+                    if int(seq_dev.max().item()) + extra > int(bucket_limit):
+                        return False
         return True
 
     def execute(

@@ -165,7 +165,9 @@ def _quantize_bf16_to_gaudi_143_block128(
     return q.contiguous(), scale.to(torch.float32).contiguous()
 
 
-def prepare_w8a8_fp8_weight(layer: Module, strategy: str, scale_name: str) -> bool:
+def prepare_w8a8_fp8_weight(
+    layer: Module, strategy: str, scale_name: str, *, force_ue8m0: bool = False
+) -> bool:
     """Official `GaudiSRTPlatform.prepare_w8a8_fp8_weight` handler.
 
     Keeps linear weights in canonical `[N, K]` Gaudi2 `FP8_143` (max 240.0, no `.t()`
@@ -192,15 +194,25 @@ def prepare_w8a8_fp8_weight(layer: Module, strategy: str, scale_name: str) -> bo
             torch.gaudi.empty_cache()
         else:
             # Preserve exact micro-scaled Block-32 OCP UE8M0 scales without per-channel folding.
-            is_ue8m0 = (scale_t.element_size() == 1) or (
-                hasattr(torch, "float8_e8m0fnu")
-                and scale_t.dtype == torch.float8_e8m0fnu
+            is_ue8m0 = (
+                force_ue8m0
+                or (scale_t.element_size() == 1)
+                or (
+                    hasattr(torch, "float8_e8m0fnu")
+                    and scale_t.dtype == torch.float8_e8m0fnu
+                )
             )
             if is_ue8m0 and scale_t.dim() == 2:
                 bn = (N + int(scale_t.shape[0]) - 1) // int(scale_t.shape[0])
                 bk = (K + int(scale_t.shape[1]) - 1) // int(scale_t.shape[1])
+                sc_raw = scale_t.data
+                if sc_raw.element_size() != 1:
+                    # Recover exact 8-bit UE8M0 exponent from IEEE-754 FP32 powers-of-2
+                    # (u in [1..254] -> exp bits == u; u == 0 subnormal 2^-127 -> exp bits == 0).
+                    s_i32 = sc_raw.detach().to(device="cpu", dtype=torch.float32).contiguous().view(torch.int32)
+                    sc_raw = ((s_i32 >> 23) & 0xFF).to(torch.uint8)
                 w_norm, sc_u8 = normalize_e4m3fn_to_gaudi_143_ue8m0(
-                    w, scale_t.data, bn, bk
+                    w, sc_raw, bn, bk
                 )
                 layer.weight = Parameter(w_norm, requires_grad=False)
                 setattr(layer, scale_name, Parameter(sc_u8, requires_grad=False))
@@ -457,7 +469,11 @@ class GaudiFp8MoEMethod(Fp8MoEMethod):
             w_f32 = torch.ones_like(w_f32)
 
         act_mode = map_sglang_moe_act(getattr(cfg, "activation", "silu"))
-        clamp_limit = float(getattr(cfg, "gemm1_clamp_limit", None) or 0.0)
+        clamp_limit = float(
+            getattr(cfg, "gemm1_clamp_limit", None)
+            or getattr(cfg, "swiglu_limit", None)
+            or 0.0
+        )
         num_local = int(layer.w13_weight.shape[0])
         num_global = max(int(getattr(layer, "num_experts", num_local)), num_local)
 
@@ -496,7 +512,12 @@ class GaudiFp8LinearMethod(Fp8LinearMethod):
             else "weight_scale"
         )
         strategy = "block" if self.block_quant else "channel"
-        prepare_w8a8_fp8_weight(layer, strategy, scale_name)
+        qc = getattr(self, "quant_config", None)
+        is_ue8m0 = (
+            str(getattr(qc, "scale_fmt", "") or "").lower() == "ue8m0"
+            or (self.weight_block_size == [32, 32])
+        )
+        prepare_w8a8_fp8_weight(layer, strategy, scale_name, force_ue8m0=is_ue8m0)
 
     def apply(
         self,
@@ -524,6 +545,32 @@ class GaudiMxFp4MoEMethod(Fp8MoEMethod):
     with zero FP8/BF16 dequantization bloat.
     """
 
+    def create_weights(
+        self,
+        layer: Module,
+        num_experts: int,
+        hidden_size: int,
+        intermediate_size_per_partition: int,
+        params_dtype: torch.dtype,
+        with_bias: bool = False,
+        **extra_weight_attrs,
+    ):
+        Fp8MoEMethod.create_fp8_moe_weight_(
+            layer=layer,
+            num_experts=num_experts,
+            hidden_size=hidden_size,
+            intermediate_size_per_partition=intermediate_size_per_partition,
+            block_quant=self.block_quant,
+            quant_config=self.quant_config,
+            use_mxfp8=self.use_mxfp8,
+            is_checkpoint_fp8_serialized=self.quant_config.is_checkpoint_fp8_serialized,
+            is_fp4_expert=True,
+            params_dtype=params_dtype,
+            with_bias=with_bias,
+            fp4_scale_dtype=torch.float8_e8m0fnu,
+            **extra_weight_attrs,
+        )
+
     def create_moe_runner(self, layer: torch.nn.Module, moe_runner_config) -> None:
         self.moe_runner_config = moe_runner_config
 
@@ -531,57 +578,61 @@ class GaudiMxFp4MoEMethod(Fp8MoEMethod):
         dev = layer.w13_weight.device
         w13 = layer.w13_weight.data
         w2 = layer.w2_weight.data
+        has_inv = hasattr(layer, "w13_weight_scale_inv")
         s13 = (
             layer.w13_weight_scale_inv.data
-            if hasattr(layer, "w13_weight_scale_inv")
+            if has_inv
             else layer.w13_weight_scale.data
         )
         s2 = (
             layer.w2_weight_scale_inv.data
-            if hasattr(layer, "w2_weight_scale_inv")
+            if has_inv
             else layer.w2_weight_scale.data
         )
 
-        # Repack expert-by-expert on CPU in small chunks to avoid peak HBM spikes.
         E = int(w13.shape[0])
         N13, half_H = int(w13.shape[1]), int(w13.shape[2])
-        H, half_I = int(w2.shape[1]), int(w2.shape[2])
+        H = half_H * 2
+        N2, half_I = int(w2.shape[1]), int(w2.shape[2])
         I = half_I * 2
 
-        w13_kn_cpu = torch.empty((E, H, N13 // 2), dtype=torch.uint8)
-        s13_kn_cpu = torch.empty((E, H // 32, N13), dtype=torch.uint8)
-        w2_kn_cpu = torch.empty((E, I, H // 2), dtype=torch.uint8)
-        s2_kn_cpu = torch.empty((E, I // 32, H), dtype=torch.uint8)
-
-        chunk_e = 16
-        for e0 in range(0, E, chunk_e):
-            e1 = min(E, e0 + chunk_e)
-            w13_c, s13_c = repack_mxfp4_nk_to_gaudirt_kn(
-                w13[e0:e1].cpu(), s13[e0:e1].cpu()
-            )
-            w13_kn_cpu[e0:e1].copy_(w13_c)
-            s13_kn_cpu[e0:e1].copy_(s13_c)
-            w2_c, s2_c = repack_mxfp4_nk_to_gaudirt_kn(
-                w2[e0:e1].cpu(), s2[e0:e1].cpu()
-            )
-            w2_kn_cpu[e0:e1].copy_(w2_c)
-            s2_kn_cpu[e0:e1].copy_(s2_c)
-
-        # Release original HBM weights BEFORE allocating repacked tensors on device!
-        del w13, w2, s13, s2
-        layer.w13_weight = Parameter(torch.empty(0, dtype=torch.uint8), requires_grad=False)
-        layer.w2_weight = Parameter(torch.empty(0, dtype=torch.uint8), requires_grad=False)
-        if hasattr(layer, "w13_weight_scale_inv"):
-            layer.w13_weight_scale_inv = Parameter(torch.empty(0, dtype=torch.uint8), requires_grad=False)
-            layer.w2_weight_scale_inv = Parameter(torch.empty(0, dtype=torch.uint8), requires_grad=False)
         if dev.type == "gaudi":
+            # Pure on-device 24-core 0-LUT vectorized repack directly in HBM:
+            # zero D2H, zero Host RAM, zero H2D; release w13 before allocating w2_kn
+            # so peak transient HBM is bounded by a single gate-up weight tensor (~0.85 GiB).
+            w13_c = w13.contiguous().view(torch.uint8)
+            s13_c = s13.contiguous().view(torch.uint8)
+            w13_kn = torch.empty((E, H, N13 // 2), dtype=torch.uint8, device=dev)
+            s13_kn = torch.empty((E, H // 32, N13), dtype=torch.uint8, device=dev)
+            torch.ops.gaudi.repack_mxfp4_nk_to_kn_out(w13_c, s13_c, w13_kn, s13_kn, 32)
+            layer.w13_weight = Parameter(w13_kn, requires_grad=False)
+            layer._gaudi_w13_scale = Parameter(s13_kn, requires_grad=False)
+            if has_inv:
+                layer.w13_weight_scale_inv = layer._gaudi_w13_scale
+            del w13, s13, w13_c, s13_c
             torch.gaudi.empty_cache()
 
-        layer.w13_weight = Parameter(w13_kn_cpu.to(dev), requires_grad=False)
-        layer.w2_weight = Parameter(w2_kn_cpu.to(dev), requires_grad=False)
-        layer._gaudi_w13_scale = Parameter(s13_kn_cpu.to(dev), requires_grad=False)
-        layer._gaudi_w2_scale = Parameter(s2_kn_cpu.to(dev), requires_grad=False)
-        if hasattr(layer, "w13_weight_scale_inv"):
+            w2_c = w2.contiguous().view(torch.uint8)
+            s2_c = s2.contiguous().view(torch.uint8)
+            w2_kn = torch.empty((E, I, N2 // 2), dtype=torch.uint8, device=dev)
+            s2_kn = torch.empty((E, I // 32, N2), dtype=torch.uint8, device=dev)
+            torch.ops.gaudi.repack_mxfp4_nk_to_kn_out(w2_c, s2_c, w2_kn, s2_kn, 32)
+            layer.w2_weight = Parameter(w2_kn, requires_grad=False)
+            layer._gaudi_w2_scale = Parameter(s2_kn, requires_grad=False)
+            if has_inv:
+                layer.w2_weight_scale_inv = layer._gaudi_w2_scale
+            del w2, s2, w2_c, s2_c
+            torch.gaudi.empty_cache()
+            return
+
+        # CPU fallback for host unit tests.
+        w13_kn, s13_kn = repack_mxfp4_nk_to_gaudirt_kn(w13, s13)
+        w2_kn, s2_kn = repack_mxfp4_nk_to_gaudirt_kn(w2, s2)
+        layer.w13_weight = Parameter(w13_kn, requires_grad=False)
+        layer.w2_weight = Parameter(w2_kn, requires_grad=False)
+        layer._gaudi_w13_scale = Parameter(s13_kn, requires_grad=False)
+        layer._gaudi_w2_scale = Parameter(s2_kn, requires_grad=False)
+        if has_inv:
             layer.w13_weight_scale_inv = layer._gaudi_w13_scale
             layer.w2_weight_scale_inv = layer._gaudi_w2_scale
 
@@ -610,7 +661,11 @@ class GaudiMxFp4MoEMethod(Fp8MoEMethod):
             w_f32 = torch.ones_like(w_f32)
 
         act_mode = map_sglang_moe_act(getattr(cfg, "activation", "silu"))
-        clamp_limit = float(getattr(cfg, "gemm1_clamp_limit", None) or 0.0)
+        clamp_limit = float(
+            getattr(cfg, "gemm1_clamp_limit", None)
+            or getattr(cfg, "swiglu_limit", None)
+            or 0.0
+        )
         num_local = int(layer.w13_weight.shape[0])
         num_global = max(int(getattr(layer, "num_experts", num_local)), num_local)
 
@@ -647,9 +702,13 @@ class GaudiFp8Config(Fp8Config):
         return 0
 
     def get_quant_method(self, layer: torch.nn.Module, prefix: str):
-        from sglang.srt.layers.linear import LinearBase, UnquantizedLinearMethod
+        from sglang.srt.layers.linear import LinearBase
         from sglang.srt.layers.moe.fused_moe_triton import FusedMoE
         from sglang.srt.layers.quantization.unquant import UnquantizedFusedMoEMethod
+        try:
+            from sglang.srt.layers.quantization.unquant import UnquantizedLinearMethod
+        except ImportError:
+            from sglang.srt.layers.linear import UnquantizedLinearMethod
 
         if isinstance(layer, LinearBase):
             if is_layer_skipped(
