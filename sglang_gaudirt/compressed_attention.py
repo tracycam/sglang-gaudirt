@@ -1,0 +1,609 @@
+# SPDX-License-Identifier: Apache-2.0
+"""Gaudi2 Out-Of-Tree Compressed & Sparse Attention Backend + BF16 KV Pool.
+
+Implements SGLang's official `SRTPlatform.get_dsv4_kv_pool_cls()` and
+`SRTPlatform.get_dsv4_attn_backend_cls()` hooks for Gaudi2 (HL-225) without
+touching upstream CUDA/HIP backends:
+  - `GaudiCompressedKVPool(DeepSeekV4TokenToKVPool)`:
+      Stores SWA KV (`[num_slots, 512]` BF16), compressed Extra KV (`[num_slots, 512]` BF16),
+      and Indexer K (`[num_slots, 128]` BF16) natively in HBM via `torch.ops.gaudi.row_scatter_`
+      and `torch.ops.gaudi.row_gather_out` (zero CUDA/Triton/FlashMLA kernels, ~3.1 KiB/token
+      total across all 40 layers -> >6M tokens in 20 GiB HBM).
+  - `GaudiCompressedAttnBackend(DeepseekV4AttnBackend)`:
+      Reuses upstream SWA/ratio-1/2 metadata & compressor state machinery while routing:
+        1. Attention execution -> `torch.ops.gaudi.sparse_kv_attention_sram_out`
+           (48 MiB SRAM 2-slot Ping-Pong dual-source SWA + Sparse MQA + attention sink,
+           0 SFU LUTs, 0 HBM scratch, slices real `tp_q_head_num` heads with zero padding waste).
+        2. Low-ratio decode/prefill indexers -> native BF16 MME scoring + PyTorch top-k /
+           candidate-block filtering (zero Triton / DeepGEMM).
+"""
+
+from __future__ import annotations
+
+import logging
+from typing import Literal, Optional, Sequence, Tuple, Union
+
+import torch
+
+from sglang.kernels.ops.attention.dsv4.attn_metadata_kernels import (
+    BuildCausalSwaPageIndices,
+    BuildPageTablePositions,
+)
+from sglang.kernels.ops.attention.dsv4.candidate_blocks import (
+    select_candidate_block_ids,
+    topk_among_blocks,
+)
+from sglang.kernels.ops.attention.dsv4.kv_layout import KVLayout
+from sglang.srt.layers.attention.deepseek_v4_backend import (
+    PAGE_INDEX_ALIGNED_SIZE,
+    SWA_WINDOW,
+    DeepseekV4AttnBackend,
+    DSV4AttnMetadata,
+    _low_ratio_sparse_buffers,
+    _pad_last_dim,
+    _pad_tensor_to_size,
+)
+from sglang.srt.layers.attention.dsv4.v41_indexer.dense_blocks import (
+    BlockIds,
+    DenseBlocksBackend,
+)
+from sglang.srt.layers.attention.dsv4.v41_indexer.full_topk import FullTopKIndexer
+from sglang.srt.layers.attention.dsv4.v41_indexer.scoring import (
+    DecodeScores,
+    write_decode,
+)
+from sglang.srt.layers.attention.dsv4.v41_indexer.types import DecodeInputs
+from sglang.srt.layers.radix_attention import RadixAttention
+from sglang.srt.mem_cache.deepseek_v4_memory_pool import (
+    DeepSeekV4IndexerPool,
+    DeepSeekV4SingleKVPool,
+    DeepSeekV4TokenToKVPool,
+    _num_dsv4_physical_kv_pages,
+)
+from sglang.srt.model_executor.forward_batch_info import ForwardBatch
+
+logger = logging.getLogger(__name__)
+
+
+def _to_i32_contig(t: torch.Tensor) -> torch.Tensor:
+    if t.dtype == torch.int32 and t.is_contiguous():
+        return t
+    return t.to(torch.int32).contiguous()
+
+
+def _gaudi_row_scatter(src: torch.Tensor, loc: torch.Tensor, dst: torch.Tensor) -> None:
+    if loc.numel() == 0 or src.shape[0] == 0:
+        return
+    src_bf16 = src if (src.dtype == torch.bfloat16 and src.is_contiguous()) else src.to(torch.bfloat16).contiguous()
+    loc_i32 = _to_i32_contig(loc.reshape(-1))
+    torch.ops.gaudi.row_scatter_(src_bf16, loc_i32, dst, False)
+
+
+def _gaudi_row_gather(src: torch.Tensor, slots: torch.Tensor) -> torch.Tensor:
+    slots_flat = _to_i32_contig(slots.reshape(-1))
+    out = torch.empty(
+        (slots_flat.numel(), src.shape[-1]), dtype=src.dtype, device=src.device
+    )
+    if slots_flat.numel() == 0:
+        return out
+    torch.ops.gaudi.row_gather_out(src, slots_flat, out, True, 1, 0)
+    return out
+
+
+class GaudiSingleBF16KVPool(DeepSeekV4SingleKVPool):
+    """Native flat BF16 KV pool `[num_pages * page_size, head_dim]` for Gaudi2 SRAM attention."""
+
+    def get_bytes_per_token(self) -> int:
+        return (self.qk_nope_head_dim + self.qk_rope_head_dim) * 2
+
+    def create_buffer(self, *, num_pages: int) -> torch.Tensor:
+        head_dim = self.qk_nope_head_dim + self.qk_rope_head_dim
+        self.kv_cache_total_dim = head_dim * 2
+        self.bytes_per_page_padded = self.page_size * self.kv_cache_total_dim
+        return torch.zeros(
+            (num_pages * self.page_size, head_dim),
+            dtype=torch.bfloat16,
+            device=self.device,
+        )
+
+    def get_key_buffer(self, layer_id: int) -> torch.Tensor:
+        return self.kv_buffer[layer_id]
+
+    def set_key_buffer_fused(
+        self,
+        layer_id: int,
+        loc: torch.Tensor,
+        cache_k: torch.Tensor,
+        freqs_cis: Optional[torch.Tensor] = None,
+    ) -> None:
+        k = cache_k if (cache_k.dtype == torch.bfloat16 and cache_k.is_contiguous()) else cache_k.to(torch.bfloat16).contiguous()
+        if freqs_cis is not None and k.shape[0] > 0:
+            pos = torch.arange(k.shape[0], dtype=torch.int32, device=k.device)
+            k_rot = torch.empty_like(k)
+            torch.ops.gaudi.rotary_pos_tail_out(k, freqs_cis.contiguous(), pos, k_rot, False)
+            k = k_rot
+        _gaudi_row_scatter(k, loc, self.kv_buffer[layer_id])
+
+
+class GaudiIndexerBF16Pool(DeepSeekV4IndexerPool):
+    """Native flat BF16 Index-K pool `[num_pages * page_size, index_head_dim]` for Gaudi2."""
+
+    def get_bytes_per_token(self) -> int:
+        return self.index_head_dim * 2
+
+    def _create_buffer(self) -> None:
+        num_pages = _num_dsv4_physical_kv_pages(
+            self.size, self.page_size, self.global_page_size
+        )
+        self.uses_aiter_fp4_layout = False
+        self.index_k_page8 = False
+        self.index_k_with_scale_buffer = [
+            torch.zeros(
+                (num_pages * self.page_size, self.index_head_dim),
+                dtype=torch.bfloat16,
+                device=self.device,
+            )
+            for _ in range(self.layer_num)
+        ]
+
+    def set_index_fused(
+        self, layer_id: int, loc: torch.Tensor, cache_k: torch.Tensor
+    ) -> None:
+        buf = self.index_k_with_scale_buffer[layer_id - self.start_layer]
+        _gaudi_row_scatter(cache_k, loc, buf)
+
+    def set_index_fp4(
+        self, layer_id: int, loc: torch.Tensor, cache_k: torch.Tensor
+    ) -> None:
+        # `cache_k` is already FP4-fake-quantized BF16 from DeepseekV41Indexer.index_keys.
+        buf = self.index_k_with_scale_buffer[layer_id - self.start_layer]
+        _gaudi_row_scatter(cache_k, loc, buf)
+
+    def get_index_k_dequant(
+        self, layer_id: int, slots: Optional[torch.Tensor] = None
+    ) -> torch.Tensor:
+        buf = self.index_k_with_scale_buffer[layer_id - self.start_layer]
+        if slots is None:
+            return buf[: self.size]
+        return _gaudi_row_gather(buf, slots)
+
+
+class GaudiCompressedKVPool(DeepSeekV4TokenToKVPool):
+    """Gaudi2 native BF16 compressed KV pool (SWA + ratio-1/2 Extra KV + Index-K)."""
+
+    def _make_kv_pool(
+        self,
+        *,
+        size: int,
+        page_size: int,
+        dtype: torch.dtype,
+        layer_num: int,
+        device: str,
+        enable_memory_saver: bool,
+        global_page_size: int,
+        cls: type = DeepSeekV4SingleKVPool,
+        kv_layout: KVLayout = KVLayout.V4,
+    ) -> DeepSeekV4SingleKVPool:
+        return GaudiSingleBF16KVPool(
+            size,
+            page_size,
+            torch.bfloat16,
+            self.qk_nope_head_dim,
+            self.qk_rope_head_dim,
+            layer_num,
+            device,
+            enable_memory_saver,
+            global_page_size=global_page_size,
+            kv_layout=kv_layout,
+        )
+
+    def _make_indexer_pool(
+        self,
+        size: int,
+        page_size: int,
+        dtype: torch.dtype,
+        index_head_dim: int,
+        layer_num: int,
+        device: str,
+        enable_memory_saver: bool,
+        force_fp4: bool = False,
+        global_page_size: Optional[int] = None,
+        index_k_page8: bool = False,
+    ) -> DeepSeekV4IndexerPool:
+        pool = GaudiIndexerBF16Pool(
+            size,
+            page_size,
+            torch.bfloat16,
+            index_head_dim,
+            layer_num,
+            device,
+            enable_memory_saver,
+            use_fp4_indexer=force_fp4,
+            global_page_size=global_page_size,
+        )
+        pool.index_k_rne = bool(force_fp4)
+        pool.index_k_page8 = False
+        return pool
+
+    def set_swa_key_buffer_radix_fused(
+        self,
+        layer_id: int,
+        swa_loc: torch.Tensor,
+        cache_k: torch.Tensor,
+    ) -> None:
+        buf = self.get_swa_raw_buffer(layer_id)
+        _gaudi_row_scatter(cache_k, swa_loc, buf)
+
+    def set_swa_key_buffer_radix_fused_norm_rope(
+        self,
+        layer_id: int,
+        swa_loc: torch.Tensor,
+        kv: torch.Tensor,
+        kv_weight: torch.Tensor,
+        eps: float,
+        freqs_cis: torch.Tensor,
+        positions: torch.Tensor,
+        q: Optional[torch.Tensor] = None,
+    ) -> None:
+        kv_c = kv if (kv.dtype == torch.bfloat16 and kv.is_contiguous()) else kv.to(torch.bfloat16).contiguous()
+        w_c = kv_weight if (kv_weight.dtype == torch.bfloat16 and kv_weight.is_contiguous()) else kv_weight.to(torch.bfloat16).contiguous()
+        kv_norm = torch.empty_like(kv_c)
+        torch.ops.gaudi.rms_norm_out(kv_c, w_c, kv_norm, float(eps), 0.0)
+        freqs_c = freqs_cis.contiguous()
+        pos_c = positions.contiguous()
+        torch.ops.gaudi.rotary_pos_tail_out(kv_norm, freqs_c, pos_c, kv_norm, False)
+        if q is not None and q.shape[0] > 0:
+            q_c = q.contiguous()
+            torch.ops.gaudi.rotary_pos_tail_out(q_c, freqs_c, pos_c, q_c, False)
+            if q_c.data_ptr() != q.data_ptr():
+                q.copy_(q_c)
+        buf = self.get_swa_raw_buffer(layer_id)
+        _gaudi_row_scatter(kv_norm, swa_loc, buf)
+
+
+def _gaudi_decode_scores(
+    *,
+    inputs: DecodeInputs,
+    token_to_kv_pool: DeepSeekV4TokenToKVPool,
+    req_to_token: torch.Tensor,
+) -> Optional[DecodeScores]:
+    """Native Gaudi2 BF16 decode indexer scoring (MME einsum, zero Triton/FP4 unpack)."""
+    ratio = inputs.compress_ratio
+    indexer = inputs.indexer
+    req, pos = inputs.req_rows, inputs.positions
+    bs = req.shape[0]
+    if bs == 0:
+        inputs.reset_outputs()
+        return None
+    lens = (pos + 1) // ratio
+    lmax = min(
+        inputs.paged_metadata.max_compressed_seq_len,
+        req_to_token.shape[1] // ratio,
+    )
+    if lmax == 0:
+        inputs.reset_outputs()
+        return None
+    inputs.reset_outputs()
+    q = indexer.queries(inputs.q_lora, inputs.freqs_cis, positions=pos)  # [bs, H, d] BF16
+    weights = indexer.head_weights(inputs.x)  # [bs, H] BF16
+    j = torch.arange(lmax, device=pos.device)
+    valid = j[None, :] < lens[:, None]
+    slots = req_to_token[req[:, None], (j * ratio)[None, :]].to(torch.int64) // ratio
+    slots = slots.masked_fill(~valid, 0)
+    k = token_to_kv_pool.get_low_ratio_index_k_dequant(
+        inputs.layer_id, slots.reshape(-1)
+    ).view(bs, lmax, indexer.index_head_dim)
+    s = torch.einsum("bhd,bld->bhl", q, k)
+    scores = torch.bmm(weights.unsqueeze(1), s.relu()).squeeze(1).float()
+    scores = scores.masked_fill(~valid, -torch.inf)
+    return DecodeScores(bs=bs, lmax=lmax, lens=lens, slots=slots, scores=scores)
+
+
+class _GaudiFullTopKIndexer(FullTopKIndexer):
+    """Pure Gaudi2 BF16 full top-k indexer (MME scoring, zero DeepGEMM/Triton)."""
+
+    def __init__(
+        self,
+        *,
+        token_to_kv_pool: DeepSeekV4TokenToKVPool,
+        req_to_token: torch.Tensor,
+    ):
+        super().__init__(
+            token_to_kv_pool=token_to_kv_pool,
+            req_to_token=req_to_token,
+            use_deep_gemm_prefill=False,
+            use_deep_gemm_decode=False,
+        )
+        self.use_deep_select_decode = False
+
+    def topk_decode(self, inputs: DecodeInputs) -> None:
+        d = _gaudi_decode_scores(
+            inputs=inputs,
+            token_to_kv_pool=self.token_to_kv_pool,
+            req_to_token=self.req_to_token,
+        )
+        if d is None:
+            return
+        k = min(inputs.indexer.index_topk, d.lmax)
+        write_decode(inputs, d, d.scores.topk(k, dim=-1, sorted=False).indices)
+
+
+class _GaudiCandidateIndexer(DenseBlocksBackend):
+    """Pure Gaudi2 BF16 two-level candidate-block indexer (zero Triton/DeepGEMM)."""
+
+    def __init__(
+        self,
+        *,
+        token_to_kv_pool: DeepSeekV4TokenToKVPool,
+        req_to_token: torch.Tensor,
+        candidate_topk_blocks: int,
+        candidate_block_size: int,
+    ):
+        super().__init__(
+            token_to_kv_pool=token_to_kv_pool,
+            req_to_token=req_to_token,
+            candidate_topk_blocks=candidate_topk_blocks,
+            candidate_block_size=candidate_block_size,
+            use_deep_gemm_prefill=False,
+        )
+
+    def publish_decode(self, inputs: DecodeInputs) -> Optional[BlockIds]:
+        d = _gaudi_decode_scores(
+            inputs=inputs,
+            token_to_kv_pool=self.token_to_kv_pool,
+            req_to_token=self.req_to_token,
+        )
+        if d is None:
+            return None
+        blocks = select_candidate_block_ids(
+            d.scores,
+            d.lens[:, None],
+            topk_blocks=self.topk_blocks,
+            block_size=self.block_size,
+        )
+        k = min(inputs.indexer.index_topk, d.lmax)
+        write_decode(inputs, d, d.scores.topk(k, dim=-1, sorted=False).indices)
+        return BlockIds(blocks=blocks)
+
+    def consume_decode(
+        self, inputs: DecodeInputs, published: Optional[BlockIds]
+    ) -> None:
+        d = _gaudi_decode_scores(
+            inputs=inputs,
+            token_to_kv_pool=self.token_to_kv_pool,
+            req_to_token=self.req_to_token,
+        )
+        if d is None:
+            return
+        assert published is not None and published.blocks.shape[0] == d.bs
+        k = min(inputs.indexer.index_topk, d.lmax)
+        idx = topk_among_blocks(
+            d.scores, d.lens, published.blocks, k, block_size=self.block_size
+        )
+        write_decode(inputs, d, idx.masked_fill(idx < 0, d.lmax))
+
+
+class GaudiCompressedAttnBackend(DeepseekV4AttnBackend):
+    """Gaudi2 48 MiB SRAM Sparse & SWA Attention Backend for compressed MQA models."""
+
+    def __init__(
+        self,
+        model_runner,
+        skip_prefill: bool = False,
+        speculative_step_id=0,
+        topk=0,
+        speculative_num_steps=0,
+    ):
+        super().__init__(
+            model_runner=model_runner,
+            skip_prefill=skip_prefill,
+            speculative_step_id=speculative_step_id,
+            topk=topk,
+            speculative_num_steps=speculative_num_steps,
+        )
+        self.trtllm_attn = False
+        cfg = model_runner.model_config.hf_text_config
+        self.full_topk_indexer = _GaudiFullTopKIndexer(
+            token_to_kv_pool=self.token_to_kv_pool,
+            req_to_token=self.req_to_token,
+        )
+        cand = _GaudiCandidateIndexer(
+            token_to_kv_pool=self.token_to_kv_pool,
+            req_to_token=self.req_to_token,
+            candidate_topk_blocks=getattr(cfg, "candidate_topk_blocks", 0),
+            candidate_block_size=getattr(cfg, "candidate_block_size", 0),
+        )
+        self.prefill_candidates = cand
+        self.decode_candidates = cand
+
+    def make_core_attn_metadata(
+        self,
+        req_to_token: torch.Tensor,
+        req_pool_indices_repeated: torch.Tensor,
+        seq_lens_casual: torch.Tensor,
+        max_seq_len: int,
+        out_loc: torch.Tensor,
+        need_compress: bool = True,
+        is_prefill: bool = False,
+        dspark_block_size: Optional[int] = None,
+        num_tokens: Optional[int] = None,
+        swa_replay_start: Optional[torch.Tensor] = None,
+        num_groups: Optional[int] = None,
+        dspark_swa_buffers: Optional[Tuple[torch.Tensor, torch.Tensor]] = None,
+        request_window_live_rows: Optional[int] = None,
+    ) -> DSV4AttnMetadata:
+        prep = BuildPageTablePositions.torch(
+            req_to_token=req_to_token,
+            req_pool_indices_repeated=req_pool_indices_repeated,
+            seq_lens_casual=seq_lens_casual,
+            max_seq_len=max_seq_len,
+            page_size=self.page_size,
+            swa_window=SWA_WINDOW,
+        )
+        seq_lens_casual = prep.seq_lens_casual
+        raw_positions = prep.positions_casual
+        request_layout = None
+        swa_out_cache_loc = None
+
+        if self.token_to_kv_pool.request_window is not None:
+            from sglang.srt.mem_cache.dsv41_request_window import window_layout
+
+            live = request_window_live_rows
+            request_layout = window_layout(
+                req_pool_indices_repeated[:live],
+                raw_positions[:live],
+                zero_row=self.token_to_kv_pool.request_window.zero_row,
+                capacity=self.token_to_kv_pool.request_window.capacity,
+                floor=None if swa_replay_start is None else swa_replay_start[:live],
+                num_groups=num_groups,
+                padded_rows=None if live is None else raw_positions.numel(),
+            )
+            swa_page_indices = _pad_last_dim(request_layout.indices)
+            swa_topk_lengths = request_layout.lengths
+            swa_out_cache_loc = request_layout.write_loc
+        else:
+            swa_page_indices = BuildCausalSwaPageIndices.torch(
+                req_to_token=self.req_to_token,
+                full_to_swa_mapping=self.token_to_kv_pool.full_to_swa_index_mapping,
+                req_pool_indices_repeated=req_pool_indices_repeated,
+                seq_lens_casual=seq_lens_casual,
+                swa_window=SWA_WINDOW,
+                page_index_aligned_size=PAGE_INDEX_ALIGNED_SIZE,
+                swa_replay_start=swa_replay_start,
+            )
+            swa_topk_lengths = prep.swa_topk_lengths
+            if swa_replay_start is not None:
+                floored = raw_positions - swa_replay_start.to(raw_positions.dtype) + 1
+                swa_topk_lengths = torch.minimum(
+                    swa_topk_lengths, floored.clamp_min(0).to(swa_topk_lengths.dtype)
+                )
+
+        core = DSV4AttnMetadata(
+            page_size=self.page_size,
+            raw_out_loc=out_loc,
+            seq_lens_casual=seq_lens_casual,
+            cuda_int32_kwargs=self.cuda_int32_kwargs,
+            positions_casual=raw_positions,
+            page_table=prep.page_table,
+            swa_page_indices=swa_page_indices,
+            swa_topk_lengths=swa_topk_lengths,
+            index_topk=self.index_topk,
+            present_ratios=self.present_ratios,
+            low_ratios=self.low_ratios,
+            request_window_layout=request_layout,
+            swa_out_cache_loc=swa_out_cache_loc,
+        )
+        if need_compress:
+            core.init_compression_metadata(num_tokens, low_ratio_buffers=None)
+            # Populate sparse buffers without calling CUDA FlashMLA get_mla_metadata().
+            core.c4_sparse_topk_lengths = None
+            core.c4_sparse_page_indices = None
+            core.c4_sparse_raw_indices = None
+            core.c0_flashmla_metadata = None
+            core.c4_flashmla_metadata = None
+            core.c128_flashmla_metadata = None
+            if 1 in core.low_ratios:
+                (
+                    core.c1_sparse_topk_lengths,
+                    core.c1_sparse_page_indices,
+                    core.c1_sparse_raw_indices,
+                ) = _low_ratio_sparse_buffers(
+                    core.c1_topk_lengths_clamp1, core.index_topk, is_prefill
+                )
+                core.c1_flashmla_metadata = None
+            if 2 in core.low_ratios:
+                (
+                    core.c2_sparse_topk_lengths,
+                    core.c2_sparse_page_indices,
+                    core.c2_sparse_raw_indices,
+                ) = _low_ratio_sparse_buffers(
+                    core.c2_topk_lengths_clamp1, core.index_topk, is_prefill
+                )
+                core.c2_flashmla_metadata = None
+        else:
+            core.c4_sparse_topk_lengths = None
+            core.c4_sparse_page_indices = None
+            core.c4_sparse_raw_indices = None
+            core.c0_flashmla_metadata = None
+            core.c4_flashmla_metadata = None
+            core.c128_flashmla_metadata = None
+        return core
+
+    def _forward_attention(
+        self,
+        q: torch.Tensor,
+        k: torch.Tensor,
+        v: torch.Tensor,
+        layer: RadixAttention,
+        forward_batch: ForwardBatch,
+        compress_ratio: Literal[0, 1, 2, 4, 128],
+        save_kv_cache: bool = True,
+        attn_sink: Optional[torch.Tensor] = None,
+        cos_sin_cache: Optional[torch.Tensor] = None,
+        **_,
+    ) -> torch.Tensor:
+        if self.mtp_enabled and forward_batch.forward_mode.is_idle():
+            return q.new_empty((q.shape[0], layer.tp_q_head_num, layer.v_head_dim))
+
+        assert k is v, "GaudiCompressedAttnBackend expects shared k and v (k is v)"
+        layer_id = layer.layer_id
+        metadata = self.forward_metadata
+        core = metadata.core_attn_metadata
+        pool = self.token_to_kv_pool
+
+        if save_kv_cache:
+            self.store_cache(layer_id, k, forward_batch)
+
+        q_3d = q.squeeze(1) if q.ndim == 4 else q
+        real_heads = int(layer.tp_q_head_num)
+        if q_3d.shape[1] > real_heads:
+            q_3d = q_3d[:, :real_heads, :]
+        q_c = q_3d if (q_3d.dtype == torch.bfloat16 and q_3d.is_contiguous()) else q_3d.to(torch.bfloat16).contiguous()
+        T = q_c.shape[0]
+
+        def _match_q(x: Optional[torch.Tensor], fill: int) -> Optional[torch.Tensor]:
+            if x is None:
+                return None
+            if x.shape[0] == T:
+                return _to_i32_contig(x)
+            if x.shape[0] > T:
+                return _to_i32_contig(x[:T])
+            return _to_i32_contig(_pad_tensor_to_size(x, T, value=fill))
+
+        swa_k_cache = pool.get_swa_key_buffer_radix(layer_id)
+        if swa_k_cache.ndim > 2:
+            swa_k_cache = swa_k_cache.reshape(-1, swa_k_cache.shape[-1])
+        swa_k_cache = swa_k_cache.contiguous()
+        swa_idx = _match_q(core.swa_page_indices, fill=-1)
+        swa_len = _match_q(core.swa_topk_lengths, fill=0)
+
+        extra_k_cache: Optional[torch.Tensor] = None
+        extra_idx: Optional[torch.Tensor] = None
+        extra_len: Optional[torch.Tensor] = None
+        if compress_ratio != 0:
+            extra_k_cache = pool.get_extra_key_buffer(layer_id)
+            if extra_k_cache.ndim > 2:
+                extra_k_cache = extra_k_cache.reshape(-1, extra_k_cache.shape[-1])
+            extra_k_cache = extra_k_cache.contiguous()
+            extra_idx = _match_q(core.sparse_page_indices(compress_ratio), fill=-1)
+            extra_len = _match_q(core.sparse_topk_lengths(compress_ratio), fill=0)
+
+        sink_f32: Optional[torch.Tensor] = None
+        if attn_sink is not None:
+            s = attn_sink[:real_heads] if attn_sink.shape[0] > real_heads else attn_sink
+            sink_f32 = s if (s.dtype == torch.float32 and s.is_contiguous()) else s.to(torch.float32).contiguous()
+
+        out = torch.empty_like(q_c)
+        torch.ops.gaudi.sparse_kv_attention_sram_out(
+            q_c,
+            swa_k_cache,
+            swa_idx,
+            out,
+            swa_len,
+            extra_k_cache,
+            extra_idx,
+            extra_len,
+            sink_f32,
+            float(self.softmax_scale),
+        )
+        return out

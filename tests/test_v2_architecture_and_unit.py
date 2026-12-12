@@ -353,3 +353,7 @@ def test_ue8m0_normalization_and_mxfp4_repack_and_oot_hooks() -> None:
     assert callable(plat.apply_engram_gate)
     assert callable(plat.register_host_memory)
     assert callable(plat.apply_engram_gather)
+    assert plat.has_dsv4_rope_tail() is True
+    assert callable(plat.apply_dsv4_rope_tail)
+    assert plat.get_dsv4_kv_pool_cls().__name__ == "GaudiCompressedKVPool"
+    assert plat.get_dsv4_attn_backend_cls().__name__ == "GaudiCompressedAttnBackend"

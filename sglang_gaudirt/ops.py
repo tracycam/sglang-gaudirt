@@ -569,12 +569,16 @@ def gaudi_apply_silu_and_mul_clamp(
 
 
 def gaudi_apply_dsv4_wo_a(o: torch.Tensor, wo_a: torch.Tensor) -> torch.Tensor:
-    """Grouped BF16 projection `o [T, G, D] @ wo_a [G, R, D]^T -> [T, G, R]` via Gaudi2 MME 3D BMM."""
-    if o.shape[0] == 0:
-        return o.new_empty((0, int(wo_a.shape[0]), int(wo_a.shape[1])))
-    o_gtd = o.transpose(0, 1).contiguous()
-    w_gdr = wo_a.transpose(1, 2).contiguous()
-    return torch.bmm(o_gtd, w_gdr).transpose(0, 1).contiguous()
+    """Grouped BF16 projection `o [T, G, D] @ wo_a [G, R, D]^T -> [T, G, R]` via zero-copy MME 3D BMM."""
+    T, G, _ = o.shape
+    R = int(wo_a.shape[1])
+    if T == 0:
+        return o.new_empty((0, G, R))
+    o_c = o if o.is_contiguous() else o.contiguous()
+    w_c = wo_a if wo_a.is_contiguous() else wo_a.contiguous()
+    out = o_c.new_empty((T, G, R))
+    torch.bmm(o_c.transpose(0, 1), w_c.transpose(1, 2), out=out.transpose(0, 1))
+    return out
 
 
 def gaudi_apply_engram_gate(
@@ -642,6 +646,30 @@ def _u64_to_i64(addr: Optional[int]) -> Optional[int]:
         return None
     v = int(addr)
     return v - (1 << 64) if v >= (1 << 63) else v
+
+
+def gaudi_apply_dsv4_rope_tail(
+    x: torch.Tensor,
+    layer,
+    positions: torch.Tensor,
+    *,
+    inverse: bool = False,
+    quant_fp8_g32: bool = False,
+) -> torch.Tensor:
+    """Apply complex tail-slice RoPE (forward or inverse) via `rotary_pos_tail_out`."""
+    del quant_fp8_g32  # Gaudi2 keeps BF16 KV cache natively (zero FP8 KV quant noise).
+    orig_dtype = x.dtype
+    x_c = x if (x.dtype == torch.bfloat16 and x.is_contiguous()) else x.to(torch.bfloat16).contiguous()
+    # True in-place when x was already contiguous BF16 (only reads/writes the 64-elem tail!).
+    out = x_c if (x.dtype == torch.bfloat16 and x.is_contiguous()) else torch.empty_like(x_c)
+    freqs_c = layer.freqs_cis.contiguous()
+    pos_c = (
+        positions
+        if (positions.is_contiguous() and positions.dtype in (torch.int32, torch.int64))
+        else positions.to(torch.int32).contiguous()
+    )
+    torch.ops.gaudi.rotary_pos_tail_out(x_c, freqs_c, pos_c, out, bool(inverse))
+    return out if orig_dtype == torch.bfloat16 else out.to(orig_dtype)
 
 
 def gaudi_apply_engram_gather(

@@ -201,6 +201,38 @@ class GaudiSRTPlatform(SRTPlatform):
 
         return gaudi_apply_dsv4_wo_a(o, wo_a)
 
+    def get_dsv4_kv_pool_cls(self):
+        from sglang_gaudirt.compressed_attention import GaudiCompressedKVPool
+
+        return GaudiCompressedKVPool
+
+    def get_dsv4_attn_backend_cls(self):
+        from sglang_gaudirt.compressed_attention import GaudiCompressedAttnBackend
+
+        return GaudiCompressedAttnBackend
+
+    def has_dsv4_rope_tail(self) -> bool:
+        return True
+
+    def apply_dsv4_rope_tail(
+        self,
+        x: torch.Tensor,
+        layer,
+        positions: torch.Tensor,
+        *,
+        inverse: bool = False,
+        quant_fp8_g32: bool = False,
+    ) -> torch.Tensor:
+        from sglang_gaudirt.ops import gaudi_apply_dsv4_rope_tail
+
+        return gaudi_apply_dsv4_rope_tail(
+            x,
+            layer,
+            positions,
+            inverse=inverse,
+            quant_fp8_g32=quant_fp8_g32,
+        )
+
     def apply_engram_gate(
         self,
         x: torch.Tensor,
