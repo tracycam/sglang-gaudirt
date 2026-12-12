@@ -21,7 +21,11 @@ import torch
 from torch.nn import Module
 from torch.nn.parameter import Parameter
 
-from sglang.srt.layers.quantization.fp8 import Fp8Config, Fp8MoEMethod
+from sglang.srt.layers.quantization.fp8 import (
+    Fp8Config,
+    Fp8LinearMethod,
+    Fp8MoEMethod,
+)
 from sglang.srt.layers.quantization.utils import convert_to_channelwise, is_layer_skipped
 
 logger = logging.getLogger(__name__)
@@ -49,6 +53,87 @@ def normalize_e4m3fn_to_gaudi_143(
         s_f32 = s_f32 * 2.0
         return w_143.to(weight.device).contiguous(), s_f32.contiguous()
     return weight.contiguous(), s_f32.contiguous()
+
+
+def normalize_e4m3fn_to_gaudi_143_ue8m0(
+    weight: torch.Tensor,
+    scale_u8: torch.Tensor,
+    block_n: int,
+    block_k: int,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Ensure every OCP E4M3FN byte is finite in Gaudi2 IEEE-143 while preserving UE8M0 scales.
+
+    For any `[block_n, block_k]` block containing `e == 15` (`(byte & 0x7F) >= 0x78`),
+    dividing block weights by exact power-of-2 (`0.5`) and incrementing `scale_u8 += 1`
+    keeps all normal exponents `e >= 2` bit-exact (`448.0 -> 224.0 <= 240.0`) with zero
+    requantization loss. Blocks without `e == 15` remain untouched.
+    """
+    dev = weight.device
+    N, K = int(weight.shape[0]), int(weight.shape[1])
+    nb = (N + block_n - 1) // block_n
+    kb = (K + block_k - 1) // block_k
+
+    w_cpu = weight.detach().cpu() if dev.type != "cpu" else weight.detach()
+    s_u8 = scale_u8.detach().cpu().view(torch.uint8).reshape(nb, kb).clone()
+    abs_bits = w_cpu.view(torch.uint8) & 0x7F
+    if not bool((abs_bits >= 0x78).any().item()):
+        return weight.contiguous(), s_u8.to(dev).contiguous()
+
+    pad_n = nb * block_n - N
+    pad_k = kb * block_k - K
+    has_e15_elem = abs_bits >= 0x78
+    if pad_n > 0 or pad_k > 0:
+        has_e15_elem = torch.nn.functional.pad(has_e15_elem, (0, pad_k, 0, pad_n), value=False)
+    blk_has_e15 = has_e15_elem.view(nb, block_n, kb, block_k).any(dim=(1, 3))
+    can_inc = blk_has_e15 & (s_u8 < 254)
+    clamp_only = blk_has_e15 & (~can_inc)
+
+    w_f32 = w_cpu.to(torch.float32)
+    if bool(can_inc.any().item()):
+        inc_mask = (
+            can_inc.repeat_interleave(block_n, 0).repeat_interleave(block_k, 1)[:N, :K]
+        )
+        w_f32 = torch.where(inc_mask, w_f32 * 0.5, w_f32)
+        s_u8 = torch.where(can_inc, s_u8 + 1, s_u8)
+    if bool(clamp_only.any().item()):
+        cl_mask = (
+            clamp_only.repeat_interleave(block_n, 0).repeat_interleave(block_k, 1)[:N, :K]
+        )
+        w_f32 = torch.where(cl_mask, w_f32.clamp(-GAUDI2_FP8_MAX, GAUDI2_FP8_MAX), w_f32)
+
+    w_143 = w_f32.clamp(-GAUDI2_FP8_MAX, GAUDI2_FP8_MAX).to(torch.float8_e4m3fn)
+    return w_143.to(dev).contiguous(), s_u8.to(dev).contiguous()
+
+
+def repack_mxfp4_nk_to_gaudirt_kn(
+    w_nk: torch.Tensor, scale_nk: torch.Tensor
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Repack OCP MXFP4 `[..., N, K//2]` (lo=even k, hi=odd k) + `[..., N, K//32]` UE8M0
+    into GaudiRT canonical `[..., K, N//2]` uint8 (lo=even n, hi=odd n) + `[..., K//32, N]` uint8.
+
+    Uses a pure bit-level 2x2 nibble transpose with zero float32 dequantization bloat.
+    """
+    w_u8 = w_nk.detach().view(torch.uint8)
+    s_u8 = scale_nk.detach().view(torch.uint8)
+    leading = w_u8.shape[:-2]
+    N = int(w_u8.shape[-2])
+    half_k = int(w_u8.shape[-1])
+    K = half_k * 2
+    if (N % 2) != 0:
+        raise ValueError(f"MXFP4 repack requires even N, got N={N}")
+
+    # Pair adjacent output rows (2*c, 2*c+1) and swap K/N nibbles:
+    #   even k (2*j): lo = r0_lo, hi = r1_lo
+    #   odd  k (2*j+1): lo = r0_hi, hi = r1_hi
+    wp = w_u8.reshape(*leading, N // 2, 2, half_k)
+    r0 = wp[..., 0, :]
+    r1 = wp[..., 1, :]
+    k_even = (r0 & 0x0F) | ((r1 & 0x0F) << 4)
+    k_odd = ((r0 >> 4) & 0x0F) | (r1 & 0xF0)
+    w_nk_swapped = torch.stack((k_even, k_odd), dim=-1).reshape(*leading, N // 2, K)
+    w_kn = w_nk_swapped.transpose(-2, -1).contiguous()
+    s_kn = s_u8.transpose(-2, -1).contiguous()
+    return w_kn, s_kn
 
 
 def _quantize_bf16_to_gaudi_143_block128(
@@ -106,6 +191,24 @@ def prepare_w8a8_fp8_weight(layer: Module, strategy: str, scale_name: str) -> bo
             del w, w_bf16
             torch.gaudi.empty_cache()
         else:
+            # Preserve exact micro-scaled Block-32 OCP UE8M0 scales without per-channel folding.
+            is_ue8m0 = (scale_t.element_size() == 1) or (
+                hasattr(torch, "float8_e8m0fnu")
+                and scale_t.dtype == torch.float8_e8m0fnu
+            )
+            if is_ue8m0 and scale_t.dim() == 2:
+                bn = (N + int(scale_t.shape[0]) - 1) // int(scale_t.shape[0])
+                bk = (K + int(scale_t.shape[1]) - 1) // int(scale_t.shape[1])
+                w_norm, sc_u8 = normalize_e4m3fn_to_gaudi_143_ue8m0(
+                    w, scale_t.data, bn, bk
+                )
+                layer.weight = Parameter(w_norm, requires_grad=False)
+                setattr(layer, scale_name, Parameter(sc_u8, requires_grad=False))
+                del w
+                torch.gaudi.empty_cache()
+                layer.input_scale = None
+                return True
+
             s_cpu = scale_t.data.detach().to(device="cpu", dtype=torch.float32)
             # Check K-block dynamic range per row strip: when max/min <= 16x (4 bits out of
             # Gaudi2 FP8_143's 17-octave range — true for 99.9%+ of real LLM weights, typically
@@ -225,15 +328,23 @@ def gaudi_w8a8_block_fp8_linear(
     block_n = int(block_size[0])
     block_k = int(block_size[1])
     x_c = input if (input.dtype == torch.bfloat16 and input.is_contiguous()) else input.to(torch.bfloat16).contiguous()
-    ws = weight_scale if (weight_scale.dtype == torch.float32 and weight_scale.is_contiguous()) else weight_scale.to(torch.float32).contiguous()
     b_in = None
     if bias is not None:
         b_in = bias if (bias.is_contiguous() and bias.dtype in (torch.bfloat16, torch.float32)) else bias.to(torch.bfloat16).contiguous()
 
     out = torch.empty(out_shape, dtype=torch.bfloat16, device=x_c.device)
-    torch.ops.gaudi.block_fp8_linear_out(
-        x_c, weight, ws, out, b_in, None, block_n, block_k, GAUDI2_FP8_MAX
-    )
+    if block_k == 32 or weight_scale.element_size() == 1:
+        ws_u8 = weight_scale.view(torch.uint8)
+        if not ws_u8.is_contiguous():
+            ws_u8 = ws_u8.contiguous()
+        torch.ops.gaudi.block_fp8_ue8m0_linear_out(
+            x_c, weight, ws_u8, out, b_in, None, block_n, block_k
+        )
+    else:
+        ws = weight_scale if (weight_scale.dtype == torch.float32 and weight_scale.is_contiguous()) else weight_scale.to(torch.float32).contiguous()
+        torch.ops.gaudi.block_fp8_linear_out(
+            x_c, weight, ws, out, b_in, None, block_n, block_k, GAUDI2_FP8_MAX
+        )
     return out if orig_dtype == torch.bfloat16 else out.to(orig_dtype)
 
 
@@ -375,6 +486,159 @@ class GaudiFp8MoEMethod(Fp8MoEMethod):
         )
 
 
+class GaudiFp8LinearMethod(Fp8LinearMethod):
+    """Native Gaudi2 FP8 / Block-128 FP8 / Block-32 UE8M0 FP8 linear execution."""
+
+    def process_weights_after_loading(self, layer: Module) -> None:
+        scale_name = (
+            "weight_scale_inv"
+            if hasattr(layer, "weight_scale_inv")
+            else "weight_scale"
+        )
+        strategy = "block" if self.block_quant else "channel"
+        prepare_w8a8_fp8_weight(layer, strategy, scale_name)
+
+    def apply(
+        self,
+        layer: Module,
+        x: torch.Tensor,
+        bias: Optional[torch.Tensor] = None,
+    ) -> torch.Tensor:
+        scale = (
+            layer.weight_scale_inv
+            if hasattr(layer, "weight_scale_inv")
+            else layer.weight_scale
+        )
+        if self.block_quant and scale.dim() == 2:
+            block_size = self.weight_block_size or [128, 128]
+            return gaudi_w8a8_block_fp8_linear(
+                x, layer.weight, list(block_size), scale, None, bias
+            )
+        return gaudi_w8a8_fp8_linear(x, layer.weight, scale, None, None, bias)
+
+
+class GaudiMxFp4MoEMethod(Fp8MoEMethod):
+    """Native Gaudi2 OCP MXFP4 MoE execution backed by `torch.ops.gaudi.moe_routed_experts_out`.
+
+    Keeps experts in 4-bit MXFP4 (`[E, K, N/2]` uint8 + `[E, K/32, N]` UE8M0 uint8)
+    with zero FP8/BF16 dequantization bloat.
+    """
+
+    def create_moe_runner(self, layer: torch.nn.Module, moe_runner_config) -> None:
+        self.moe_runner_config = moe_runner_config
+
+    def process_weights_after_loading(self, layer: Module) -> None:
+        dev = layer.w13_weight.device
+        w13 = layer.w13_weight.data
+        w2 = layer.w2_weight.data
+        s13 = (
+            layer.w13_weight_scale_inv.data
+            if hasattr(layer, "w13_weight_scale_inv")
+            else layer.w13_weight_scale.data
+        )
+        s2 = (
+            layer.w2_weight_scale_inv.data
+            if hasattr(layer, "w2_weight_scale_inv")
+            else layer.w2_weight_scale.data
+        )
+
+        # Repack expert-by-expert on CPU in small chunks to avoid peak HBM spikes.
+        E = int(w13.shape[0])
+        N13, half_H = int(w13.shape[1]), int(w13.shape[2])
+        H, half_I = int(w2.shape[1]), int(w2.shape[2])
+        I = half_I * 2
+
+        w13_kn_cpu = torch.empty((E, H, N13 // 2), dtype=torch.uint8)
+        s13_kn_cpu = torch.empty((E, H // 32, N13), dtype=torch.uint8)
+        w2_kn_cpu = torch.empty((E, I, H // 2), dtype=torch.uint8)
+        s2_kn_cpu = torch.empty((E, I // 32, H), dtype=torch.uint8)
+
+        chunk_e = 16
+        for e0 in range(0, E, chunk_e):
+            e1 = min(E, e0 + chunk_e)
+            w13_c, s13_c = repack_mxfp4_nk_to_gaudirt_kn(
+                w13[e0:e1].cpu(), s13[e0:e1].cpu()
+            )
+            w13_kn_cpu[e0:e1].copy_(w13_c)
+            s13_kn_cpu[e0:e1].copy_(s13_c)
+            w2_c, s2_c = repack_mxfp4_nk_to_gaudirt_kn(
+                w2[e0:e1].cpu(), s2[e0:e1].cpu()
+            )
+            w2_kn_cpu[e0:e1].copy_(w2_c)
+            s2_kn_cpu[e0:e1].copy_(s2_c)
+
+        # Release original HBM weights BEFORE allocating repacked tensors on device!
+        del w13, w2, s13, s2
+        layer.w13_weight = Parameter(torch.empty(0, dtype=torch.uint8), requires_grad=False)
+        layer.w2_weight = Parameter(torch.empty(0, dtype=torch.uint8), requires_grad=False)
+        if hasattr(layer, "w13_weight_scale_inv"):
+            layer.w13_weight_scale_inv = Parameter(torch.empty(0, dtype=torch.uint8), requires_grad=False)
+            layer.w2_weight_scale_inv = Parameter(torch.empty(0, dtype=torch.uint8), requires_grad=False)
+        if dev.type == "gaudi":
+            torch.gaudi.empty_cache()
+
+        layer.w13_weight = Parameter(w13_kn_cpu.to(dev), requires_grad=False)
+        layer.w2_weight = Parameter(w2_kn_cpu.to(dev), requires_grad=False)
+        layer._gaudi_w13_scale = Parameter(s13_kn_cpu.to(dev), requires_grad=False)
+        layer._gaudi_w2_scale = Parameter(s2_kn_cpu.to(dev), requires_grad=False)
+        if hasattr(layer, "w13_weight_scale_inv"):
+            layer.w13_weight_scale_inv = layer._gaudi_w13_scale
+            layer.w2_weight_scale_inv = layer._gaudi_w2_scale
+
+    def apply(self, layer: torch.nn.Module, dispatch_output):
+        from sglang.srt.layers.moe.token_dispatcher import StandardCombineInput
+
+        x = dispatch_output.hidden_states
+        topk_output = dispatch_output.topk_output
+        topk_weights = topk_output.topk_weights
+        topk_ids = topk_output.topk_ids
+        if x.numel() == 0:
+            return StandardCombineInput(hidden_states=torch.empty_like(x))
+
+        orig_dtype = x.dtype
+        x_in = x if (x.dtype == torch.bfloat16 and x.is_contiguous()) else x.to(torch.bfloat16).contiguous()
+        ids_i32 = topk_ids if (topk_ids.dtype == torch.int32 and topk_ids.is_contiguous()) else topk_ids.to(torch.int32).contiguous()
+        w_f32 = topk_weights if (topk_weights.dtype == torch.float32 and topk_weights.is_contiguous()) else topk_weights.to(torch.float32).contiguous()
+
+        cfg = self.moe_runner_config
+        if getattr(cfg, "apply_router_weight_on_input", False):
+            if int(ids_i32.shape[1]) != 1:
+                raise NotImplementedError(
+                    "apply_router_weight_on_input is only supported for top_k == 1"
+                )
+            x_in = (x_in * w_f32.to(x_in.dtype)).contiguous()
+            w_f32 = torch.ones_like(w_f32)
+
+        act_mode = map_sglang_moe_act(getattr(cfg, "activation", "silu"))
+        clamp_limit = float(getattr(cfg, "gemm1_clamp_limit", None) or 0.0)
+        num_local = int(layer.w13_weight.shape[0])
+        num_global = max(int(getattr(layer, "num_experts", num_local)), num_local)
+
+        out = torch.empty(x_in.shape, dtype=torch.bfloat16, device=x_in.device)
+        torch.ops.gaudi.moe_routed_experts_out(
+            x_in,
+            ids_i32,
+            w_f32,
+            layer.w13_weight,
+            layer.w2_weight,
+            out,
+            layer._gaudi_w13_scale,
+            layer._gaudi_w2_scale,
+            None,
+            num_global,
+            0,  # StandardDispatcher already remapped EP expert IDs to [0..num_local-1] / -1
+            num_local,
+            "mxfp4",
+            act_mode,
+            "auto",
+            0,
+            clamp_limit,
+        )
+        return StandardCombineInput(
+            hidden_states=out if orig_dtype == torch.bfloat16 else out.to(orig_dtype)
+        )
+
+
 class GaudiFp8Config(Fp8Config):
     """Official `GaudiSRTPlatform.get_quantization_config("fp8")` subclass."""
 
@@ -383,8 +647,16 @@ class GaudiFp8Config(Fp8Config):
         return 0
 
     def get_quant_method(self, layer: torch.nn.Module, prefix: str):
+        from sglang.srt.layers.linear import LinearBase, UnquantizedLinearMethod
         from sglang.srt.layers.moe.fused_moe_triton import FusedMoE
         from sglang.srt.layers.quantization.unquant import UnquantizedFusedMoEMethod
+
+        if isinstance(layer, LinearBase):
+            if is_layer_skipped(
+                prefix, self.ignored_layers, fused_mapping=self.packed_modules_mapping
+            ):
+                return UnquantizedLinearMethod()
+            return GaudiFp8LinearMethod(self)
 
         if isinstance(layer, FusedMoE):
             if is_layer_skipped(
@@ -393,5 +665,7 @@ class GaudiFp8Config(Fp8Config):
                 return UnquantizedFusedMoEMethod(
                     layer.use_triton_kernels, layer.use_flashinfer_trtllm_moe
                 )
+            if getattr(self, "is_fp4_experts", False):
+                return GaudiMxFp4MoEMethod(self)
             return GaudiFp8MoEMethod(self)
         return super().get_quant_method(layer, prefix)

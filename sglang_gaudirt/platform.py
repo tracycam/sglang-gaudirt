@@ -186,6 +186,71 @@ class GaudiSRTPlatform(SRTPlatform):
 
         return GaudiPagedTokenToKVPoolAllocator
 
+    def get_mhc_ops(self):
+        from sglang_gaudirt.ops import get_gaudi_mhc_ops
+
+        return get_gaudi_mhc_ops()
+
+    def apply_silu_and_mul_clamp(self, gate_up: torch.Tensor, limit: float):
+        from sglang_gaudirt.ops import gaudi_apply_silu_and_mul_clamp
+
+        return gaudi_apply_silu_and_mul_clamp(gate_up, limit)
+
+    def apply_dsv4_wo_a(self, o: torch.Tensor, wo_a: torch.Tensor):
+        from sglang_gaudirt.ops import gaudi_apply_dsv4_wo_a
+
+        return gaudi_apply_dsv4_wo_a(o, wo_a)
+
+    def apply_engram_gate(
+        self,
+        x: torch.Tensor,
+        kv: torch.Tensor,
+        q_weight: torch.Tensor,
+        k_weight: torch.Tensor,
+        eps: float,
+        clamp_value: float,
+        input_ids: Optional[torch.Tensor] = None,
+        image_token_id: Optional[int] = None,
+    ):
+        from sglang_gaudirt.ops import gaudi_apply_engram_gate
+
+        return gaudi_apply_engram_gate(
+            x, kv, q_weight, k_weight, eps, clamp_value, input_ids, image_token_id
+        )
+
+    def register_host_memory(self, tensor_or_ptr, nbytes: int) -> int:
+        if isinstance(tensor_or_ptr, torch.Tensor):
+            return int(torch.gaudi.host_register(tensor_or_ptr))
+        return int(torch.gaudi.host_register(int(tensor_or_ptr), int(nbytes)))
+
+    def apply_engram_gather(
+        self,
+        weight: Optional[torch.Tensor],
+        scale: Optional[torch.Tensor],
+        indices: torch.Tensor,
+        out: torch.Tensor,
+        num_rows: int,
+        dim: int,
+        row_lo: int = 0,
+        block_size: int = 32,
+        weight_dev_addr: Optional[int] = None,
+        scale_dev_addr: Optional[int] = None,
+    ):
+        from sglang_gaudirt.ops import gaudi_apply_engram_gather
+
+        return gaudi_apply_engram_gather(
+            weight,
+            scale,
+            indices,
+            out,
+            num_rows,
+            dim,
+            row_lo=row_lo,
+            block_size=block_size,
+            weight_dev_addr=weight_dev_addr,
+            scale_dev_addr=scale_dev_addr,
+        )
+
     @contextmanager
     def rope_cache_initialization_context(self):
         # Compute cos/sin tables accurately on CPU in FP32, then move once to Gaudi.

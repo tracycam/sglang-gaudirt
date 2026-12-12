@@ -303,3 +303,53 @@ def test_graph_runner_bucket_admission() -> None:
 
     assert int(fb_ok.seq_lens_cpu.max().item()) <= runner.attn_backend.graph_kv_bucket_len
     assert int(fb_big.seq_lens_cpu.max().item()) > runner.attn_backend.graph_kv_bucket_len
+
+
+def test_ue8m0_normalization_and_mxfp4_repack_and_oot_hooks() -> None:
+    _require_sglang_oot()
+    torch = _require_torch()
+    from sglang_gaudirt.platform import GaudiSRTPlatform
+    from sglang_gaudirt.quantization import (
+        normalize_e4m3fn_to_gaudi_143_ue8m0,
+        repack_mxfp4_nk_to_gaudirt_kn,
+    )
+
+    # 1. OCP E4M3FN -> Gaudi2 IEEE-143 UE8M0 per-block normalization:
+    # Block (0, 0) contains e=15 (448.0 -> 224.0, scale 120 -> 121); Block (0, 1) untouched.
+    w = torch.full((32, 64), 1.0, dtype=torch.float8_e4m3fn)
+    w_u8 = w.view(torch.uint8)
+    w_u8[0, 0] = 0x7E  # +448.0 in OCP E4M3FN (e=15, m=6)
+    w_u8[1, 1] = 0xFE  # -448.0
+    s_u8 = torch.tensor([[120, 118]], dtype=torch.uint8)
+    w_norm, s_norm = normalize_e4m3fn_to_gaudi_143_ue8m0(w, s_u8, 32, 32)
+    assert int(((w_norm.view(torch.uint8) & 0x7F) >= 0x78).sum().item()) == 0
+    assert int(s_norm[0, 0].item()) == 121
+    assert int(s_norm[0, 1].item()) == 118
+    assert float(w_norm[0, 0].float()) == 224.0
+    assert float(w_norm[1, 1].float()) == -224.0
+    assert float(w_norm[0, 32].float()) == 1.0
+
+    # 2. Pure bit-level OCP MXFP4 [E, N, K/2] -> GaudiRT [E, K, N/2] nibble transpose:
+    E, N, K = 2, 6, 64
+    nib = torch.randint(0, 16, (E, N, K), dtype=torch.uint8)
+    w_nk = (nib[..., 0::2] | (nib[..., 1::2] << 4)).contiguous()
+    sc_nk = torch.randint(100, 130, (E, N, K // 32), dtype=torch.uint8)
+    w_kn, sc_kn = repack_mxfp4_nk_to_gaudirt_kn(w_nk, sc_nk)
+    assert tuple(w_kn.shape) == (E, K, N // 2)
+    assert tuple(sc_kn.shape) == (E, K // 32, N)
+    # Unpack [E, K, N/2] (lo=even n, hi=odd n) and assert bit-exact match with nib.transpose(1, 2)!
+    unpacked = torch.empty((E, K, N), dtype=torch.uint8)
+    unpacked[..., 0::2] = w_kn & 0x0F
+    unpacked[..., 1::2] = (w_kn >> 4) & 0x0F
+    assert torch.equal(unpacked, nib.transpose(1, 2))
+    assert torch.equal(sc_kn, sc_nk.transpose(1, 2))
+
+    # 3. Platform OOT hooks exposed cleanly on GaudiSRTPlatform
+    plat = GaudiSRTPlatform()
+    mhc = plat.get_mhc_ops()
+    assert hasattr(mhc, "mix_stats") and hasattr(mhc, "combine") and hasattr(mhc, "post")
+    assert callable(plat.apply_silu_and_mul_clamp)
+    assert callable(plat.apply_dsv4_wo_a)
+    assert callable(plat.apply_engram_gate)
+    assert callable(plat.register_host_memory)
+    assert callable(plat.apply_engram_gather)
