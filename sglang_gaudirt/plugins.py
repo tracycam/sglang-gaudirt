@@ -2,7 +2,7 @@
 """Minimal audited `HookRegistry` entries for upstream SGLang non-OOT Triton gaps.
 
 Every hook in this module is strictly gated on `device == "gaudi"` and exists
-ONLY because upstream SGLang 1.0+ does not yet expose an OOT platform method
+ONLY because upstream SGLang 1.0.0 does not yet expose an OOT platform method
 at that call site. Zero Dynamo/FX hacks, zero Synapse/HCL, zero model-name checks.
 """
 

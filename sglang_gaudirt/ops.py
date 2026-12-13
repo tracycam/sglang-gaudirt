@@ -281,20 +281,27 @@ def _topk_gaudi(
 
     cfg = self.topk_config
     scoring = str(cfg.scoring_func or "softmax").lower()
-    num_token_non_padded, expert_location_dispatch_info = self._resolve_routing_inputs(
+    # SGLang owns group selection, custom policies, shared slots and expert
+    # remapping. Dispatch by semantics before launching any fused operation.
+    if router_logits_partials is not None:
+        raise NotImplementedError("Partial router logits require the ROCm reduction")
+    if dynamic_expert_bias is not None and scoring != "sigmoid":
+        raise ValueError("Per-token expert bias requires sigmoid routing")
+    num_token_non_padded, dispatch = self._resolve_routing_inputs(
         num_token_non_padded, expert_location_dispatch_info
     )
     if (
         cfg.use_grouped_topk
         or cfg.custom_routing_function is not None
         or cfg.num_shared_topk_slots
-        or expert_location_dispatch_info is not None
+        or dispatch is not None
         or dynamic_expert_bias is not None
-        or router_logits_partials is not None
     ):
-        raise NotImplementedError(
-            "Gaudi MoE requires ungrouped routing, static expert bias, complete logits "
-            "and no fused shared slots or expert remapping"
+        return self.forward_native(
+            hidden_states, router_logits,
+            num_token_non_padded=num_token_non_padded,
+            expert_location_dispatch_info=dispatch,
+            dynamic_expert_bias=dynamic_expert_bias,
         )
     if scoring not in ("softmax", "sigmoid", "sqrtsoftplus", "sqrt_softplus"):
         raise ValueError(f"Unsupported Gaudi router scoring function {scoring!r}")

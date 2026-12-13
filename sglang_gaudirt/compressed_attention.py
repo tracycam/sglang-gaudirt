@@ -30,8 +30,6 @@ from sglang.srt.layers.attention.dsv4.v41_indexer.dense_blocks import (
     DenseBlocksBackend,
 )
 from sglang.srt.layers.attention.dsv4.v41_indexer.full_topk import FullTopKIndexer
-from sglang.srt.layers.attention.dsa.dsa_topk_backend import DSATopKBackend
-from sglang.srt.layers.attention.dsv4.v41_indexer.selector import TopKSelector
 from sglang.srt.layers.attention.dsv4.v41_indexer.types import CandidateMetadata, DecodeInputs
 from sglang.srt.layers.radix_attention import RadixAttention
 from sglang.srt.mem_cache.deepseek_v4_memory_pool import (
@@ -41,6 +39,7 @@ from sglang.srt.mem_cache.deepseek_v4_memory_pool import (
     _num_dsv4_physical_kv_pages,
 )
 from sglang.srt.model_executor.forward_batch_info import ForwardBatch
+from sglang.srt.model_executor.runner_utils.capture_mode import get_is_capture_mode
 
 
 
@@ -303,7 +302,6 @@ class _GaudiFullTopKIndexer(FullTopKIndexer):
             req_to_token=req_to_token,
             use_deep_gemm_prefill=False,
             use_deep_gemm_decode=False,
-            selector=TopKSelector(DSATopKBackend.TORCH),
         )
         self.use_deep_select_decode = False
 
@@ -322,7 +320,6 @@ class _GaudiCandidateIndexer(DenseBlocksBackend):
             candidate_block_size=candidate_block_size,
             use_deep_gemm_publish=False,
             use_deep_gemm_consume=False,
-            selector=TopKSelector(DSATopKBackend.TORCH),
         )
 
     def publish_decode(self, inputs: DecodeInputs) -> Optional[_IndexRows]:
@@ -470,9 +467,9 @@ class GaudiCompressedAttnBackend(DeepseekV4AttnBackend):
         dspark_swa_buffers: Optional[Tuple[torch.Tensor, torch.Tensor]] = None,
         request_window_live_rows: Optional[int] = None,
     ) -> DSV4AttnMetadata:
-        # The upstream raw-decode builder passes the entire pool width.
-        # Restrict only captured decode tables, never live eager requests.
-        if not is_prefill and torch.gaudi.is_capturing():
+        # The model capture scope includes both eager warmups and recording.
+        # Ordinary eager requests must keep their full page-table width.
+        if not is_prefill and get_is_capture_mode():
             max_seq_len = min(max_seq_len, self.graph_kv_bucket_len)
         prep = BuildPageTablePositions.torch(
             req_to_token=req_to_token,

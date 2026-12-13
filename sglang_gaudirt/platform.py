@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-"""`GaudiSRTPlatform` — official upstream SGLang 1.0+ `SRTPlatform` implementation."""
+"""`GaudiSRTPlatform` — official upstream SGLang 1.0.0 `SRTPlatform` implementation."""
 
 from __future__ import annotations
 
@@ -141,6 +141,9 @@ class GaudiSRTPlatform(SRTPlatform):
 
     def get_default_attention_backend(self) -> str:
         return "gaudi"
+
+    def support_mamba_cache_extra_buffer(self) -> bool:
+        return True
 
     def support_cuda_graph(self) -> bool:
         return True

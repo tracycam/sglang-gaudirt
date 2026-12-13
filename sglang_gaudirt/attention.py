@@ -57,7 +57,7 @@ class _GaudiForwardMetadata:
 class GaudiAttnBackend(AttentionBackend):
     """Native Gaudi2 HND paged attention backend backed by `torch-gaudirt`.
 
-    Implements SGLang 1.0+'s 3-method metadata contract:
+    Implements SGLang 1.0.0's 3-method metadata contract:
       - `init_forward_metadata_out_graph`: host/per-iter prep outside graph capture.
       - `init_forward_metadata_in_graph`: device-only `row_gather_out` reading the
         live `req_to_token` table directly inside `torch.gaudi.graph()` (safe for

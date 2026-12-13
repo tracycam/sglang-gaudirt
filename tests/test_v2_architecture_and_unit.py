@@ -285,6 +285,7 @@ def test_platform_contract_metadata() -> None:
     assert plat.get_default_attention_backend() == "gaudi"
     assert plat.capabilities.graph_capture is True
     assert plat.support_cuda_graph() is True
+    assert plat.support_mamba_cache_extra_buffer() is True
     assert plat.support_piecewise_cuda_graph() is False
     assert plat.get_graph_runner_cls() is GaudiGraphRunner
     assert plat.get_full_graph_backend_cls() is GaudiFullGraphBackend
@@ -362,17 +363,18 @@ def test_ue8m0_normalization_and_mxfp4_repack_and_oot_hooks() -> None:
     assert plat.get_dsv4_attn_backend_cls().__name__ == "GaudiCompressedAttnBackend"
 
 
-def test_topk_rejects_unhandled_router_inputs() -> None:
+def test_topk_rejects_unhandled_router_inputs(router_context) -> None:
     _require_sglang_oot()
     torch = _require_torch()
-    from sglang.srt.layers.moe.topk import SharedExpertsConfig, TopK
+    from sglang.srt.layers.moe.topk import TopK
     from sglang_gaudirt.ops import _topk_gaudi
 
-    router = TopK(top_k=6, layer_id=20, is_draft=True, shared_experts=SharedExpertsConfig())
+    router = TopK(top_k=6, layer_id=20, is_draft=True)
     logits = torch.zeros(2, 384)
-    for kw in ("dynamic_expert_bias", "router_logits_partials"):
-        with pytest.raises(NotImplementedError):
-            _topk_gaudi(router, logits, logits, **{kw: logits})
+    with pytest.raises(ValueError, match="sigmoid"):
+        _topk_gaudi(router, logits, logits, dynamic_expert_bias=logits)
+    with pytest.raises(NotImplementedError, match="ROCm"):
+        _topk_gaudi(router, logits, logits, router_logits_partials=logits)
 
 
 def test_swiglu_limit_contract() -> None:

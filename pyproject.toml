@@ -5,20 +5,20 @@ build-backend = "setuptools.build_meta"
 [project]
 name = "sglang-gaudirt"
 version = "2.2.0"
-description = "Out-of-tree GaudiRT v2.0 hardware platform plugin for upstream SGLang 1.0+ via torch-gaudirt"
+description = "Out-of-tree GaudiRT v2.0 hardware platform plugin for SGLang 1.0.0 via torch-gaudirt"
 readme = "README.md"
 license = { text = "Apache-2.0" }
-requires-python = ">=3.10"
+requires-python = ">=3.11"
 dependencies = [
     "numpy",
-    "sglang",
+    "sglang==1.0.0",
     "torch>=2.5",
     "torch-gaudirt",
 ]
 
 [project.optional-dependencies]
 dev = [
-    "pytest>=8.0",
+    "pytest>=8.2",
 ]
 
 [project.entry-points."sglang.srt.platforms"]

@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-"""GaudiRT v2.0 out-of-tree hardware platform plugin for upstream SGLang 1.0+.
+"""GaudiRT v2.0 out-of-tree hardware platform plugin for upstream SGLang 1.0.0.
 
 All runtime execution, caching allocation, graph capture, and collectives are
 provided by `torch-gaudirt` (`torch.gaudi` PrivateUse1 + `ProcessGroupGaudi`)

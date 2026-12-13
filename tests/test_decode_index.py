@@ -7,8 +7,21 @@ import pytest
 import torch
 
 
+@pytest.fixture(scope="module")
+def module():
+    selected = os.environ.get("GAUDI_TEST_MODULE_ID")
+    if selected is None:
+        pytest.skip("select a free Gaudi with GAUDI_TEST_MODULE_ID")
+    pytest.importorskip("torch_gaudirt")
+    if not torch.gaudi.is_available():
+        pytest.skip("no Gaudi device available")
+    idx = int(selected)
+    torch.gaudi.set_device(idx)
+    return idx
+
+
 def test_construct_indexers():
-    pytest.importorskip("sglang")
+    pytest.importorskip("sglang.kernels.ops.attention.dsv4.candidate_blocks")
     from sglang_gaudirt.compressed_attention import _GaudiCandidateIndexer, _GaudiFullTopKIndexer
 
     args = dict(req_to_token=torch.zeros(1, 256, dtype=torch.int), token_to_kv_pool=None)
@@ -18,16 +31,12 @@ def test_construct_indexers():
     assert not cand.use_deep_gemm_publish and not cand.use_deep_gemm_consume
 
 
-@pytest.mark.skipif("FLASHINFER_GAUDI_MODULE_ID" not in os.environ, reason="requires a free Gaudi2")
 @pytest.mark.parametrize("ratio", [1, 2])
-def test_candidate_replay(ratio):
-    import torch_gaudirt  # noqa: F401
+def test_candidate_replay(module, ratio):
     from sglang_gaudirt.compressed_attention import (
         DecodeInputs, GaudiIndexerBF16Pool, _GaudiCandidateIndexer, _GaudiFullTopKIndexer,
     )
 
-    module = int(os.environ["FLASHINFER_GAUDI_MODULE_ID"])
-    torch.gaudi.set_device(module)
     device = f"gaudi:{module}"
     # Integer logits make the reference insensitive to the reduction tree.
     length = 32768
@@ -95,18 +104,14 @@ def test_candidate_replay(ratio):
     graph.close()
 
 
-@pytest.mark.skipif("FLASHINFER_GAUDI_MODULE_ID" not in os.environ, reason="requires a free Gaudi2")
 @pytest.mark.parametrize("fold", [False, True])
-def test_moe_routing_padding_and_scale(fold):
-    import torch_gaudirt  # noqa: F401
-    from sglang.srt.layers.moe.topk import SharedExpertsConfig, TopK
+def test_moe_routing_padding_and_scale(module, fold, router_context):
+    from sglang.srt.layers.moe.topk import TopK
     from sglang_gaudirt.ops import _topk_gaudi
 
-    module = int(os.environ["FLASHINFER_GAUDI_MODULE_ID"])
-    torch.gaudi.set_device(module)
     device = f"gaudi:{module}"
     router = TopK(
-        top_k=6, layer_id=20, is_draft=True, shared_experts=SharedExpertsConfig(),
+        top_k=6, layer_id=20, is_draft=True,
         scoring_func="sqrtsoftplus", routed_scaling_factor=1.5,
         apply_routed_scaling_factor_on_output=fold,
     )
@@ -125,14 +130,12 @@ def test_moe_routing_padding_and_scale(fold):
     graph.close()
 
 
-@pytest.mark.skipif("FLASHINFER_GAUDI_MODULE_ID" not in os.environ, reason="requires a free Gaudi2")
-def test_capture_bounds_page_table():
-    import torch_gaudirt  # noqa: F401
+def test_capture_bounds_page_table(module):
     from sglang.srt.environ import envs
+    from sglang.srt.model_executor.runner_utils.capture_mode import model_capture_mode
+    from sglang_gaudirt.graph_runner import GaudiFullGraphBackend
     from sglang_gaudirt.compressed_attention import GaudiCompressedAttnBackend
 
-    module = int(os.environ["FLASHINFER_GAUDI_MODULE_ID"])
-    torch.gaudi.set_device(module)
     device = f"gaudi:{module}"
     table = torch.arange(8192, dtype=torch.int32, device=device).reshape(1, -1)
     pool = SimpleNamespace(
@@ -154,15 +157,53 @@ def test_capture_bounds_page_table():
 
     with envs.SGLANG_FP8_PAGED_MQA_LOGITS_TORCH.override(True):
         assert metadata().page_table.shape == (1, 32)
-        with torch.gaudi.graph(module) as graph:
+        runner = SimpleNamespace(model_runner=SimpleNamespace(tp_group=SimpleNamespace(barrier=lambda: None)))
+        backend = GaudiFullGraphBackend(runner)
+        widths = []
+
+        def forward():
             core = metadata()
             idx = GaudiCompressedAttnBackend.init_forward_metadata_indexer(
                 layout, core, compress_ratio=1
             )
-        assert idx.max_compressed_seq_len == 2048
+            widths.append((torch.gaudi.is_capturing(), idx.max_compressed_seq_len))
+            return core
+
+        with model_capture_mode():
+            backend.capture_one("decode", forward)
+        assert widths == [(False, 2048), (False, 2048), (True, 2048)]
+        assert metadata().page_table.shape == (1, 32)
         for n in (2010, 1200, 2048):
             lens.copy_(torch.tensor([n], dtype=torch.int32, device=device))
-            graph.replay()
+            core = backend.replay("decode", None)
             assert torch.equal(core.page_table.cpu()[0], torch.arange(8))
             assert torch.equal(core.swa_page_indices.cpu()[0, :128], torch.arange(n-1, n-129, -1))
-        graph.close()
+        backend.cleanup()
+
+
+@pytest.mark.parametrize("biased", [False, True])
+def test_grouped_router(module, router_context, biased):
+    from sglang.srt.layers.moe.topk import TopK
+    from sglang.srt.platforms import current_platform
+    from sglang_gaudirt.ops import _topk_gaudi
+
+    device = f"gaudi:{module}"
+    current_platform.init_backend()
+    rng = torch.Generator().manual_seed(123)
+    logits = torch.randn(3, 256, generator=rng)
+    bias = torch.randn(256, generator=rng) * 0.1 if biased else None
+    router = TopK(
+        6, layer_id=3, is_draft=True, use_grouped_topk=True, num_expert_group=8,
+        topk_group=4, correction_bias=bias.to(device) if biased else None, scoring_func="sigmoid",
+    )
+    x = logits.to(device)
+    result = _topk_gaudi(router, x, x)
+    scores = logits.sigmoid()
+    ranked = scores + bias if biased else scores
+    groups = ranked.reshape(3, 8, 32).topk(2 if biased else 1).values.sum(-1)
+    keep = torch.zeros_like(groups, dtype=torch.bool).scatter_(1, groups.topk(4).indices, True)
+    expected = ranked.masked_fill(~keep.repeat_interleave(32, dim=1), -torch.inf).topk(6).indices
+    ids, weights = result.topk_ids.cpu().long(), result.topk_weights.cpu()
+    assert torch.equal(ids.sort(-1).values, expected.sort(-1).values)
+    selected = scores.gather(1, ids)
+    torch.testing.assert_close(weights, selected / selected.sum(-1, keepdim=True), atol=1e-6, rtol=0)
