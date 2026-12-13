@@ -476,34 +476,14 @@ class GaudiMhcOps:
                 torch.empty((0, M), dtype=torch.float32, device=dev),
                 torch.empty((0, M, M), dtype=torch.float32, device=dev),
             )
-        x_c = (
-            x
-            if (x.dtype == torch.bfloat16 and x.is_contiguous())
-            else x.to(torch.bfloat16).contiguous()
-        )
-        fn_c = (
-            hc.fn
-            if (hc.fn.dtype == torch.float32 and hc.fn.is_contiguous())
-            else hc.fn.to(torch.float32).contiguous()
-        )
-        sc_c = (
-            hc.scale
-            if (hc.scale.dtype == torch.float32 and hc.scale.is_contiguous())
-            else hc.scale.to(torch.float32).contiguous()
-        )
-        bs_c = (
-            hc.base
-            if (hc.base.dtype == torch.float32 and hc.base.is_contiguous())
-            else hc.base.to(torch.float32).contiguous()
-        )
         out_pre = torch.empty((T, M), dtype=torch.float32, device=dev)
         out_post = torch.empty((T, M), dtype=torch.float32, device=dev)
         out_comb = torch.empty((T, M, M), dtype=torch.float32, device=dev)
         torch.ops.gaudi.stream_mix_stats_out(
-            x_c,
-            fn_c,
-            sc_c,
-            bs_c,
+            x,
+            hc.fn,
+            hc.scale,
+            hc.base,
             out_pre,
             out_post,
             out_comb,
@@ -519,20 +499,8 @@ class GaudiMhcOps:
         H = int(x_flat.shape[-1]) // M if x_flat.dim() == 2 else int(x_flat.shape[-1])
         if T == 0:
             return x_flat.new_empty((0, H))
-        orig_dtype = x_flat.dtype
-        x_c = (
-            x_flat
-            if (x_flat.dtype == torch.bfloat16 and x_flat.is_contiguous())
-            else x_flat.to(torch.bfloat16).contiguous()
-        )
-        pre_c = (
-            apply_pre
-            if (apply_pre.dtype == torch.float32 and apply_pre.is_contiguous())
-            else apply_pre.to(torch.float32).contiguous()
-        )
-        out = torch.empty((T, H), dtype=torch.bfloat16, device=x_c.device)
-        torch.ops.gaudi.stream_mix_combine_out(x_c, pre_c, out)
-        return out if orig_dtype == torch.bfloat16 else out.to(orig_dtype)
+        out = x_flat.new_empty((T, H))
+        return torch.ops.gaudi.stream_mix_combine_out(x_flat, apply_pre, out)
 
     def post(
         self,
@@ -543,31 +511,9 @@ class GaudiMhcOps:
     ) -> torch.Tensor:
         if residual.shape[0] == 0:
             return torch.empty_like(residual)
-        orig_dtype = residual.dtype
-        y_c = (
-            y
-            if (y.dtype == torch.bfloat16 and y.is_contiguous())
-            else y.to(torch.bfloat16).contiguous()
+        return torch.ops.gaudi.stream_mix_post_out(
+            y, residual, post_mix, comb, torch.empty_like(residual)
         )
-        r_c = (
-            residual
-            if (residual.dtype == torch.bfloat16 and residual.is_contiguous())
-            else residual.to(torch.bfloat16).contiguous()
-        )
-        p_t = post_mix.squeeze(-1) if post_mix.dim() == 3 else post_mix
-        p_c = (
-            p_t
-            if (p_t.dtype == torch.float32 and p_t.is_contiguous())
-            else p_t.to(torch.float32).contiguous()
-        )
-        c_c = (
-            comb
-            if (comb.dtype == torch.float32 and comb.is_contiguous())
-            else comb.to(torch.float32).contiguous()
-        )
-        out = torch.empty(r_c.shape, dtype=torch.bfloat16, device=r_c.device)
-        torch.ops.gaudi.stream_mix_post_out(y_c, r_c, p_c, c_c, out)
-        return out if orig_dtype == torch.bfloat16 else out.to(orig_dtype)
 
 
 _GAUDI_MHC_OPS = GaudiMhcOps()
