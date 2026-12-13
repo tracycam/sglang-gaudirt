@@ -2,9 +2,9 @@
 
 Out-of-tree **GaudiRT v2.0** hardware platform plugin for upstream **SGLang 1.0.0** (`python3 -m sglang.launch_server`), powered by [`torch-gaudirt`](https://github.com/tracycam/torch-gaudirt) (`torch.gaudi` PrivateUse1 + `ProcessGroupGaudi`) and [`GaudiRT`](https://github.com/tracycam/GaudiRT).
 
-The plugin targets the [SGLang 1.0.0 release](https://github.com/sgl-project/sglang/releases/tag/v1.0.0) and Python 3.11 or later. [Compressed indexing](docs/compressed-index.md) has single-device regression coverage. Upstream 1.0.0 still dispatches several V4.1 components to built-in implementations, including CUDA host registration. Full V4.1 serving on Gaudi remains unverified.
+The plugin targets the [SGLang 1.0.0 release](https://github.com/sgl-project/sglang/releases/tag/v1.0.0) and Python 3.11 or later. [Compressed indexing](docs/compressed-index.md) has single-device regression coverage. The local v1.0.0 branch `refactor/v1-oot-boundaries` adds NGRAM, compressed attention, mHC and Engram dispatch. Stock 1.0.0 lacks these extensions. Full V4.1 serving on Gaudi remains unverified. See [FP8 projections](docs/fp8-linear.md) for measured latency and numerical changes.
 
-- **Zero Synapse, zero HCL, zero `torch.compile`/Dynamo/FX graph breaks**
+- **GaudiRT execution without Synapse or HCL**
 - **SGLang 1.0.0 OOT extension points**: `SRTPlatform`, `AttentionBackend`, `MultiPlatformOp`, `register_sampler_backend`, `GaudiMHATokenToKVPool`, `GaudiPagedTokenToKVPoolAllocator`, and `GaudiGraphRunner`
 - **Single-graph Decode (`torch.gaudi.graph`) across TP=1/2/4/8**: captures the entire decode forward pass—including attention metadata gather (`row_gather_out`), paged HND attention, GDN linear attention, and Scale-Up RDMA collectives—into one Gaudi2 `GraphExec` per batch size
 
@@ -20,7 +20,7 @@ The plugin targets the [SGLang 1.0.0 release](https://github.com/sgl-project/sgl
 | `sglang_gaudirt/ops.py` | Official `MultiPlatformOp` OOT forwards (`RMSNorm`, `GemmaRMSNorm`, `SiluAndMul`, `GeluAndMul`, `RotaryEmbedding`, `MRotaryEmbedding`, `UnquantizedFusedMoEMethod`) |
 | `sglang_gaudirt/sampler.py` | `GaudiSampler` registered via `register_sampler_backend("gaudi", ...)` |
 | `sglang_gaudirt/graph_runner.py` | `GaudiFullGraphBackend` & `GaudiGraphRunner(DecodeCudaGraphRunner)` (decode, verify, draft & draft-extend) |
-| `sglang_gaudirt/speculative.py` | Native Gaudi speculative decoding (`GaudiNGRAMWorker`, `gaudi_eagle_sample`, EAGLE/NEXTN/STANDALONE, zero `sgl_kernel`) |
+| `sglang_gaudirt/speculative.py` | Draft cache placement, tree links and verification operators for upstream workers |
 | `sglang_gaudirt/plugins.py` | Minimal audited `HookRegistry` entries for upstream SGLang non-OOT Triton call sites & `MambaRadixCache` |
 
 ## Historical silicon measurements on Intel Gaudi2 HL-225
@@ -43,7 +43,7 @@ Verified end-to-end via unmodified `python3 -m sglang.launch_server --quantizati
 |---|---|---|
 | **Long-Context Prefill + Needle** (`chunked-prefill=4096`) | `TP=4` (`4K / 16K / 32K`) | 4K: **`686.8 ms`** (`6,021 tok/s`) · 16K: **`2,603.8 ms`** (`6,316 tok/s`) · 32K: **`5,872.8 ms`** (`5,590 tok/s`) · `3/3` needles exact |
 | **Multimodal ViT** (`/v1/chat/completions`, real PNGs) | `TP=4` (`red_square`, `blue_circle`, `digits_74`, mixed `B=4`) | `331.7–368.3 ms` TTFT · mixed text+image `B=4` `280.4 ms` · `4/4` exact |
-| **NGRAM Speculative Decoding** (`GaudiNGRAMWorker`, zero `sgl_kernel`) | `TP=4`, `B=4` `code_copy` (`K=4 / K=8`) | `244.21` → **`520.30 tok/s` (`2.13×`)** / **`721.70 tok/s` (`2.96×`)** · greedy exact & stochastic pass |
+| **NGRAM Speculative Decoding** (historical worker, since removed) | `TP=4`, `B=4` `code_copy` (`K=4 / K=8`) | `244.21` → **`520.30 tok/s` (`2.13×`)** / **`721.70 tok/s` (`2.96×`)** · greedy exact & stochastic pass |
 | **Hybrid `MambaRadixCache`** (`UnifiedRadixCache`, `page_size=64`) | `TP=2` (`4K / 16K` prefix + 256-tok decode track + `B=4`) | 4K: `901.7 → 149.2 ms` (**`6.0×`**) · 16K: `3,796.2 → 213.5 ms` (**`17.8×`**) · decode-tracked `cached=256/323` (`62.4 tok/s` graph decode) |
 
 ## Quick Start
