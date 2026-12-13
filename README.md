@@ -1,9 +1,11 @@
 # sglang-gaudirt
 
-Out-of-tree **GaudiRT v2.0** hardware platform plugin for upstream **SGLang 1.0+** (`python3 -m sglang.launch_server`), powered by [`torch-gaudirt`](https://github.com/tracycam/torch-gaudirt) (`torch.gaudi` PrivateUse1 + `ProcessGroupGaudi`) and [`GaudiRT`](https://github.com/tracycam/GaudiRT).
+Out-of-tree **GaudiRT v2.0** hardware platform plugin for upstream **SGLang 1.0.0** (`python3 -m sglang.launch_server`), powered by [`torch-gaudirt`](https://github.com/tracycam/torch-gaudirt) (`torch.gaudi` PrivateUse1 + `ProcessGroupGaudi`) and [`GaudiRT`](https://github.com/tracycam/GaudiRT).
+
+The plugin targets the [SGLang 1.0.0 release](https://github.com/sgl-project/sglang/releases/tag/v1.0.0) and Python 3.11 or later. [Compressed indexing](docs/compressed-index.md) has single-device regression coverage. Upstream 1.0.0 still dispatches several V4.1 components to built-in implementations, including CUDA host registration. Full V4.1 serving on Gaudi remains unverified.
 
 - **Zero Synapse, zero HCL, zero `torch.compile`/Dynamo/FX graph breaks**
-- **Upstream SGLang 1.0+ OOT extension points**: `SRTPlatform`, `AttentionBackend`, `MultiPlatformOp`, `register_sampler_backend`, `GaudiMHATokenToKVPool`, `GaudiPagedTokenToKVPoolAllocator`, and `GaudiGraphRunner`
+- **SGLang 1.0.0 OOT extension points**: `SRTPlatform`, `AttentionBackend`, `MultiPlatformOp`, `register_sampler_backend`, `GaudiMHATokenToKVPool`, `GaudiPagedTokenToKVPoolAllocator`, and `GaudiGraphRunner`
 - **Single-graph Decode (`torch.gaudi.graph`) across TP=1/2/4/8**: captures the entire decode forward pass—including attention metadata gather (`row_gather_out`), paged HND attention, GDN linear attention, and Scale-Up RDMA collectives—into one Gaudi2 `GraphExec` per batch size
 
 ## Architecture
@@ -21,7 +23,7 @@ Out-of-tree **GaudiRT v2.0** hardware platform plugin for upstream **SGLang 1.0+
 | `sglang_gaudirt/speculative.py` | Native Gaudi speculative decoding (`GaudiNGRAMWorker`, `gaudi_eagle_sample`, EAGLE/NEXTN/STANDALONE, zero `sgl_kernel`) |
 | `sglang_gaudirt/plugins.py` | Minimal audited `HookRegistry` entries for upstream SGLang non-OOT Triton call sites & `MambaRadixCache` |
 
-## Verified Silicon Results (Intel Gaudi2 HL-225, Upstream SGLang 1.0+)
+## Historical silicon measurements on Intel Gaudi2 HL-225
 
 Measured end-to-end via unmodified `python3 -m sglang.launch_server` (zero `--device gaudi` flag, native **`262,144`** context length via pure-VLIW `sin`/`cos` RoPE, automatic local PCIe NUMA CPU affinity in `torch.gaudi.set_device()`, native hardware-strided TPC input views with zero `.contiguous()` copies on the hot path, hardware stream-ordered batched async H2D/D2H + 2-submit deep composite `GraphExec` launch with zero-blocking overlap pipeline, `--page-size 64`, `--cuda-graph-bs-decode 1 2 4 8`, Overlap Scheduler enabled) on a 64-layer 27B BF16 hybrid linear/full-attention VLM (`Qwen3_5ForConditionalGeneration`, 48 GDN linear-attention + 16 full-attention layers + 27-layer ViT):
 
