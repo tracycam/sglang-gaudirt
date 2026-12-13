@@ -31,23 +31,13 @@ def gaudi_assign_req_to_token_pool(
     """Write `out_cache_loc` slices into `req_to_token[req_idx, start:end]` (zero Triton)."""
     if batch_size <= 0 or out_cache_loc.numel() == 0:
         return
-    req_cpu = req_pool_indices[:batch_size].to("cpu").tolist()
-    starts_cpu = start_offset[:batch_size].to("cpu").tolist()
-    ends_cpu = end_offset[:batch_size].to("cpu").tolist()
-
-    loc_i32 = (
-        out_cache_loc
-        if out_cache_loc.dtype == req_to_token.dtype
-        else out_cache_loc.to(req_to_token.dtype)
+    torch.ops.gaudi.row_span_scatter_(
+        out_cache_loc,
+        req_pool_indices[:batch_size],
+        start_offset[:batch_size],
+        end_offset[:batch_size],
+        req_to_token,
     )
-    off = 0
-    for i in range(batch_size):
-        s = int(starts_cpu[i])
-        e = int(ends_cpu[i])
-        cnt = e - s
-        if cnt > 0:
-            req_to_token[int(req_cpu[i]), s:e].copy_(loc_i32[off : off + cnt])
-            off += cnt
 
 
 _ARANGE_CACHE: dict[tuple[str, int, torch.dtype], torch.Tensor] = {}

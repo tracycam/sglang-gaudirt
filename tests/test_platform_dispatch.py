@@ -78,3 +78,18 @@ def test_fused_gate_returns_linear_input(gaudi):
     assert torch.equal((q.cpu().float() * s.cpu()).bfloat16(), torch.full_like(x.cpu(), 0.5))
     assert fused_sigmoid_mul(x, g, inplace=True, round_sigmoid=True) is x
     assert torch.equal(x.cpu(), torch.full_like(x.cpu(), 0.5))
+
+
+def test_packed_request_table_update(gaudi):
+    from sglang.srt.mem_cache.allocation import assign_req_to_token_pool_func
+
+    table = torch.full((3, 128), -1, dtype=torch.int32, device=gaudi)
+    ids = torch.tensor([2, 1, 0], dtype=torch.int64).to(gaudi)
+    starts = torch.tensor([63, 0, 126], dtype=torch.int32).to(gaudi)
+    ends = torch.tensor([66, 0, 128], dtype=torch.int32).to(gaudi)
+    slots = torch.arange(5, dtype=torch.int64).to(gaudi)
+    assign_req_to_token_pool_func(ids, table, starts, ends, slots, 3)
+    ref = torch.full((3, 128), -1, dtype=torch.int32)
+    ref[2, 63:66] = torch.arange(3)
+    ref[0, 126:] = torch.arange(3, 5)
+    assert torch.equal(table.cpu(), ref)
