@@ -1,27 +1,9 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Gaudi2 Out-Of-Tree Compressed & Sparse Attention Backend + BF16 KV Pool.
-
-Implements SGLang's official `SRTPlatform.get_dsv4_kv_pool_cls()` and
-`SRTPlatform.get_dsv4_attn_backend_cls()` hooks for Gaudi2 (HL-225) without
-touching upstream CUDA/HIP backends:
-  - `GaudiCompressedKVPool(DeepSeekV4TokenToKVPool)`:
-      Stores SWA KV (`[num_slots, 512]` BF16), compressed Extra KV (`[num_slots, 512]` BF16),
-      and Indexer K (`[num_slots, 128]` BF16) natively in HBM via `torch.ops.gaudi.row_scatter_`
-      and `torch.ops.gaudi.row_gather_out` (zero CUDA/Triton/FlashMLA kernels, ~3.1 KiB/token
-      total across all 40 layers -> >6M tokens in 20 GiB HBM).
-  - `GaudiCompressedAttnBackend(DeepseekV4AttnBackend)`:
-      Reuses upstream SWA/ratio-1/2 metadata & compressor state machinery while routing:
-        1. Attention execution -> `torch.ops.gaudi.sparse_kv_attention_sram_out`
-           (48 MiB SRAM 2-slot Ping-Pong dual-source SWA + Sparse MQA + attention sink,
-           0 SFU LUTs, 0 HBM scratch, slices real `tp_q_head_num` heads with zero padding waste).
-        2. Low-ratio decode/prefill indexers -> native BF16 MME scoring + PyTorch top-k /
-           candidate-block filtering (zero Triton / DeepGEMM).
-"""
+"""BF16 paged KV, low-ratio indexing and dual-source sparse attention for Gaudi2."""
 
 from __future__ import annotations
 
 from dataclasses import dataclass
-import logging
 import os
 from typing import Literal, Optional, Sequence, Tuple, Union
 
@@ -60,7 +42,6 @@ from sglang.srt.mem_cache.deepseek_v4_memory_pool import (
 )
 from sglang.srt.model_executor.forward_batch_info import ForwardBatch
 
-logger = logging.getLogger(__name__)
 
 
 def _to_i32_contig(t: torch.Tensor) -> torch.Tensor:
@@ -406,7 +387,6 @@ class GaudiCompressedAttnBackend(DeepseekV4AttnBackend):
         )
         self.prefill_candidates = cand
         self.decode_candidates = cand
-        os.environ.setdefault("SGLANG_FP8_PAGED_MQA_LOGITS_TORCH", "1")
 
     def _build_forward_metadata(
         self,

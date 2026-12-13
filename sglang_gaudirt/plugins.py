@@ -18,7 +18,6 @@ from sglang.srt.plugins.hook_registry import HookRegistry, HookType
 logger = logging.getLogger(__name__)
 
 _HOOKS_REGISTERED = False
-_SGLANG_DIST_PRIV1_LIB = None
 
 
 def _is_2d_row_strided(t: torch.Tensor) -> bool:
@@ -31,74 +30,6 @@ def _is_2d_row_strided(t: torch.Tensor) -> bool:
         rows, cols = int(t.shape[0]), int(t.shape[2])
         return (cols <= 1 or t.stride(2) == 1) and (rows <= 1 or t.stride(0) >= cols)
     return False
-
-
-def _register_sglang_dist_privateuse1_ops() -> None:
-    """Bind PrivateUse1 kernels for SGLang's distributed custom ops.
-
-    Upstream `direct_register_custom_op` only registers `PrivateUse1` for NPU
-    and defaults other platforms to `CUDA`. Binding the exact `GroupCoordinator`
-    collective delegates on `PrivateUse1` routes all TP/EP/DP collectives
-    directly to `ProcessGroupGaudi` (zero upstream patches, zero overhead).
-    """
-    global _SGLANG_DIST_PRIV1_LIB
-    if _SGLANG_DIST_PRIV1_LIB is not None:
-        return
-
-    from sglang.srt.distributed import parallel_state as ps
-
-    def _get_group(group_name: str):
-        assert group_name in ps._groups, f"Group {group_name} is not found."
-        group = ps._groups[group_name]()
-        if group is None:
-            raise ValueError(f"Group {group_name} is destroyed.")
-        return group
-
-    def _inplace_all_reduce(tensor: torch.Tensor, group_name: str) -> None:
-        torch.distributed.all_reduce(tensor, group=_get_group(group_name).device_group)
-
-    def _outplace_all_reduce(
-        tensor: torch.Tensor, group_name: str, outplace_all_reduce_method: str
-    ) -> torch.Tensor:
-        out = tensor.clone()
-        torch.distributed.all_reduce(out, group=_get_group(group_name).device_group)
-        return out
-
-    def _all_gather_into_tensor(
-        output: torch.Tensor, input: torch.Tensor, group_name: str
-    ) -> None:
-        torch.distributed.all_gather_into_tensor(
-            output, input, group=_get_group(group_name).device_group
-        )
-
-    def _reduce_scatter_tensor(
-        output: torch.Tensor, input: torch.Tensor, group_name: str
-    ) -> None:
-        torch.distributed.reduce_scatter_tensor(
-            output, input, group=_get_group(group_name).device_group
-        )
-
-    def _all_to_all_single(
-        output: torch.Tensor, input: torch.Tensor, group_name: str
-    ) -> None:
-        torch.distributed.all_to_all_single(
-            output, input, group=_get_group(group_name).device_group
-        )
-
-    lib = torch.library.Library("sglang", "IMPL", "PrivateUse1")
-    for op_name, fn in (
-        ("inplace_all_reduce", _inplace_all_reduce),
-        ("outplace_all_reduce", _outplace_all_reduce),
-        ("reg_all_gather_into_tensor", _all_gather_into_tensor),
-        ("reg_reduce_scatter_tensor", _reduce_scatter_tensor),
-        ("reg_all_to_all_single", _all_to_all_single),
-    ):
-        if hasattr(torch.ops.sglang, op_name):
-            try:
-                lib.impl(op_name, fn)
-            except RuntimeError:
-                pass
-    _SGLANG_DIST_PRIV1_LIB = lib
 
 
 def _hook_init_model_parallel_group(original_fn, *args, **kwargs):
@@ -117,37 +48,6 @@ def _hook_init_model_parallel_group(original_fn, *args, **kwargs):
     return original_fn(*args, **kwargs)
 
 
-def _hook_direct_register_custom_op(
-    original_fn,
-    op_name: str,
-    op_func,
-    mutates_args,
-    fake_impl=None,
-    target_lib=None,
-):
-    res = original_fn(
-        op_name=op_name,
-        op_func=op_func,
-        mutates_args=mutates_args,
-        fake_impl=fake_impl,
-        target_lib=target_lib,
-    )
-    from sglang.srt.utils.common import sglang_lib
-
-    my_lib = target_lib or sglang_lib
-    try:
-        my_lib.impl(op_name, op_func, "PrivateUse1")
-    except RuntimeError:
-        pass
-    return res
-
-
-def _hook_support_triton(original_fn, backend: str) -> bool:
-    if backend == "gaudi":
-        return False
-    return original_fn(backend)
-
-
 def _hook_get_last_loc(
     original_fn,
     req_to_token: torch.Tensor,
@@ -161,47 +61,6 @@ def _hook_get_last_loc(
             req_to_token, req_pool_indices_tensor, prefix_lens_tensor
         )
     return original_fn(req_to_token, req_pool_indices_tensor, prefix_lens_tensor)
-
-
-def _hook_resolve_decode_backend(original_fn, cuda_graph_runner):
-    if cuda_graph_runner.model_runner.device == "gaudi":
-        from sglang_gaudirt.graph_runner import GaudiFullGraphBackend
-
-        return GaudiFullGraphBackend(cuda_graph_runner)
-    return original_fn(cuda_graph_runner)
-
-
-def _hook_validate_mamba_extra_buffer(original_fn, self, view, model_arch: str):
-    """Allow `MambaRadixCache` `extra_buffer` strategy on `device == 'gaudi'`.
-
-    Upstream `_validate_mamba_extra_buffer` enforces all real structural invariants
-    and then checks `is_cuda() or is_musa() or is_npu() or is_hip()`. On Gaudi2,
-    `GaudiGDNBackend` implements exact extend/decode/verify checkpoint tracking
-    natively in GaudiRT without FLA/Triton.
-    """
-    if getattr(self, "device", None) != "gaudi":
-        return original_fn(self, view, model_arch)
-
-    from sglang.srt.arg_groups.overrides import supports_mamba_cache_extra_buffer
-
-    assert supports_mamba_cache_extra_buffer(
-        view, model_arch
-    ), f"extra_buffer is not supported for {model_arch}; use no_buffer."
-    if view.mamba_radix_cache_strategy == "extra_buffer_lazy":
-        assert view.disaggregation_mode == "null", (
-            "extra_buffer_lazy unsupported under PD disaggregation; use "
-            "--mamba-radix-cache-strategy extra_buffer."
-        )
-        algo = (view.speculative_algorithm or "").upper()
-        assert algo != "DFLASH", (
-            f"extra_buffer_lazy unsupported with {view.speculative_algorithm}; "
-            "use --mamba-radix-cache-strategy extra_buffer."
-        )
-    if view.speculative_num_draft_tokens is not None:
-        assert view.mamba_track_interval >= view.speculative_num_draft_tokens
-    if view.page_size is not None:
-        assert view.mamba_track_interval % view.page_size == 0
-        assert self.mamba_cache_chunk_size is not None
 
 
 def _hook_attn_backend_wrapper(original_fn, runner, full_attn_backend):
@@ -410,33 +269,10 @@ def register_gaudi_hooks() -> None:
         HookType.AROUND,
     )
     HookRegistry.register(
-        "sglang.srt.utils.common.direct_register_custom_op",
-        _hook_direct_register_custom_op,
-        HookType.AROUND,
-    )
-    HookRegistry.register(
-        "sglang.srt.utils.common.support_triton",
-        _hook_support_triton,
-        HookType.AROUND,
-    )
-    HookRegistry.register(
         "sglang.srt.mem_cache.allocation.get_last_loc",
         _hook_get_last_loc,
         HookType.AROUND,
     )
-    HookRegistry.register(
-        "sglang.srt.model_executor.runner_backend.utils.resolve_decode_backend",
-        _hook_resolve_decode_backend,
-        HookType.AROUND,
-    )
-    from sglang.srt.server_args import ServerArgs
-
-    if hasattr(ServerArgs, "_validate_mamba_extra_buffer"):
-        HookRegistry.register(
-            "sglang.srt.server_args.ServerArgs._validate_mamba_extra_buffer",
-            _hook_validate_mamba_extra_buffer,
-            HookType.AROUND,
-        )
     HookRegistry.register(
         "sglang.srt.layers.attention.attention_registry.attn_backend_wrapper",
         _hook_attn_backend_wrapper,
