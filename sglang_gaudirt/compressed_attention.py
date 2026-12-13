@@ -152,6 +152,13 @@ class GaudiIndexerBF16Pool(DeepSeekV4IndexerPool):
 class GaudiCompressedKVPool(DeepSeekV4TokenToKVPool):
     """Gaudi2 native BF16 compressed KV pool (SWA + ratio-1/2 Extra KV + Index-K)."""
 
+    @staticmethod
+    def paged_token_bytes(head_dim: int, index_head_dim: int, dtype: torch.dtype) -> tuple[int, int]:
+        """Main and index storage both use dense BF16 rows without page padding."""
+        if dtype != torch.bfloat16:
+            raise ValueError("Gaudi compressed KV requires bfloat16")
+        return head_dim * dtype.itemsize, index_head_dim * dtype.itemsize
+
     def _make_kv_pool(
         self,
         *,

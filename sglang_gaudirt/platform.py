@@ -188,6 +188,10 @@ class GaudiSRTPlatform(SRTPlatform):
         return GaudiFullGraphBackend
 
     def get_kv_pool_cls(self, *, kind: str) -> Optional[type]:
+        if kind == "dsv4":
+            from sglang_gaudirt.compressed_attention import GaudiCompressedKVPool
+
+            return GaudiCompressedKVPool
         if kind == "mha":
             from sglang_gaudirt.kv_pool import GaudiMHATokenToKVPool
 
@@ -213,20 +217,6 @@ class GaudiSRTPlatform(SRTPlatform):
         from sglang_gaudirt.ops import gaudi_apply_dsv4_wo_a
 
         return gaudi_apply_dsv4_wo_a(o, wo_a)
-
-    def get_dsv4_kv_pool_cls(self):
-        from sglang_gaudirt.compressed_attention import GaudiCompressedKVPool
-
-        return GaudiCompressedKVPool
-
-    def get_dsv4_kv_token_bytes(
-        self,
-        head_dim: int,
-        index_head_dim: int,
-        compress_ratio: int = 0,
-    ) -> tuple[int, int]:
-        # Matches GaudiSingleBF16KVPool (head_dim * 2B) & GaudiIndexerBF16Pool (index_head_dim * 2B).
-        return (int(head_dim) * 2, int(index_head_dim) * 2)
 
     def get_dsv4_attn_backend_cls(self):
         from sglang_gaudirt.compressed_attention import GaudiCompressedAttnBackend
