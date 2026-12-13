@@ -361,48 +361,20 @@ def test_ue8m0_normalization_and_mxfp4_repack_and_oot_hooks() -> None:
     assert plat.get_dsv4_attn_backend_cls().__name__ == "GaudiCompressedAttnBackend"
 
 
-def test_topk_routed_scaling_and_swiglu_limit_contract() -> None:
-    """Verify `_topk_gaudi` respects `apply_routed_scaling_factor_on_output` and MoE forwards `swiglu_limit`."""
+def test_topk_rejects_unhandled_router_inputs() -> None:
     _require_sglang_oot()
     torch = _require_torch()
+    from sglang.srt.layers.moe.topk import SharedExpertsConfig, TopK
     from sglang_gaudirt.ops import _topk_gaudi
 
-    captured: list[float] = []
-    orig_op = getattr(torch.ops.gaudi, "moe_router_topk_out", None)
+    router = TopK(top_k=6, layer_id=20, is_draft=True, shared_experts=SharedExpertsConfig())
+    logits = torch.zeros(2, 384)
+    for kw in ("dynamic_expert_bias", "router_logits_partials"):
+        with pytest.raises(NotImplementedError):
+            _topk_gaudi(router, logits, logits, **{kw: logits})
 
-    def _fake_topk(logits, out_w, out_ids, k, cb, scoring, renorm, routed_scale):
-        captured.append(float(routed_scale))
-        out_w.fill_(1.0)
-        out_ids.zero_()
 
-    # Monkeypatch on a tiny namespace proxy when torch.ops.gaudi isn't loaded on CPU host.
-    if orig_op is not None:
-        torch.ops.gaudi.moe_router_topk_out = _fake_topk
-    try:
-        if orig_op is not None:
-            for apply_flag, expected in ((False, 1.0), (True, 1.5)):
-                captured.clear()
-                self_stub = SimpleNamespace(
-                    topk_config=SimpleNamespace(
-                        top_k=6,
-                        scoring_func="sqrtsoftplus",
-                        use_grouped_topk=False,
-                        custom_routing_function=None,
-                        num_fused_shared_experts=0,
-                        correction_bias=None,
-                        routed_scaling_factor=1.5,
-                        apply_routed_scaling_factor_on_output=apply_flag,
-                        renormalize=True,
-                    )
-                )
-                logits = torch.zeros((2, 8), dtype=torch.float32)
-                _topk_gaudi(self_stub, logits, logits)
-                assert captured == [expected]
-    finally:
-        if orig_op is not None:
-            torch.ops.gaudi.moe_router_topk_out = orig_op
-
-    # Verify AST / contract of swiglu_limit fallback across all three MoE apply paths.
+def test_swiglu_limit_contract() -> None:
     for mod_name in ("ops.py", "quantization.py"):
         src = (PKG_ROOT / mod_name).read_text(encoding="utf-8")
         assert "swiglu_limit" in src, f"{mod_name} must honor moe_runner_config.swiglu_limit"

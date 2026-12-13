@@ -93,3 +93,33 @@ def test_candidate_replay(ratio):
                 expected[:selected.numel()] = slots[selected.sort().values]
             assert torch.equal(got[2][r], expected)
     graph.close()
+
+
+@pytest.mark.skipif("FLASHINFER_GAUDI_MODULE_ID" not in os.environ, reason="requires a free Gaudi2")
+@pytest.mark.parametrize("fold", [False, True])
+def test_moe_routing_padding_and_scale(fold):
+    import torch_gaudirt  # noqa: F401
+    from sglang.srt.layers.moe.topk import SharedExpertsConfig, TopK
+    from sglang_gaudirt.ops import _topk_gaudi
+
+    module = int(os.environ["FLASHINFER_GAUDI_MODULE_ID"])
+    torch.gaudi.set_device(module)
+    device = f"gaudi:{module}"
+    router = TopK(
+        top_k=6, layer_id=20, is_draft=True, shared_experts=SharedExpertsConfig(),
+        scoring_func="sqrtsoftplus", routed_scaling_factor=1.5,
+        apply_routed_scaling_factor_on_output=fold,
+    )
+    logits = torch.randn(16, 384, generator=torch.Generator().manual_seed(7))
+    x = logits.to(device)
+    bound = torch.tensor([15], dtype=torch.int, device=device)
+    with torch.gaudi.graph(module) as graph:
+        result = _topk_gaudi(router, x, x, num_token_non_padded=bound)
+    graph.replay()
+    ids, weights = result.topk_ids.cpu(), result.topk_weights.cpu()
+    assert (ids[-1] == -1).all() and (weights[-1] == 0).all()
+    v, ref_ids = torch.nn.functional.softplus(logits[:-1]).sqrt().topk(6)
+    assert torch.equal(ids[:-1], ref_ids)
+    ref = v / v.sum(1, keepdim=True) * (1.5 if fold else 1.0)
+    torch.testing.assert_close(weights[:-1], ref, atol=1e-6, rtol=0)
+    graph.close()

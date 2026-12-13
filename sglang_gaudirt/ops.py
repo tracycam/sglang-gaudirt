@@ -281,31 +281,25 @@ def _topk_gaudi(
 
     cfg = self.topk_config
     scoring = str(cfg.scoring_func or "softmax").lower()
-    num_shared_slots = int(
-        getattr(
-            cfg,
-            "num_fused_shared_experts",
-            getattr(cfg, "num_shared_topk_slots", 0),
-        )
-        or 0
+    num_token_non_padded, expert_location_dispatch_info = self._resolve_routing_inputs(
+        num_token_non_padded, expert_location_dispatch_info
     )
     if (
         cfg.use_grouped_topk
         or cfg.custom_routing_function is not None
-        or num_shared_slots > 0
+        or cfg.num_shared_topk_slots
         or expert_location_dispatch_info is not None
         or dynamic_expert_bias is not None
         or router_logits_partials is not None
-        or scoring not in ("softmax", "sigmoid", "sqrtsoftplus", "sqrt_softplus")
-        or router_logits.dim() != 2
-        or router_logits.dtype not in (torch.float32, torch.bfloat16)
     ):
-        return self.forward_native(
-            hidden_states,
-            router_logits,
-            num_token_non_padded=num_token_non_padded,
-            expert_location_dispatch_info=expert_location_dispatch_info,
+        raise NotImplementedError(
+            "Gaudi MoE requires ungrouped routing, static expert bias, complete logits "
+            "and no fused shared slots or expert remapping"
         )
+    if scoring not in ("softmax", "sigmoid", "sqrtsoftplus", "sqrt_softplus"):
+        raise ValueError(f"Unsupported Gaudi router scoring function {scoring!r}")
+    if router_logits.dim() != 2 or router_logits.dtype not in (torch.float32, torch.bfloat16):
+        raise ValueError("Gaudi router logits must be a BF16 or FP32 matrix")
 
     T = int(router_logits.shape[0])
     K = int(cfg.top_k)
@@ -329,11 +323,15 @@ def _topk_gaudi(
     torch.ops.gaudi.moe_router_topk_out(
         logits_c, out_w, out_ids, K, cb, scoring, bool(cfg.renormalize), routed_scale
     )
+    if num_token_non_padded is not None:
+        rows = torch.arange(T, device=dev, dtype=num_token_non_padded.dtype)
+        padding = (rows >= num_token_non_padded).unsqueeze(1)
+        out_ids.masked_fill_(padding, -1)
+        out_w.masked_fill_(padding, 0.0)
     out = StandardTopKOutput(
         topk_weights=out_w, topk_ids=out_ids, router_logits=router_logits
     )
-    apply_waterfill = getattr(self, "_apply_waterfill", None)
-    return apply_waterfill(out, T) if apply_waterfill is not None else out
+    return self._apply_waterfill(out, T)
 
 
 def _unquantized_moe_gaudi(self, layer: torch.nn.Module, dispatch_output):
