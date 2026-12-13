@@ -5,8 +5,7 @@ Implements:
   - Gaudi2 IEEE-143 FP8 (bias 7, max 240.0) weight normalization from OCP E4M3FN
     (max 448.0, where exponent e=15 bytes 0x78..0x7E / 0xF8..0xFE are finite in OCP
     but Inf/NaN on Gaudi2 hardware).
-  - Official `SRTPlatform` FP8 hooks (`prepare_w8a8_fp8_weight`, `get_w8a8_fp8_linear`,
-    `get_w8a8_block_fp8_linear`, `get_quantization_config`).
+  - SGLang resolves GaudiFp8Config through SRTPlatform.get_quantization_config.
   - `GaudiFp8Config(Fp8Config)` + `GaudiFp8MoEMethod(Fp8MoEMethod)` executing routed
     MoE experts through native `torch.ops.gaudi.moe_routed_experts_out` (48 MiB SRAM
     VpuStreaming decode + zero-BF16 HybridMme prefill, 100% single-GraphExec safe).
@@ -164,169 +163,6 @@ def _quantize_bf16_to_gaudi_143_block128(
     return q.contiguous(), scale.to(torch.float32).contiguous()
 
 
-def prepare_w8a8_fp8_weight(
-    layer: Module, strategy: str, scale_name: str, *, ue8m0_block: Optional[tuple[int, int]] = None
-) -> bool:
-    """Official `GaudiSRTPlatform.prepare_w8a8_fp8_weight` handler.
-
-    Keeps linear weights in canonical `[N, K]` Gaudi2 `FP8_143` (max 240.0, no `.t()`
-    transpose) so `torch.ops.gaudi.fp8_linear_out` and `block_fp8_linear_out` execute
-    directly with `trans_b=True` and zero runtime overhead.
-    """
-    w = layer.weight.data
-    if w.device.type != "gaudi":
-        return False
-    dev = w.device
-    N, K = int(w.shape[0]), int(w.shape[1])
-
-    if w.dtype == torch.float8_e4m3fn and strategy == "block":
-        scale_t = getattr(layer, scale_name, None)
-        if scale_t is None:
-            raise ValueError(f"Missing FP8 scale parameter {scale_name!r}")
-        if ue8m0_block is not None or scale_t.element_size() == 1:
-            if ue8m0_block is None:
-                # The generic platform hook has no block-size argument.
-                nb, kb = scale_t.shape
-                if not nb or not kb or N % nb or K % kb:
-                    raise ValueError("Partial UE8M0 blocks require an explicit block size")
-                ue8m0_block = (N // nb, K // kb)
-            packed, channel = pack_ue8m0_linear(w, scale_t, ue8m0_block)
-            layer.weight = Parameter(packed, requires_grad=False)
-            setattr(layer, scale_name, Parameter(channel, requires_grad=False))
-        else:
-            s_cpu = scale_t.data.detach().to(device="cpu", dtype=torch.float32)
-            # Check K-block dynamic range per row strip: when max/min <= 16x (4 bits out of
-            # Gaudi2 FP8_143's 17-octave range — true for 99.9%+ of real LLM weights, typically
-            # 1.6-2.3x), fold once into exact per-channel FP8_143 for single-pass 2xMME execution
-            # (1.44x faster decode than BF16, 340+ TFLOPS prefill, cos > 0.9992). Layers with
-            # extreme multi-decade K-block variation retain exact 2D block scales automatically.
-            k_ratio = float(
-                (s_cpu.max(dim=1).values / s_cpu.min(dim=1).values.clamp(min=1.0e-30)).max().item()
-            ) if (s_cpu.dim() == 2 and s_cpu.shape[1] > 1) else 1.0
-            if s_cpu.dim() == 2 and k_ratio <= 16.0:
-                bn = (N + s_cpu.shape[0] - 1) // s_cpu.shape[0]
-                bk = (K + s_cpu.shape[1] - 1) // s_cpu.shape[1]
-                w_deq = (
-                    w.detach().cpu().to(torch.float32)
-                    * s_cpu.repeat_interleave(bn, 0).repeat_interleave(bk, 1)[:N, :K]
-                )
-                w_bf16 = w_deq.to(torch.bfloat16).to(dev).contiguous()
-                w_fp8 = torch.empty((N, K), dtype=torch.float8_e4m3fn, device=dev)
-                w_sc_2d = torch.empty((N, 1), dtype=torch.float32, device=dev)
-                torch.ops.gaudi.fp8_row_quant_out(w_bf16, w_fp8, w_sc_2d, GAUDI2_FP8_MAX)
-                layer.weight = Parameter(w_fp8, requires_grad=False)
-                setattr(layer, scale_name, Parameter(w_sc_2d.view(N).contiguous(), requires_grad=False))
-                del w, w_bf16
-                torch.gaudi.empty_cache()
-            else:
-                w_norm, sc_norm = normalize_e4m3fn_to_gaudi_143(w, scale_t.data)
-                layer.weight = Parameter(w_norm, requires_grad=False)
-                setattr(layer, scale_name, Parameter(sc_norm, requires_grad=False))
-                del w
-                torch.gaudi.empty_cache()
-        layer.input_scale = None
-        return True
-
-    # Per-channel / per-tensor strategy (also handles online `--quantization fp8` on BF16 checkpoints).
-    if w.dtype != torch.float8_e4m3fn:
-        # Fast on-device Gaudi2 VLIW per-channel quantization (max=240.0, zero CPU copy).
-        w_bf16 = w if (w.dtype == torch.bfloat16 and w.is_contiguous()) else w.to(torch.bfloat16).contiguous()
-        w_fp8 = torch.empty((N, K), dtype=torch.float8_e4m3fn, device=dev)
-        w_sc_2d = torch.empty((N, 1), dtype=torch.float32, device=dev)
-        torch.ops.gaudi.fp8_row_quant_out(w_bf16, w_fp8, w_sc_2d, GAUDI2_FP8_MAX)
-        layer.weight = Parameter(w_fp8, requires_grad=False)
-        setattr(layer, scale_name, Parameter(w_sc_2d.view(N).contiguous(), requires_grad=False))
-        layer.input_scale = None
-        del w, w_bf16
-        torch.gaudi.empty_cache()
-        return True
-
-    scale_t = getattr(layer, scale_name, None)
-    assert scale_t is not None, f"Missing FP8 scale parameter {scale_name!r} on {layer}"
-    sc = scale_t.data.to(torch.float32)
-    if sc.numel() == 1:
-        sc_1d = torch.full((N,), float(sc.item()), dtype=torch.float32, device=dev)
-    elif sc.numel() == N:
-        sc_1d = sc.reshape(N).contiguous()
-    elif hasattr(layer, "logical_widths") and sc.numel() == len(layer.logical_widths):
-        sc_1d = convert_to_channelwise(sc, layer.logical_widths).reshape(N).to(
-            device=dev, dtype=torch.float32
-        ).contiguous()
-    else:
-        sc_1d = sc.expand(N).to(device=dev, dtype=torch.float32).contiguous()
-
-    w_norm, sc_norm = normalize_e4m3fn_to_gaudi_143(w, sc_1d)
-    layer.weight = Parameter(w_norm, requires_grad=False)
-    setattr(layer, scale_name, Parameter(sc_norm, requires_grad=False))
-    layer.input_scale = None
-    return True
-
-
-def gaudi_w8a8_fp8_linear(
-    input: torch.Tensor,
-    weight: torch.Tensor,
-    weight_scale: torch.Tensor,
-    input_scale: Optional[torch.Tensor] = None,
-    input_scale_ub: Optional[torch.Tensor] = None,
-    bias: Optional[torch.Tensor] = None,
-) -> torch.Tensor:
-    """Official `GaudiSRTPlatform.get_w8a8_fp8_linear()` implementation."""
-    orig_dtype = input.dtype
-    N = int(weight.shape[0])
-    out_shape = (*input.shape[:-1], N)
-    if input.numel() == 0:
-        return input.new_empty(out_shape)
-
-    x_c = input if (input.dtype == torch.bfloat16 and input.is_contiguous()) else input.to(torch.bfloat16).contiguous()
-    ws = weight_scale.reshape(N)
-    if ws.dtype != torch.float32 or not ws.is_contiguous():
-        ws = ws.to(torch.float32).contiguous()
-    b_in = None
-    if bias is not None:
-        b_in = bias if (bias.is_contiguous() and bias.dtype in (torch.bfloat16, torch.float32)) else bias.to(torch.bfloat16).contiguous()
-
-    out = torch.empty(out_shape, dtype=torch.bfloat16, device=x_c.device)
-    torch.ops.gaudi.fp8_linear_out(x_c, weight, ws, out, b_in, None, GAUDI2_FP8_MAX)
-    return out if orig_dtype == torch.bfloat16 else out.to(orig_dtype)
-
-
-def gaudi_w8a8_block_fp8_linear(
-    input: torch.Tensor,
-    weight: torch.Tensor,
-    block_size: list[int],
-    weight_scale: torch.Tensor,
-    input_scale: Optional[torch.Tensor] = None,
-    bias: Optional[torch.Tensor] = None,
-) -> torch.Tensor:
-    """Official `GaudiSRTPlatform.get_w8a8_block_fp8_linear()` implementation."""
-    # A prepared channel scale is independent of checkpoint block dimensions.
-    if weight_scale.dim() == 1:
-        return gaudi_w8a8_fp8_linear(
-            input, weight, weight_scale, input_scale, None, bias
-        )
-    orig_dtype = input.dtype
-    N = int(weight.shape[0])
-    out_shape = (*input.shape[:-1], N)
-    if input.numel() == 0:
-        return input.new_empty(out_shape)
-
-    block_n = int(block_size[0])
-    block_k = int(block_size[1])
-    x_c = input if (input.dtype == torch.bfloat16 and input.is_contiguous()) else input.to(torch.bfloat16).contiguous()
-    b_in = None
-    if bias is not None:
-        b_in = bias if (bias.is_contiguous() and bias.dtype in (torch.bfloat16, torch.float32)) else bias.to(torch.bfloat16).contiguous()
-
-    out = torch.empty(out_shape, dtype=torch.bfloat16, device=x_c.device)
-    if block_k != 128 or weight_scale.element_size() == 1:
-        raise ValueError("UE8M0 weights must be packed before Linear execution")
-    ws = weight_scale.to(torch.float32).contiguous()
-    torch.ops.gaudi.block_fp8_linear_out(
-        x_c, weight, ws, out, b_in, None, block_n, block_k, GAUDI2_FP8_MAX
-    )
-    return out if orig_dtype == torch.bfloat16 else out.to(orig_dtype)
-
-
 def map_sglang_moe_act(activation: str) -> str:
     act = str(activation or "silu").lower()
     if act in ("silu", "swiglu"):
@@ -470,42 +306,78 @@ class GaudiFp8MoEMethod(Fp8MoEMethod):
 
 
 class GaudiFp8LinearMethod(Fp8LinearMethod):
-    """Native Gaudi2 FP8 / Block-128 FP8 / Block-32 UE8M0 FP8 linear execution."""
+    """Choose the scale layout once, when the checkpoint is loaded."""
 
     def process_weights_after_loading(self, layer: Module) -> None:
-        scale_name = (
-            "weight_scale_inv"
-            if hasattr(layer, "weight_scale_inv")
-            else "weight_scale"
-        )
-        strategy = "block" if self.block_quant else "channel"
-        qc = getattr(self, "quant_config", None)
-        is_ue8m0 = (
-            str(getattr(qc, "scale_fmt", "") or "").lower() == "ue8m0"
-            or (self.weight_block_size in ([32, 32], [1, 32]))
-        )
-        prepare_w8a8_fp8_weight(
-            layer, strategy, scale_name,
-            ue8m0_block=tuple(self.weight_block_size) if self.block_quant and is_ue8m0 else None,
-        )
+        if self.quant_config.activation_scheme != "dynamic" or getattr(layer, "input_scale", None) is not None:
+            raise ValueError("Static BF16 activation quantization is not supported on Gaudi")
+        w = layer.weight.detach()
+        n, k = w.shape
+        if w.device.type != "gaudi" or k % 16:
+            raise ValueError("Gaudi FP8 Linear requires device weights and K divisible by 16")
+        self._scale_name = "weight_scale_inv" if self.block_quant else "weight_scale"
+        self._blocks = None
+        if w.dtype == torch.float8_e4m3fn:
+            scale = getattr(layer, self._scale_name, None)
+            if scale is None:
+                raise ValueError(f"Missing FP8 scale parameter {self._scale_name}")
+            packed, scales = self._prepare_checkpoint(layer, w, scale.detach())
+        else:
+            if w.dtype != torch.bfloat16:
+                raise ValueError("Online FP8 quantization requires BF16 weights")
+            packed = torch.empty((n, k), dtype=torch.float8_e4m3fn, device=w.device)
+            scales = torch.empty(n, dtype=torch.float32, device=w.device)
+            torch.ops.gaudi.fp8_row_quant_out(w.contiguous(), packed, scales, GAUDI2_FP8_MAX)
+        layer.weight = Parameter(packed, requires_grad=False)
+        setattr(layer, self._scale_name, Parameter(scales, requires_grad=False))
+
+    def _prepare_checkpoint(self, layer, w, scale):
+        n, k = w.shape
+        if self.block_quant:
+            bn, bk = self.weight_block_size
+            if self.quant_config.scale_fmt == "ue8m0" or self.use_mxfp8 or scale.dtype in (
+                torch.uint8, torch.float8_e8m0fnu
+            ):
+                return pack_ue8m0_linear(w, scale, (bn, bk))
+            # Arbitrary floating scales vary along K. A row exponent cannot
+            # represent them, even when the largest/smallest ratio is small.
+            if bn <= 0 or bk != 128 or scale.shape != ((n + bn - 1) // bn, (k + bk - 1) // bk):
+                raise ValueError("Expected a matching FP32 block scale grid with block_k=128")
+            self._blocks = (bn, bk)
+        else:
+            widths = getattr(layer, "logical_widths", ())
+            if scale.numel() == 1:
+                scale = scale.reshape(1).expand(n)
+            elif scale.numel() == n:
+                scale = scale.reshape(n)
+            elif scale.numel() == len(widths) and sum(widths) == n:
+                scale = convert_to_channelwise(scale, widths).reshape(n)
+            else:
+                raise ValueError("Expected one scale per tensor, output channel or fused projection")
+        return normalize_e4m3fn_to_gaudi_143(w, scale.to(device=w.device, dtype=torch.float32).contiguous())
 
     def apply(
         self,
         layer: Module,
-        x: torch.Tensor,
+        x: torch.Tensor | tuple[torch.Tensor, torch.Tensor],
         bias: Optional[torch.Tensor] = None,
     ) -> torch.Tensor:
-        scale = (
-            layer.weight_scale_inv
-            if hasattr(layer, "weight_scale_inv")
-            else layer.weight_scale
-        )
-        if self.block_quant and scale.dim() == 2:
-            block_size = self.weight_block_size or [128, 128]
-            return gaudi_w8a8_block_fp8_linear(
-                x, layer.weight, list(block_size), scale, None, bias
+        # SGLang passes a pair when the preceding operator already quantized X.
+        if isinstance(x, tuple):
+            x, input_scale = x
+            if self._blocks is not None:
+                raise ValueError("Block-scaled Linear requires BF16 input")
+        else:
+            input_scale = None
+        scale = getattr(layer, self._scale_name)
+        out = torch.empty((*x.shape[:-1], layer.weight.size(0)), dtype=torch.bfloat16, device=x.device)
+        if self._blocks is None:
+            return torch.ops.gaudi.fp8_linear_out(
+                x, layer.weight, scale, out, bias, None, GAUDI2_FP8_MAX, input_scale
             )
-        return gaudi_w8a8_fp8_linear(x, layer.weight, scale, None, None, bias)
+        return torch.ops.gaudi.block_fp8_linear_out(
+            x, layer.weight, scale, out, bias, None, *self._blocks, GAUDI2_FP8_MAX
+        )
 
 
 class GaudiMxFp4MoEMethod(Fp8MoEMethod):
@@ -674,11 +546,9 @@ class GaudiFp8Config(Fp8Config):
     def get_quant_method(self, layer: torch.nn.Module, prefix: str):
         from sglang.srt.layers.linear import LinearBase
         from sglang.srt.layers.moe.fused_moe_triton import FusedMoE
-        from sglang.srt.layers.quantization.unquant import UnquantizedFusedMoEMethod
-        try:
-            from sglang.srt.layers.quantization.unquant import UnquantizedLinearMethod
-        except ImportError:
-            from sglang.srt.layers.linear import UnquantizedLinearMethod
+        from sglang.srt.layers.quantization.unquant import (
+            UnquantizedFusedMoEMethod, UnquantizedLinearMethod,
+        )
 
         if isinstance(layer, LinearBase):
             if is_layer_skipped(
