@@ -20,6 +20,7 @@ touching upstream CUDA/HIP backends:
 
 from __future__ import annotations
 
+from dataclasses import dataclass
 import logging
 import os
 from typing import Literal, Optional, Sequence, Tuple, Union
@@ -32,7 +33,6 @@ from sglang.kernels.ops.attention.dsv4.attn_metadata_kernels import (
 )
 from sglang.kernels.ops.attention.dsv4.candidate_blocks import (
     select_candidate_block_ids,
-    topk_among_blocks,
 )
 from sglang.kernels.ops.attention.dsv4.kv_layout import KVLayout
 from sglang.srt.layers.attention.deepseek_v4_backend import (
@@ -45,15 +45,12 @@ from sglang.srt.layers.attention.deepseek_v4_backend import (
     _pad_tensor_to_size,
 )
 from sglang.srt.layers.attention.dsv4.v41_indexer.dense_blocks import (
-    BlockIds,
     DenseBlocksBackend,
 )
 from sglang.srt.layers.attention.dsv4.v41_indexer.full_topk import FullTopKIndexer
-from sglang.srt.layers.attention.dsv4.v41_indexer.scoring import (
-    DecodeScores,
-    write_decode,
-)
-from sglang.srt.layers.attention.dsv4.v41_indexer.types import DecodeInputs
+from sglang.srt.layers.attention.dsa.dsa_topk_backend import DSATopKBackend
+from sglang.srt.layers.attention.dsv4.v41_indexer.selector import TopKSelector
+from sglang.srt.layers.attention.dsv4.v41_indexer.types import CandidateMetadata, DecodeInputs
 from sglang.srt.layers.radix_attention import RadixAttention
 from sglang.srt.mem_cache.deepseek_v4_memory_pool import (
     DeepSeekV4IndexerPool,
@@ -262,130 +259,111 @@ class GaudiCompressedKVPool(DeepSeekV4TokenToKVPool):
         _gaudi_row_scatter(kv_norm, swa_loc, buf)
 
 
-def _gaudi_decode_scores(
-    *,
-    inputs: DecodeInputs,
-    token_to_kv_pool: DeepSeekV4TokenToKVPool,
-    req_to_token: torch.Tensor,
-) -> Optional[DecodeScores]:
-    """Native Gaudi2 BF16 decode indexer scoring (MME einsum, zero Triton/FP4 unpack)."""
+@dataclass(frozen=True)
+class _IndexRows(CandidateMetadata):
+    """Request-local order and physical K slots shared by the consuming layers."""
+
+    slots: torch.Tensor
+    valid: torch.Tensor
+    ratio: int
+    columns: Optional[torch.Tensor] = None
+
+
+def _index_rows(inputs: DecodeInputs, req_to_token: torch.Tensor, lens: torch.Tensor) -> _IndexRows:
     ratio = inputs.compress_ratio
-    indexer = inputs.indexer
-    req, pos = inputs.req_rows, inputs.positions
-    bs = req.shape[0]
-    if bs == 0:
-        inputs.reset_outputs()
-        return None
-    lens = (pos + 1) // ratio
-    lmax = min(
-        inputs.paged_metadata.max_compressed_seq_len,
-        req_to_token.shape[1] // ratio,
+    if ratio not in (1, 2):
+        raise ValueError("Low-ratio index rows require compression ratio 1 or 2")
+    width = min(inputs.paged_metadata.max_compressed_seq_len, req_to_token.shape[1] // ratio)
+    col = torch.arange(width, dtype=torch.int32, device=lens.device)
+    valid = col[None, :] < lens[:, None]
+    slots = torch.empty_like(valid, dtype=torch.int32)
+    torch.ops.gaudi.row_gather_out(
+        req_to_token, inputs.req_rows.contiguous(), slots, False, ratio, ratio.bit_length() - 1
     )
-    if lmax == 0:
-        inputs.reset_outputs()
-        return None
+    return _IndexRows(slots.masked_fill(~valid, 0), valid, ratio)
+
+
+def _score_and_select(inputs: DecodeInputs, pool: DeepSeekV4TokenToKVPool, rows: _IndexRows):
+    """Score only the supplied columns. Write slots in logical, never physical, order."""
     inputs.reset_outputs()
-    q = indexer.queries(inputs.q_lora, inputs.freqs_cis, positions=pos)  # [bs, H, d] BF16
-    weights = indexer.head_weights(inputs.x)  # [bs, H] BF16
-    j = torch.arange(lmax, device=pos.device)
-    valid = j[None, :] < lens[:, None]
-    raw_slots = req_to_token[req[:, None], (j * ratio)[None, :]]
-    if ratio == 1:
-        slots = raw_slots.to(torch.int64)
+    batch, width = rows.slots.shape
+    if batch == 0 or width == 0:
+        return None
+    indexer = inputs.indexer
+    q = indexer.queries(inputs.q_lora, inputs.freqs_cis, positions=inputs.positions)
+    weights = indexer.head_weights(inputs.x)
+    key = pool.get_low_ratio_index_k_dequant(inputs.layer_id, rows.slots.reshape(-1))
+    key = key.view(batch, width, indexer.index_head_dim)
+    logits = torch.bmm(q, key.transpose(1, 2))
+    scores = torch.bmm(weights.unsqueeze(1), logits.relu()).squeeze(1).float()
+    scores = scores.masked_fill(~rows.valid, -torch.inf)
+
+    k = min(indexer.index_topk, width)
+    picks = scores.topk(k, dim=-1, sorted=False).indices
+    if rows.columns is None:
+        picks = picks.sort(dim=-1).values
     else:
-        slots = (raw_slots.to(torch.int32) // ratio).to(torch.int64)
-    slots = slots.masked_fill(~valid, 0)
-    k = token_to_kv_pool.get_low_ratio_index_k_dequant(
-        inputs.layer_id, slots.reshape(-1)
-    ).view(bs, lmax, indexer.index_head_dim)
-    s = torch.einsum("bhd,bld->bhl", q, k)
-    scores = torch.bmm(weights.unsqueeze(1), s.relu()).squeeze(1).float()
-    scores = scores.masked_fill(~valid, -torch.inf)
-    return DecodeScores(bs=bs, lmax=lmax, lens=lens, slots=slots, scores=scores)
+        # Keep the publisher's block order for score ties. Reorder only
+        # the selected entries, placing the right-padding sentinel last.
+        order = rows.columns.gather(1, picks).sort(dim=-1).indices
+        picks = picks.gather(1, order)
+    selected = rows.slots.gather(1, picks)
+    inputs.out_page_indices[:batch, :k] = selected.masked_fill(~rows.valid.gather(1, picks), -1)
+    return scores
 
 
 class _GaudiFullTopKIndexer(FullTopKIndexer):
-    """Pure Gaudi2 BF16 full top-k indexer (MME scoring, zero DeepGEMM/Triton)."""
-
-    def __init__(
-        self,
-        *,
-        token_to_kv_pool: DeepSeekV4TokenToKVPool,
-        req_to_token: torch.Tensor,
-    ):
+    def __init__(self, *, token_to_kv_pool, req_to_token):
         super().__init__(
             token_to_kv_pool=token_to_kv_pool,
             req_to_token=req_to_token,
             use_deep_gemm_prefill=False,
             use_deep_gemm_decode=False,
+            selector=TopKSelector(DSATopKBackend.TORCH),
         )
         self.use_deep_select_decode = False
 
     def topk_decode(self, inputs: DecodeInputs) -> None:
-        d = _gaudi_decode_scores(
-            inputs=inputs,
-            token_to_kv_pool=self.token_to_kv_pool,
-            req_to_token=self.req_to_token,
-        )
-        if d is None:
-            return
-        k = min(inputs.indexer.index_topk, d.lmax)
-        write_decode(inputs, d, d.scores.topk(k, dim=-1, sorted=False).indices)
+        lens = (inputs.positions.int() + 1) // inputs.compress_ratio
+        rows = _index_rows(inputs, self.req_to_token, lens)
+        _score_and_select(inputs, self.token_to_kv_pool, rows)
 
 
 class _GaudiCandidateIndexer(DenseBlocksBackend):
-    """Pure Gaudi2 BF16 two-level candidate-block indexer (zero Triton/DeepGEMM)."""
-
-    def __init__(
-        self,
-        *,
-        token_to_kv_pool: DeepSeekV4TokenToKVPool,
-        req_to_token: torch.Tensor,
-        candidate_topk_blocks: int,
-        candidate_block_size: int,
-    ):
+    def __init__(self, *, token_to_kv_pool, req_to_token, candidate_topk_blocks, candidate_block_size):
         super().__init__(
             token_to_kv_pool=token_to_kv_pool,
             req_to_token=req_to_token,
             candidate_topk_blocks=candidate_topk_blocks,
             candidate_block_size=candidate_block_size,
-            use_deep_gemm_prefill=False,
+            use_deep_gemm_publish=False,
+            use_deep_gemm_consume=False,
+            selector=TopKSelector(DSATopKBackend.TORCH),
         )
 
-    def publish_decode(self, inputs: DecodeInputs) -> Optional[BlockIds]:
-        d = _gaudi_decode_scores(
-            inputs=inputs,
-            token_to_kv_pool=self.token_to_kv_pool,
-            req_to_token=self.req_to_token,
-        )
-        if d is None:
+    def publish_decode(self, inputs: DecodeInputs) -> Optional[_IndexRows]:
+        lens = (inputs.positions.int() + 1) // inputs.compress_ratio
+        rows = _index_rows(inputs, self.req_to_token, lens)
+        scores = _score_and_select(inputs, self.token_to_kv_pool, rows)
+        if scores is None:
             return None
         blocks = select_candidate_block_ids(
-            d.scores,
-            d.lens[:, None],
-            topk_blocks=self.topk_blocks,
-            block_size=self.block_size,
+            scores, lens[:, None], topk_blocks=self.topk_blocks, block_size=self.block_size
         )
-        k = min(inputs.indexer.index_topk, d.lmax)
-        write_decode(inputs, d, d.scores.topk(k, dim=-1, sorted=False).indices)
-        return BlockIds(blocks=blocks)
+        offsets = torch.arange(self.block_size, dtype=torch.int32, device=blocks.device)
+        cols = (blocks[:, :, None] * self.block_size + offsets).flatten(1)
+        width = rows.slots.shape[1]
+        valid = (cols >= 0) & (cols < lens[:, None]) & (cols < width)
+        slots = rows.slots.gather(1, cols.masked_fill(~valid, 0).long())
+        return _IndexRows(slots, valid, rows.ratio, cols.masked_fill(~valid, width))
 
-    def consume_decode(
-        self, inputs: DecodeInputs, published: Optional[BlockIds]
-    ) -> None:
-        d = _gaudi_decode_scores(
-            inputs=inputs,
-            token_to_kv_pool=self.token_to_kv_pool,
-            req_to_token=self.req_to_token,
-        )
-        if d is None:
+    def consume_decode(self, inputs: DecodeInputs, published: Optional[_IndexRows]) -> None:
+        if inputs.req_rows.numel() == 0 or inputs.paged_metadata.max_compressed_seq_len == 0:
+            inputs.reset_outputs()
             return
-        assert published is not None and published.blocks.shape[0] == d.bs
-        k = min(inputs.indexer.index_topk, d.lmax)
-        idx = topk_among_blocks(
-            d.scores, d.lens, published.blocks, k, block_size=self.block_size
-        )
-        write_decode(inputs, d, idx.masked_fill(idx < 0, d.lmax))
+        if published is None or published.ratio != inputs.compress_ratio:
+            raise ValueError("Candidate decode needs a publication at the same compression ratio")
+        _score_and_select(inputs, self.token_to_kv_pool, published)
 
 
 class GaudiCompressedAttnBackend(DeepseekV4AttnBackend):
