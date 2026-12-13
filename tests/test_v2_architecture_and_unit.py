@@ -314,24 +314,24 @@ def test_ue8m0_normalization_and_mxfp4_repack_and_oot_hooks() -> None:
     torch = _require_torch()
     from sglang_gaudirt.platform import GaudiSRTPlatform
     from sglang_gaudirt.quantization import (
-        normalize_e4m3fn_to_gaudi_143_ue8m0,
+        pack_ue8m0_linear,
         repack_mxfp4_nk_to_gaudirt_kn,
     )
 
-    # 1. OCP E4M3FN -> Gaudi2 IEEE-143 UE8M0 per-block normalization:
-    # Block (0, 0) contains e=15 (448.0 -> 224.0, scale 120 -> 121); Block (0, 1) untouched.
-    w = torch.full((32, 64), 1.0, dtype=torch.float8_e4m3fn)
-    w_u8 = w.view(torch.uint8)
-    w_u8[0, 0] = 0x7E  # +448.0 in OCP E4M3FN (e=15, m=6)
-    w_u8[1, 1] = 0xFE  # -448.0
-    s_u8 = torch.tensor([[120, 118]], dtype=torch.uint8)
-    w_norm, s_norm = normalize_e4m3fn_to_gaudi_143_ue8m0(w, s_u8, 32, 32)
-    assert int(((w_norm.view(torch.uint8) & 0x7F) >= 0x78).sum().item()) == 0
-    assert int(s_norm[0, 0].item()) == 121
-    assert int(s_norm[0, 1].item()) == 118
-    assert float(w_norm[0, 0].float()) == 224.0
-    assert float(w_norm[1, 1].float()) == -224.0
-    assert float(w_norm[0, 32].float()) == 1.0
+    # Two rows in one checkpoint block can require different exponents.
+    w = torch.ones(32, 64)
+    w[0, 0], w[1, 1], w[2] = 448, -448, 0
+    w = w.to(torch.float8_e4m3fn)
+    scale = torch.tensor([[120, 118]], dtype=torch.uint8)
+    packed, channel = pack_ue8m0_linear(w, scale, (32, 32))
+    assert channel.shape == (32,) and channel.dtype == torch.float32
+    assert channel[2] == 1 and channel[0] == 2**-6 and channel[3] == 2**-14
+    assert packed.float().abs().max() <= 240
+    assert packed.float()[0, 0] == 224 and packed.float()[1, 1] == -224
+    expected = w.float() * torch.tensor([2**-7, 2**-9]).repeat_interleave(32)
+    assert torch.equal(packed.float() * channel[:, None], expected)
+    assert torch.equal(pack_ue8m0_linear(w, scale.view(torch.float8_e8m0fnu).float(),
+                                        (32, 32))[0].float(), packed.float())
 
     # 2. Pure bit-level OCP MXFP4 [E, N, K/2] -> GaudiRT [E, K, N/2] nibble transpose:
     E, N, K = 2, 6, 64
@@ -382,3 +382,22 @@ def test_swiglu_limit_contract() -> None:
         src = (PKG_ROOT / mod_name).read_text(encoding="utf-8")
         assert "swiglu_limit" in src, f"{mod_name} must honor moe_runner_config.swiglu_limit"
 
+
+
+def test_ue8m0_channel_rounding_and_invalid_scales():
+    _require_sglang_oot()
+    torch = _require_torch()
+    from sglang_gaudirt.quantization import pack_ue8m0_linear
+
+    # All finite E4M3FN bytes, including both signs and subnormal halfway cases.
+    codes = torch.arange(256, dtype=torch.uint8)
+    w = codes[(codes & 127) != 127].view(torch.float8_e4m3fn).reshape(1, -1)
+    s = torch.full((1, 8), 127, dtype=torch.uint8)
+    q, c = pack_ue8m0_linear(w, s, (1, 32))
+    assert c.item() == 2
+    assert torch.equal(q.view(torch.uint8), (w.float() / 2).to(w.dtype).view(torch.uint8))
+    for invalid in (s[:, :7], s.fill_(255), torch.full_like(s, 1.5, dtype=torch.float32)):
+        with pytest.raises(ValueError):
+            pack_ue8m0_linear(w, invalid, (1, 32))
+    with pytest.raises(ValueError):
+        pack_ue8m0_linear(w, s.fill_(254), (1, 32))
