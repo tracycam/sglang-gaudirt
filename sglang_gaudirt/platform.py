@@ -334,6 +334,11 @@ class GaudiSRTPlatform(SRTPlatform):
         if server_args.attention_backend is None:
             server_args.attention_backend = "dsv4" if compressed else "gaudi"
         if compressed:
+            from sglang.srt.environ import envs
+
+            # PagedIndexerMetadata would otherwise build a DeepGEMM schedule
+            # before any device-specific scoring method is called.
+            envs.SGLANG_FP8_PAGED_MQA_LOGITS_TORCH.set(True)
             if server_args.page_size != 256:
                 raise ValueError("Compressed KV requires a page size of 256")
             if server_args.kv_cache_dtype in (None, "auto"):

@@ -295,16 +295,17 @@ def test_platform_contract_metadata() -> None:
 def test_graph_runner_bucket_admission() -> None:
     _require_sglang_oot()
     torch = _require_torch()
-    from sglang_gaudirt.graph_runner import GaudiGraphRunner
+    from sglang_gaudirt.graph_runner import _fits_kv_bucket
 
-    runner = object.__new__(GaudiGraphRunner)
-    runner.attn_backend = SimpleNamespace(graph_kv_bucket_len=1024)
-
-    fb_ok = SimpleNamespace(seq_lens_cpu=torch.tensor([128, 1024], dtype=torch.int64))
-    fb_big = SimpleNamespace(seq_lens_cpu=torch.tensor([128, 1025], dtype=torch.int64))
-
-    assert int(fb_ok.seq_lens_cpu.max().item()) <= runner.attn_backend.graph_kv_bucket_len
-    assert int(fb_big.seq_lens_cpu.max().item()) > runner.attn_backend.graph_kv_bucket_len
+    backend = SimpleNamespace(graph_kv_bucket_len=1024, max_context_len=8192)
+    batch = SimpleNamespace(seq_lens_cpu=torch.tensor([128, 1024]), max_seq_len_override=None)
+    assert _fits_kv_bucket(backend, batch)
+    assert not _fits_kv_bucket(backend, batch, extra=1)
+    batch.seq_lens_cpu = None
+    assert not _fits_kv_bucket(backend, batch)
+    batch.max_seq_len_override = 1020
+    assert _fits_kv_bucket(backend, batch, extra=4)
+    assert not _fits_kv_bucket(backend, batch, extra=5)
 
 
 def test_ue8m0_normalization_and_mxfp4_repack_and_oot_hooks() -> None:

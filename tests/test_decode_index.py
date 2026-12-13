@@ -123,3 +123,46 @@ def test_moe_routing_padding_and_scale(fold):
     ref = v / v.sum(1, keepdim=True) * (1.5 if fold else 1.0)
     torch.testing.assert_close(weights[:-1], ref, atol=1e-6, rtol=0)
     graph.close()
+
+
+@pytest.mark.skipif("FLASHINFER_GAUDI_MODULE_ID" not in os.environ, reason="requires a free Gaudi2")
+def test_capture_bounds_page_table():
+    import torch_gaudirt  # noqa: F401
+    from sglang.srt.environ import envs
+    from sglang_gaudirt.compressed_attention import GaudiCompressedAttnBackend
+
+    module = int(os.environ["FLASHINFER_GAUDI_MODULE_ID"])
+    torch.gaudi.set_device(module)
+    device = f"gaudi:{module}"
+    table = torch.arange(8192, dtype=torch.int32, device=device).reshape(1, -1)
+    pool = SimpleNamespace(
+        request_window=None, full_to_swa_index_mapping=table.flatten(),
+        get_index_k_page_size=lambda ratio: 64,
+    )
+    layout = SimpleNamespace(
+        page_size=256, req_to_token=table, token_to_kv_pool=pool,
+        cuda_int32_kwargs={"device": device, "dtype": torch.int32}, index_topk=512,
+        present_ratios=(0, 1, 2), low_ratios=(1, 2), graph_kv_bucket_len=2048,
+    )
+    lens = torch.tensor([2010], dtype=torch.int32, device=device)
+    row = torch.zeros_like(lens)
+
+    def metadata():
+        return GaudiCompressedAttnBackend.make_core_attn_metadata(
+            layout, table, row, lens, table.shape[1], lens - 1
+        )
+
+    with envs.SGLANG_FP8_PAGED_MQA_LOGITS_TORCH.override(True):
+        assert metadata().page_table.shape == (1, 32)
+        with torch.gaudi.graph(module) as graph:
+            core = metadata()
+            idx = GaudiCompressedAttnBackend.init_forward_metadata_indexer(
+                layout, core, compress_ratio=1
+            )
+        assert idx.max_compressed_seq_len == 2048
+        for n in (2010, 1200, 2048):
+            lens.copy_(torch.tensor([n], dtype=torch.int32, device=device))
+            graph.replay()
+            assert torch.equal(core.page_table.cpu()[0], torch.arange(8))
+            assert torch.equal(core.swa_page_indices.cpu()[0, :128], torch.arange(n-1, n-129, -1))
+        graph.close()

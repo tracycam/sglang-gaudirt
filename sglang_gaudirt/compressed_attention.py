@@ -371,12 +371,15 @@ class GaudiCompressedAttnBackend(DeepseekV4AttnBackend):
         self.trtllm_attn = False
         env_bucket = os.environ.get("SGLANG_GAUDI_GRAPH_KV_BUCKET_LEN")
         raw_bucket = int(env_bucket) if env_bucket is not None else 2048
+        if raw_bucket <= 0:
+            raise ValueError("SGLANG_GAUDI_GRAPH_KV_BUCKET_LEN must be positive")
         max_cap = int(self.req_to_token.shape[1])
         self.graph_kv_bucket_len = min(
             ((raw_bucket + self.page_size - 1) // self.page_size) * self.page_size,
             max_cap,
         )
-        self.MAX_SEQ_LEN_FOR_CAPTURE = self.graph_kv_bucket_len
+        self.max_context_len = int(model_runner.model_config.context_len)
+        self.needs_cpu_seq_lens = self.graph_kv_bucket_len < self.max_context_len
         cfg = model_runner.model_config.hf_text_config
         self.full_topk_indexer = _GaudiFullTopKIndexer(
             token_to_kv_pool=self.token_to_kv_pool,
@@ -390,53 +393,6 @@ class GaudiCompressedAttnBackend(DeepseekV4AttnBackend):
         )
         self.prefill_candidates = cand
         self.decode_candidates = cand
-
-    def _build_forward_metadata(
-        self,
-        forward_batch: ForwardBatch,
-        *,
-        max_seq_len_override: Optional[int] = None,
-        use_prefill_cuda_graph: bool = False,
-    ):
-        if (
-            max_seq_len_override is None
-            and forward_batch.max_seq_len_override is None
-            and forward_batch.seq_lens_cpu is None
-            and not torch.gaudi.is_capturing()
-            and forward_batch.seq_lens is not None
-            and forward_batch.seq_lens.numel() > 0
-        ):
-            max_seq_len_override = max(1, int(forward_batch.seq_lens.max().item()))
-        return super()._build_forward_metadata(
-            forward_batch,
-            max_seq_len_override=max_seq_len_override,
-            use_prefill_cuda_graph=use_prefill_cuda_graph,
-        )
-
-    def init_forward_metadata_decode(
-        self,
-        max_seq_len: int,
-        req_pool_indices: torch.Tensor,
-        seq_lens: torch.Tensor,
-        out_cache_loc: torch.Tensor,
-    ):
-        raw = super().init_forward_metadata_decode(
-            max_seq_len=max_seq_len,
-            req_pool_indices=req_pool_indices,
-            seq_lens=seq_lens,
-            out_cache_loc=out_cache_loc,
-        )
-        raw._gaudi_max_seq_len = max(1, int(max_seq_len))
-        return raw
-
-    def make_forward_metadata_from_raw_decode(self, raw_metadata):
-        prev_max = self.MAX_SEQ_LEN_FOR_CAPTURE
-        target_max = int(getattr(raw_metadata, "_gaudi_max_seq_len", prev_max))
-        self.MAX_SEQ_LEN_FOR_CAPTURE = target_max
-        try:
-            return super().make_forward_metadata_from_raw_decode(raw_metadata)
-        finally:
-            self.MAX_SEQ_LEN_FOR_CAPTURE = prev_max
 
     def init_forward_metadata_indexer(
         self,
@@ -514,6 +470,10 @@ class GaudiCompressedAttnBackend(DeepseekV4AttnBackend):
         dspark_swa_buffers: Optional[Tuple[torch.Tensor, torch.Tensor]] = None,
         request_window_live_rows: Optional[int] = None,
     ) -> DSV4AttnMetadata:
+        # The upstream raw-decode builder passes the entire pool width.
+        # Restrict only captured decode tables, never live eager requests.
+        if not is_prefill and torch.gaudi.is_capturing():
+            max_seq_len = min(max_seq_len, self.graph_kv_bucket_len)
         prep = BuildPageTablePositions.torch(
             req_to_token=req_to_token,
             req_pool_indices_repeated=req_pool_indices_repeated,
