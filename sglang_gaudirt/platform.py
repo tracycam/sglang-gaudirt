@@ -158,6 +158,25 @@ class GaudiSRTPlatform(SRTPlatform):
             return GaudiFp8Config
         return None
 
+    def supports_speculative_algorithm(self, algorithm: str) -> bool:
+        return algorithm == "NGRAM"
+
+    def get_speculative_tree_reconstruction_fn(self):
+        from sglang_gaudirt.speculative import gaudi_reconstruct_indices_from_tree_mask
+
+        return gaudi_reconstruct_indices_from_tree_mask
+
+    def get_speculative_cache_locs_fn(self):
+        from sglang_gaudirt.speculative import gaudi_assign_extend_cache_locs
+
+        return gaudi_assign_extend_cache_locs
+
+    def get_speculative_graph_runner_cls(self, algorithm: str, phase: str):
+        from sglang_gaudirt.graph_runner import _make_gaudi_draft_graph_runners
+
+        decode, extend = _make_gaudi_draft_graph_runners()
+        return {"draft_decode": decode, "draft_extend": extend}[phase]
+
     def get_graph_runner_cls(self) -> type:
         from sglang_gaudirt.graph_runner import GaudiGraphRunner
 

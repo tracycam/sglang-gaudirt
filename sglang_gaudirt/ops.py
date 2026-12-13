@@ -742,6 +742,9 @@ def register_gaudi_ops() -> None:
     if _OPS_REGISTERED:
         return
 
+    from sglang.kernels.fused_op import BaseFusedOp
+    from sglang.kernels.ops.attention.fla.layernorm_gated import RMSNorm as GatedRMSNorm
+    from sglang_gaudirt.plugins import _fla_rmsnorm_gated_forward
     from sglang.srt.layers.activation import GeluAndMul, SiluAndMul
     from sglang.srt.layers.layernorm import GemmaRMSNorm, RMSNorm
     from sglang.srt.layers.moe.topk import TopK
@@ -749,6 +752,7 @@ def register_gaudi_ops() -> None:
     from sglang.srt.layers.rotary_embedding.base import RotaryEmbedding
     from sglang.srt.layers.rotary_embedding.mrope import MRotaryEmbedding
 
+    BaseFusedOp.register_oot_forward(GatedRMSNorm, _fla_rmsnorm_gated_forward, "gaudi")
     MultiPlatformOp.register_oot_forward(RMSNorm, _rms_norm_gaudi, "gaudi")
     MultiPlatformOp.register_oot_forward(GemmaRMSNorm, _gemma_rms_norm_gaudi, "gaudi")
     MultiPlatformOp.register_oot_forward(SiluAndMul, _silu_and_mul_gaudi, "gaudi")

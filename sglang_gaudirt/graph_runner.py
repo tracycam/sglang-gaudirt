@@ -3,6 +3,8 @@
 
 from __future__ import annotations
 
+from functools import cache
+
 import logging
 from contextlib import contextmanager
 from typing import TYPE_CHECKING, Any, Callable, Dict, Optional
@@ -146,6 +148,7 @@ class GaudiGraphRunner(DecodeCudaGraphRunner):
         return out
 
 
+@cache
 def _make_gaudi_draft_graph_runners():
     from sglang.srt.speculative.eagle_draft_cuda_graph_runner import (
         EAGLEDraftCudaGraphRunner,

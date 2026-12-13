@@ -32,22 +32,6 @@ def _is_2d_row_strided(t: torch.Tensor) -> bool:
     return False
 
 
-def _hook_init_model_parallel_group(original_fn, *args, **kwargs):
-    """Disable CUDA PyNccl/CustomAllReduce on `backend='gaudi'` groups so all
-    collectives route cleanly through native RDMA `ProcessGroupGaudi`."""
-    backend = (
-        kwargs.get("backend")
-        if "backend" in kwargs
-        else (args[2] if len(args) > 2 else None)
-    )
-    if backend == "gaudi":
-        if len(args) <= 3 and kwargs.get("use_pynccl") is None:
-            kwargs["use_pynccl"] = False
-        if len(args) <= 4 and kwargs.get("use_custom_allreduce") is None:
-            kwargs["use_custom_allreduce"] = False
-    return original_fn(*args, **kwargs)
-
-
 def _hook_get_last_loc(
     original_fn,
     req_to_token: torch.Tensor,
@@ -102,9 +86,11 @@ def _hook_fused_sigmoid_mul(
     attn_output: torch.Tensor,
     gate: torch.Tensor,
     inplace: bool = False,
-) -> torch.Tensor:
+    quant: bool = False,
+    round_sigmoid: bool = False,
+):
     if attn_output.device.type != "gaudi":
-        return original_fn(attn_output, gate, inplace=inplace)
+        return original_fn(attn_output, gate, inplace=inplace, quant=quant, round_sigmoid=round_sigmoid)
 
     x_in = attn_output if _is_2d_row_strided(attn_output) else attn_output.contiguous()
     if gate.shape == x_in.shape and _is_2d_row_strided(gate):
@@ -116,10 +102,17 @@ def _hook_fused_sigmoid_mul(
         out = x_in
     else:
         out = torch.empty(x_in.shape, dtype=x_in.dtype, device=x_in.device)
-    torch.ops.gaudi.gated_mul_add_out(x_in, gate_in, out, None, True, False)
-    if inplace and out.data_ptr() != attn_output.data_ptr():
-        attn_output.copy_(out)
-        return attn_output
+    if round_sigmoid:
+        torch.mul(x_in, torch.sigmoid(gate_in), out=out)
+    else:
+        torch.ops.gaudi.gated_mul_add_out(x_in, gate_in, out, None, True, False)
+    if inplace and out is not attn_output:
+        out = attn_output.copy_(out)
+    if quant:
+        from torch_gaudirt.ops import fp8_row_quant
+
+        q, scales = fp8_row_quant(out)
+        return q, scales.view(-1, 1)
     return out
 
 
@@ -210,17 +203,12 @@ def _gaudi_rms_norm_gated(
     return out.view(orig_shape)
 
 
-def _hook_fla_rmsnorm_gated_forward(original_fn, self, x: torch.Tensor, z=None):
-    if x.device.type == "gaudi" and self.group_size is None and self.bias is None:
-        return _gaudi_rms_norm_gated(
-            x,
-            z,
-            self.weight,
-            float(self.eps),
-            str(getattr(self, "activation", "swish")),
-            bool(getattr(self, "norm_before_gate", True)),
-        )
-    return original_fn(self, x, z=z)
+def _fla_rmsnorm_gated_forward(self, x: torch.Tensor, z=None):
+    if self.group_size is not None or self.bias is not None:
+        raise NotImplementedError("Gaudi gated RMSNorm requires ungrouped inputs without bias")
+    return _gaudi_rms_norm_gated(
+        x, z, self.weight, float(self.eps), str(self.activation), bool(self.norm_before_gate)
+    )
 
 
 def _hook_fla_fused_rmsnorm_gated_forward(
@@ -264,11 +252,6 @@ def register_gaudi_hooks() -> None:
         return
 
     HookRegistry.register(
-        "sglang.srt.distributed.parallel_state.init_model_parallel_group",
-        _hook_init_model_parallel_group,
-        HookType.AROUND,
-    )
-    HookRegistry.register(
         "sglang.srt.mem_cache.allocation.get_last_loc",
         _hook_get_last_loc,
         HookType.AROUND,
@@ -291,11 +274,6 @@ def register_gaudi_hooks() -> None:
     HookRegistry.register(
         "sglang.kernels.ops.attention.triton_gdn_fused_proj.fused_qkvzba_split_reshape_cat",
         _hook_fused_qkvzba_split_interleaved,
-        HookType.AROUND,
-    )
-    HookRegistry.register(
-        "sglang.kernels.ops.attention.fla.layernorm_gated.RMSNorm.forward",
-        _hook_fla_rmsnorm_gated_forward,
         HookType.AROUND,
     )
     HookRegistry.register(
