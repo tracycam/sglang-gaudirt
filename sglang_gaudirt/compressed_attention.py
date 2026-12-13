@@ -107,8 +107,12 @@ class GaudiSingleBF16KVPool(DeepSeekV4SingleKVPool):
 class GaudiIndexerBF16Pool(DeepSeekV4IndexerPool):
     """Native flat BF16 Index-K pool `[num_pages * page_size, index_head_dim]` for Gaudi2."""
 
+    @property
+    def index_key_bytes_per_token(self) -> int:
+        return self.index_head_dim * torch.bfloat16.itemsize
+
     def get_bytes_per_token(self) -> int:
-        return self.index_head_dim * 2
+        return self.index_key_bytes_per_token
 
     def _create_buffer(self) -> None:
         num_pages = _num_dsv4_physical_kv_pages(
@@ -134,9 +138,8 @@ class GaudiIndexerBF16Pool(DeepSeekV4IndexerPool):
     def set_index_fp4(
         self, layer_id: int, loc: torch.Tensor, cache_k: torch.Tensor
     ) -> None:
-        # `cache_k` is already FP4-fake-quantized BF16 from DeepseekV41Indexer.index_keys.
-        buf = self.index_k_with_scale_buffer[layer_id - self.start_layer]
-        _gaudi_row_scatter(cache_k, loc, buf)
+        # The indexer has already rounded to FP4 and returned BF16 rows.
+        self.set_index_fused(layer_id, loc, cache_k)
 
     def get_index_k_dequant(
         self, layer_id: int, slots: Optional[torch.Tensor] = None

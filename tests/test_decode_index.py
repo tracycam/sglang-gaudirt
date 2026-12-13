@@ -23,7 +23,7 @@ def test_construct_indexers():
 def test_candidate_replay(ratio):
     import torch_gaudirt  # noqa: F401
     from sglang_gaudirt.compressed_attention import (
-        DecodeInputs, _GaudiCandidateIndexer, _GaudiFullTopKIndexer, _gaudi_row_gather,
+        DecodeInputs, GaudiIndexerBF16Pool, _GaudiCandidateIndexer, _GaudiFullTopKIndexer,
     )
 
     module = int(os.environ["FLASHINFER_GAUDI_MODULE_ID"])
@@ -35,7 +35,12 @@ def test_candidate_replay(ratio):
     pages = torch.stack([torch.randperm(length // 256, generator=rng) for _ in range(2)])
     table = (pages[:, :, None] * 256 + torch.arange(256)).reshape(2, -1).int()
     key = torch.randint(1, 120, (length, 128), generator=rng).bfloat16()
-    resident = key.to(device)
+    resident = GaudiIndexerBF16Pool(
+        length, 256, torch.bfloat16, 128, 1, device, False, use_fp4_indexer=False
+    )
+    assert resident.index_key_bytes_per_token == resident.get_bytes_per_token() == 256
+    resident.set_index_fused(0, torch.arange(length, device=device, dtype=torch.int), key.to(device))
+    assert torch.equal(resident.get_index_k_dequant(0).cpu(), key)
     query = torch.zeros((2, 32, 128), dtype=torch.bfloat16)
     query[:, 0, 0] = 1
     q = query.to(device)
@@ -45,7 +50,7 @@ def test_candidate_replay(ratio):
         queries=lambda *args, **kwargs: q, head_weights=lambda _: weights,
     )
     pool = SimpleNamespace(
-        get_low_ratio_index_k_dequant=lambda layer, slots: _gaudi_row_gather(resident, slots)
+        get_low_ratio_index_k_dequant=lambda layer, slots: resident.get_index_k_dequant(0, slots)
     )
     args = dict(token_to_kv_pool=pool, req_to_token=table.to(device))
     full = _GaudiFullTopKIndexer(**args)
