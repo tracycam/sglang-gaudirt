@@ -12,8 +12,8 @@ import torch
 from sglang.srt.model_executor.runner.decode_cuda_graph_runner import (
     DecodeCudaGraphRunner,
 )
-from sglang.srt.model_executor.runner_backend.base_cuda_graph_backend import (
-    BaseCudaGraphBackend,
+from sglang.srt.model_executor.runner_backend.base_graph_backend import (
+    BaseGraphBackend,
 )
 
 if TYPE_CHECKING:
@@ -26,7 +26,7 @@ if TYPE_CHECKING:
 logger = logging.getLogger(__name__)
 
 
-class GaudiFullGraphBackend(BaseCudaGraphBackend):
+class GaudiFullGraphBackend(BaseGraphBackend):
     """Captures the ENTIRE decode forward (including TP collectives) into ONE `torch.gaudi.graph` per shape."""
 
     def __init__(
