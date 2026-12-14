@@ -39,7 +39,10 @@ from sglang.srt.mem_cache.deepseek_v4_memory_pool import (
     _num_dsv4_physical_kv_pages,
 )
 from sglang.srt.model_executor.forward_batch_info import ForwardBatch
-from sglang.srt.model_executor.runner_utils.capture_mode import get_is_capture_mode
+from sglang.srt.model_executor.runner_utils.capture_mode import (
+    get_capture_attention_variant,
+    get_is_capture_mode,
+)
 
 
 
@@ -273,19 +276,36 @@ def _index_rows(inputs: DecodeInputs, req_to_token: torch.Tensor, lens: torch.Te
     return _IndexRows(slots.masked_fill(~valid, 0), valid, ratio)
 
 
-def _score_and_select(inputs: DecodeInputs, pool: DeepSeekV4TokenToKVPool, rows: _IndexRows):
+def _score_and_select(
+    inputs: DecodeInputs,
+    pool: DeepSeekV4TokenToKVPool,
+    rows: _IndexRows,
+    *,
+    return_scores: bool = True,
+):
     """Score only the supplied columns. Write slots in logical, never physical, order."""
     inputs.reset_outputs()
     batch, width = rows.slots.shape
     if batch == 0 or width == 0:
         return None
     indexer = inputs.indexer
+    if not return_scores and width <= indexer.index_topk:
+        if rows.columns is None:
+            selected = rows.slots.masked_fill(~rows.valid, -1)
+        else:
+            order = rows.columns.sort(dim=-1).indices
+            selected = rows.slots.gather(1, order).masked_fill(
+                ~rows.valid.gather(1, order), -1
+            )
+        inputs.out_page_indices[:batch, :width] = selected
+        return None
     q = indexer.queries(inputs.q_lora, inputs.freqs_cis, positions=inputs.positions)
     weights = indexer.head_weights(inputs.x)
     key = pool.get_low_ratio_index_k_dequant(inputs.layer_id, rows.slots.reshape(-1))
     key = key.view(batch, width, indexer.index_head_dim)
     logits = torch.bmm(q, key.transpose(1, 2))
-    scores = torch.bmm(weights.unsqueeze(1), logits.relu()).squeeze(1).float()
+    scores = torch.empty((batch, width), dtype=torch.float32, device=logits.device)
+    torch.ops.gaudi.weighted_relu_reduce_out(logits, weights.contiguous(), scores)
     scores = scores.masked_fill(~rows.valid, -torch.inf)
 
     k = min(indexer.index_topk, width)
@@ -316,7 +336,7 @@ class _GaudiFullTopKIndexer(FullTopKIndexer):
         with torch.gaudi.profiler.scope("dsv4.indexer_decode_full", category="mme"):
             lens = (inputs.positions.int() + 1) // inputs.compress_ratio
             rows = _index_rows(inputs, self.req_to_token, lens)
-            _score_and_select(inputs, self.token_to_kv_pool, rows)
+            _score_and_select(inputs, self.token_to_kv_pool, rows, return_scores=False)
 
 
 class _GaudiCandidateIndexer(DenseBlocksBackend):
@@ -334,7 +354,20 @@ class _GaudiCandidateIndexer(DenseBlocksBackend):
         with torch.gaudi.profiler.scope("dsv4.indexer_decode_publish", category="mme"):
             lens = (inputs.positions.int() + 1) // inputs.compress_ratio
             rows = _index_rows(inputs, self.req_to_token, lens)
-            scores = _score_and_select(inputs, self.token_to_kv_pool, rows)
+            width = rows.slots.shape[1]
+            span = self.topk_blocks * self.block_size
+            if (
+                rows.slots.shape[0] > 0
+                and 0 < width <= inputs.indexer.index_topk
+                and (span <= 0 or width <= span)
+            ):
+                _score_and_select(
+                    inputs, self.token_to_kv_pool, rows, return_scores=False
+                )
+                return rows
+            scores = _score_and_select(
+                inputs, self.token_to_kv_pool, rows, return_scores=True
+            )
             if scores is None:
                 return None
             blocks = select_candidate_block_ids(
@@ -342,7 +375,6 @@ class _GaudiCandidateIndexer(DenseBlocksBackend):
             )
             offsets = torch.arange(self.block_size, dtype=torch.int32, device=blocks.device)
             cols = (blocks[:, :, None] * self.block_size + offsets).flatten(1)
-            width = rows.slots.shape[1]
             valid = (cols >= 0) & (cols < lens[:, None]) & (cols < width)
             slots = rows.slots.gather(1, cols.masked_fill(~valid, 0).long())
             return _IndexRows(slots, valid, rows.ratio, cols.masked_fill(~valid, width))
@@ -354,7 +386,70 @@ class _GaudiCandidateIndexer(DenseBlocksBackend):
                 return
             if published is None or published.ratio != inputs.compress_ratio:
                 raise ValueError("Candidate decode needs a publication at the same compression ratio")
-            _score_and_select(inputs, self.token_to_kv_pool, published)
+            _score_and_select(inputs, self.token_to_kv_pool, published, return_scores=False)
+
+
+_DEFAULT_GRAPH_KV_BUCKETS: tuple[int, ...] = (512, 2048, 8192)
+
+
+def _parse_kv_buckets(page_size: int, max_cap: int) -> tuple[int, ...]:
+    env_buckets = os.environ.get("SGLANG_GAUDI_GRAPH_KV_BUCKETS")
+    if env_buckets is not None and env_buckets.strip():
+        raw = [int(part.strip()) for part in env_buckets.split(",") if part.strip()]
+        if not raw or any(v <= 0 for v in raw):
+            raise ValueError("SGLANG_GAUDI_GRAPH_KV_BUCKETS must contain positive integers")
+    else:
+        env_single = os.environ.get("SGLANG_GAUDI_GRAPH_KV_BUCKET_LEN")
+        if env_single is not None:
+            single = int(env_single)
+            if single <= 0:
+                raise ValueError("SGLANG_GAUDI_GRAPH_KV_BUCKET_LEN must be positive")
+            raw = [single]
+        else:
+            raw = list(_DEFAULT_GRAPH_KV_BUCKETS)
+    aligned = sorted(
+        {
+            min(((v + page_size - 1) // page_size) * page_size, max_cap)
+            for v in raw
+        }
+    )
+    return tuple(aligned)
+
+
+@dataclass(frozen=True)
+class _GaudiKvBucketVariants:
+    """Length-decoupled decode/verify KV bucket graphs (ascending `graph_limits`)."""
+
+    graph_limits: tuple[tuple[str, int], ...]
+    capture_labels: tuple[str, ...]
+    verify_extra_tokens: int = 0
+
+    def select(self, forward_batch: ForwardBatch) -> str:
+        # Read host lengths only; never drain the device queue for variant dispatch.
+        lengths = getattr(forward_batch, "seq_lens_cpu", None)
+        max_seq_len: Optional[int] = None
+        if lengths is not None and lengths.device.type == "cpu" and lengths.numel() > 0:
+            max_seq_len = int(lengths.max())
+        elif self.verify_extra_tokens:
+            max_seq_len = getattr(
+                getattr(forward_batch, "spec_info", None),
+                "candidate_max_seq_len_upper_bound",
+                None,
+            )
+        if max_seq_len is not None:
+            max_seq_len += self.verify_extra_tokens
+            for label, limit in self.graph_limits:
+                if max_seq_len <= limit:
+                    return label
+        return self.graph_limits[-1][0]
+
+
+def _active_capture_kv_bucket_len(backend) -> int:
+    label = get_capture_attention_variant()
+    by_label = getattr(backend, "_kv_bucket_by_label", None)
+    if label is not None and by_label is not None and label in by_label:
+        return by_label[label]
+    return int(backend.graph_kv_bucket_len)
 
 
 class GaudiCompressedAttnBackend(DeepseekV4AttnBackend):
@@ -376,17 +471,16 @@ class GaudiCompressedAttnBackend(DeepseekV4AttnBackend):
             speculative_num_steps=speculative_num_steps,
         )
         self.trtllm_attn = False
-        env_bucket = os.environ.get("SGLANG_GAUDI_GRAPH_KV_BUCKET_LEN")
-        raw_bucket = int(env_bucket) if env_bucket is not None else 2048
-        if raw_bucket <= 0:
-            raise ValueError("SGLANG_GAUDI_GRAPH_KV_BUCKET_LEN must be positive")
         max_cap = int(self.req_to_token.shape[1])
-        self.graph_kv_bucket_len = min(
-            ((raw_bucket + self.page_size - 1) // self.page_size) * self.page_size,
-            max_cap,
-        )
+        self.graph_kv_buckets = _parse_kv_buckets(self.page_size, max_cap)
+        self._kv_bucket_by_label = {f"kv_{b}": b for b in self.graph_kv_buckets}
+        self.graph_kv_bucket_len = self.graph_kv_buckets[-1]
+        self._eager_max_seq_len: Optional[int] = None
         self.max_context_len = int(model_runner.model_config.context_len)
-        self.needs_cpu_seq_lens = self.graph_kv_bucket_len < self.max_context_len
+        self.needs_cpu_seq_lens = (
+            len(self.graph_kv_buckets) > 1
+            or self.graph_kv_bucket_len < self.max_context_len
+        )
         cfg = model_runner.model_config.hf_text_config
         self.full_topk_indexer = _GaudiFullTopKIndexer(
             token_to_kv_pool=self.token_to_kv_pool,
@@ -447,6 +541,52 @@ class GaudiCompressedAttnBackend(DeepseekV4AttnBackend):
             rows_per_request=rows_per_request,
         )
 
+    def get_decode_graph_variants(
+        self, forward_mode, req_width: int = 1
+    ) -> Optional[_GaudiKvBucketVariants]:
+        from sglang.srt.model_executor.forward_mode import ForwardMode
+
+        if len(self.graph_kv_buckets) <= 1 or self.is_dspark_draft:
+            return None
+        if forward_mode == ForwardMode.DECODE:
+            verify_extra = 0
+        elif forward_mode == ForwardMode.TARGET_VERIFY:
+            verify_extra = max(int(req_width), 0)
+        else:
+            return None
+        graph_limits = tuple((f"kv_{b}", b) for b in self.graph_kv_buckets)
+        # Capture largest bucket first so PyTorch's caching allocator warms
+        # peak workspace blocks once and reuses them for smaller buckets.
+        capture_labels = tuple(label for label, _ in reversed(graph_limits))
+        return _GaudiKvBucketVariants(
+            graph_limits=graph_limits,
+            capture_labels=capture_labels,
+            verify_extra_tokens=verify_extra,
+        )
+
+    def init_forward_metadata(self, forward_batch: ForwardBatch) -> None:
+        eager_bound: Optional[int] = None
+        if not forward_batch.forward_mode.is_extend():
+            lengths = getattr(forward_batch, "seq_lens_cpu", None)
+            if lengths is not None and lengths.numel() > 0:
+                raw_max = int(lengths.max().item())
+                if (
+                    forward_batch.forward_mode.is_target_verify()
+                    and forward_batch.spec_info is not None
+                ):
+                    raw_max += int(
+                        getattr(forward_batch.spec_info, "draft_token_num", 0) or 0
+                    )
+                aligned = (
+                    (max(raw_max, 1) + self.page_size - 1) // self.page_size
+                ) * self.page_size
+                eager_bound = min(aligned, int(self.req_to_token.shape[1]))
+        self._eager_max_seq_len = eager_bound
+        try:
+            super().init_forward_metadata(forward_batch)
+        finally:
+            self._eager_max_seq_len = None
+
     def on_after_cuda_graph_warmup(self):
         # Gaudi2 executes attention natively via `sparse_kv_attention_sram_out` without
         # FlashMLA metadata; only restore raw metadata so capture re-runs raw->full upgrade.
@@ -478,9 +618,14 @@ class GaudiCompressedAttnBackend(DeepseekV4AttnBackend):
         request_window_live_rows: Optional[int] = None,
     ) -> DSV4AttnMetadata:
         # The model capture scope includes both eager warmups and recording.
-        # Ordinary eager requests must keep their full page-table width.
-        if not is_prefill and get_is_capture_mode():
-            max_seq_len = min(max_seq_len, self.graph_kv_bucket_len)
+        # Eager decode/verify clamps to the live batch's page-aligned max length.
+        if not is_prefill:
+            if get_is_capture_mode():
+                max_seq_len = min(max_seq_len, _active_capture_kv_bucket_len(self))
+            else:
+                eager_bound = getattr(self, "_eager_max_seq_len", None)
+                if eager_bound is not None:
+                    max_seq_len = min(max_seq_len, eager_bound)
         prep = BuildPageTablePositions.torch(
             req_to_token=req_to_token,
             req_pool_indices_repeated=req_pool_indices_repeated,
