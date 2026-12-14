@@ -425,6 +425,10 @@ class _GaudiKvBucketVariants:
     verify_extra_tokens: int = 0
 
     def select(self, forward_batch: ForwardBatch) -> str:
+        # Idle DP ranks execute dummy seq_len=1; take the smallest/fastest bucket.
+        mode = getattr(forward_batch, "forward_mode", None)
+        if mode is not None and mode.is_idle():
+            return self.graph_limits[0][0]
         # Read host lengths only; never drain the device queue for variant dispatch.
         lengths = getattr(forward_batch, "seq_lens_cpu", None)
         max_seq_len: Optional[int] = None
@@ -655,6 +659,21 @@ class GaudiCompressedAttnBackend(DeepseekV4AttnBackend):
             swa_page_indices = _pad_last_dim(request_layout.indices)
             swa_topk_lengths = request_layout.lengths
             swa_out_cache_loc = request_layout.write_loc
+        elif dspark_block_size is not None:
+            if dspark_swa_buffers is None:
+                swa_page_indices, swa_topk_lengths = self.get_dspark_swa_page_indices(
+                    seq_lens_casual=seq_lens_casual,
+                    req_pool_indices_repeated=req_pool_indices_repeated,
+                    out_loc=out_loc,
+                    block_size=dspark_block_size,
+                )
+            else:
+                swa_page_indices, swa_topk_lengths = dspark_swa_buffers
+            if getattr(self.token_to_kv_pool, "swa_req_ring_size", None) is not None:
+                swa_out_cache_loc = self._dspark_swa_ring_out_cache_loc(
+                    seq_lens_casual=seq_lens_casual,
+                    req_pool_indices_repeated=req_pool_indices_repeated,
+                )
         else:
             swa_page_indices = BuildCausalSwaPageIndices.torch(
                 req_to_token=self.req_to_token,

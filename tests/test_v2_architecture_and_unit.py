@@ -517,7 +517,7 @@ def test_platform_purified_and_speculative_admission() -> None:
     orig_plat = spec_hook.current_platform
     spec_hook.current_platform = plat
     try:
-        for algo in ("EAGLE", "EAGLE3", "NEXTN", "STANDALONE", "NGRAM"):
+        for algo in ("EAGLE", "EAGLE3", "NEXTN", "STANDALONE", "NGRAM", "DSPARK"):
             spec_hook._check_oot_speculative_algorithm(algo, "gaudi")
         with pytest.raises(ValueError, match="DFLASH"):
             spec_hook._check_oot_speculative_algorithm("DFLASH", "gaudi")
@@ -562,9 +562,10 @@ def test_server_args_resolve_once_speculative_algorithms(tmp_path) -> None:
             ("EAGLE3", "EAGLE3"),
             ("NEXTN", "EAGLE"),
             ("STANDALONE", "STANDALONE"),
+            ("DSPARK", "DSPARK"),
         ):
             kw = dict(model_path=str(tmp_path), device="gaudi", speculative_algorithm=algo)
-            if algo in ("EAGLE", "EAGLE3", "STANDALONE"):
+            if algo in ("EAGLE", "EAGLE3", "STANDALONE", "DSPARK"):
                 kw["speculative_draft_model_path"] = str(tmp_path)
             if algo == "NGRAM":
                 kw["speculative_num_draft_tokens"] = 4

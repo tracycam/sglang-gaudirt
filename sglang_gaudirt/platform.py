@@ -147,6 +147,9 @@ class GaudiSRTPlatform(SRTPlatform):
     def support_cuda_graph(self) -> bool:
         return True
 
+    def is_current_stream_capturing(self) -> bool:
+        return bool(torch.gaudi.is_capturing())
+
     def support_piecewise_cuda_graph(self) -> bool:
         return False
 
@@ -164,6 +167,15 @@ class GaudiSRTPlatform(SRTPlatform):
             "EAGLE3",
             "NEXTN",
             "STANDALONE",
+            "DSPARK",
+        }
+
+    def supports_speculative_draft_attention_backend(
+        self, algorithm: str, backend: str
+    ) -> bool:
+        return str(algorithm).upper() == "DSPARK" and str(backend).lower() in {
+            "dsv4",
+            "gaudi",
         }
 
     def get_speculative_cache_locs_fn(self):

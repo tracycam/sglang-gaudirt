@@ -43,6 +43,7 @@ class GaudiFullGraphBackend(BaseGraphBackend):
         self._outputs: Dict[Any, Any] = {}
         self._capture_inputs: Dict[Any, Any] = {}
         self._device_idx = int(torch.gaudi.current_device())
+        self._graph_pool = torch.gaudi.graph_pool_handle()
         self._tp_group = getattr(cuda_graph_runner.model_runner, "tp_group", None)
         if self._tp_group is None:
             from sglang.srt.runtime_context import get_parallel
@@ -72,7 +73,7 @@ class GaudiFullGraphBackend(BaseGraphBackend):
         torch.gaudi.synchronize(self._device_idx)
         self._tp_group.barrier()
 
-        with torch.gaudi.graph(self._device_idx) as g:
+        with torch.gaudi.graph(self._device_idx, pool=self._graph_pool) as g:
             out = forward_fn()
 
         self._graphs[shape_key] = g
@@ -109,6 +110,8 @@ class GaudiFullGraphBackend(BaseGraphBackend):
 
 def _fits_kv_bucket(backend, batch: "ForwardBatch", extra: int = 0) -> bool:
     """Use scheduler bounds only. Never drain the device queue for admission."""
+    if getattr(batch, "forward_mode", None) is not None and batch.forward_mode.is_idle():
+        return True
     limit = getattr(backend, "graph_kv_bucket_len", None)
     if limit is None:
         return True
