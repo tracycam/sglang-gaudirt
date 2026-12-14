@@ -26,6 +26,7 @@ from sglang_gaudirt.compressed_attention import (
     GaudiCompressedAttnBackend,
     GaudiCompressedKVPool,
 )
+from sglang_gaudirt.ops import register_gaudi_ops
 
 
 def check_storage(args, card):
@@ -167,6 +168,7 @@ if __name__ == "__main__":
     card = int(os.environ["GAUDI_TEST_MODULE_ID"])
     torch.gaudi.set_device(card)
     register_plugins()
+    register_gaudi_ops()
     args = ServerArgs(
         model_path=os.environ["GAUDI_TEST_DSV41_MODEL"],
         device="gaudi",

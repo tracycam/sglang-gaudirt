@@ -163,32 +163,63 @@ def gaudi_reconstruct_indices_from_tree_mask(
     batch_size: int,
     draft_token_num: int,
 ) -> None:
-    """Compute positions and retrieval links from a flattened `[bs, K, K]` bool tree mask."""
+    """Compute positions and retrieval links from a flattened `[bs, K, K]` bool tree mask.
+
+    Derives depth, parent, first child, and next sibling solely from the strict
+    lower-triangular ancestor matrix ``ancestors[i, j] = mask[i, j] & (j < i)``,
+    matching upstream's tree-mask contract including empty/padding rows.
+    """
     bs = int(batch_size)
     k = int(draft_token_num)
     if bs <= 0 or k <= 0:
         return
     dev = positions.device
-    mask_3d = tree_mask.view(bs, k, k)
-    # Depth of node i is (number of ancestors in [0..i]) - 1 = row_sum - 1.
-    depths = mask_3d.to(torch.int64).sum(dim=-1) - 1  # [bs, k]
+    mask_3d = tree_mask.view(bs, k, k).bool()
+    node = torch.arange(k, device=dev, dtype=torch.int32)
+    earlier = node[:, None] > node[None, :]  # [k, k]: entry [i, j] is (j < i)
+    ancestors = mask_3d & earlier.unsqueeze(0)  # [bs, k, k]
+    ancestors_i = ancestors.to(torch.int32)
+
+    depths = ancestors_i.sum(dim=-1).to(torch.int64)
     pos_2d = verified_seq_len[:bs].to(torch.int64).unsqueeze(1) + depths
     positions[: bs * k].copy_(pos_2d.reshape(-1).to(positions.dtype))
 
     idx_2d = torch.arange(bs * k, dtype=retrive_index.dtype, device=dev).view(bs, k)
-    retrive_index[:bs, :k].copy_(idx_2d)
+    has_anc = ancestors.any(dim=-1)
+    parent = torch.where(
+        has_anc,
+        (ancestors_i * node).float().argmax(dim=-1).to(torch.int32),
+        -1,
+    )
 
-    # Parents precede children. The last strict ancestor is the parent.
-    # Find the first child and the next sibling with first-index argmax;
-    # column zero cannot be a child, so it denotes an absent link.
-    node = torch.arange(k, device=dev, dtype=torch.int32)
-    earlier = node[:, None] > node[None, :]
-    parent = (mask_3d.to(torch.int32) * earlier.int() * node).float().argmax(-1)
-    parent = torch.where(node == 0, -1, parent.int())
-    child = (node[:, None] == parent[:, None, :]).float().argmax(-1)
-    sibling = ((parent[:, :, None] == parent[:, None, :]).int() * earlier.T.int()).float().argmax(-1)
-    retrive_next_token[:bs, :k].copy_(torch.where(child == 0, -1, child))
-    retrive_next_sibling[:bs, :k].copy_(torch.where(sibling == 0, -1, sibling))
+    anc_t = ancestors.transpose(1, 2)  # [bs, k, k]: [b, tid, r]
+    has_child = anc_t.any(dim=-1)
+    first_child = anc_t.float().argmax(dim=-1)
+    next_token = torch.where(has_child, first_child, -1)
+
+    same_parent = (
+        (parent[:, :, None] == parent[:, None, :])
+        & earlier.T.unsqueeze(0)
+        & (parent[:, :, None] >= 0)
+    )
+    has_sibling = same_parent.any(dim=-1)
+    first_sibling = same_parent.float().argmax(dim=-1)
+    next_sibling = torch.where(has_sibling, first_sibling, -1)
+
+    if retrive_index.ndim == 1:
+        retrive_index[: bs * k].copy_(idx_2d.reshape(-1))
+        retrive_next_token[: bs * k].copy_(
+            next_token.reshape(-1).to(retrive_next_token.dtype)
+        )
+        retrive_next_sibling[: bs * k].copy_(
+            next_sibling.reshape(-1).to(retrive_next_sibling.dtype)
+        )
+    else:
+        retrive_index[:bs, :k].copy_(idx_2d)
+        retrive_next_token[:bs, :k].copy_(next_token.to(retrive_next_token.dtype))
+        retrive_next_sibling[:bs, :k].copy_(
+            next_sibling.to(retrive_next_sibling.dtype)
+        )
 
 
 def gaudi_build_tree_kernel_efficient(

@@ -53,6 +53,9 @@ def test_release_draft_factories(gaudi):
 
 
 def test_tree_links(gaudi):
+    from sglang.kernels.ops.speculative.reconstruct_tree import (
+        reconstruct_indices_from_tree_mask_func,
+    )
     from sglang_gaudirt.speculative import gaudi_reconstruct_indices_from_tree_mask
 
     mask = torch.tensor([[[1, 0, 0, 0], [1, 1, 0, 0], [1, 0, 1, 0], [1, 1, 0, 1]]],
@@ -61,11 +64,24 @@ def test_tree_links(gaudi):
         torch.empty((1, 4), dtype=torch.int64, device=gaudi) for _ in range(4)
     ]
     start = torch.tensor([31], dtype=torch.int32).to(gaudi)
-    gaudi_reconstruct_indices_from_tree_mask(mask, start, pos.view(-1), ids, child, sibling, 1, 4)
-    assert pos.cpu().tolist() == [[31, 32, 32, 33]]
-    assert ids.cpu().tolist() == [[0, 1, 2, 3]]
-    assert child.cpu().tolist() == [[1, 3, -1, -1]]
-    assert sibling.cpu().tolist() == [[-1, 2, -1, -1]]
+    for fn in (gaudi_reconstruct_indices_from_tree_mask, reconstruct_indices_from_tree_mask_func):
+        fn(mask, start, pos.view(-1), ids, child, sibling, 1, 4)
+        assert pos.cpu().tolist() == [[31, 32, 32, 33]]
+        assert ids.cpu().tolist() == [[0, 1, 2, 3]]
+        assert child.cpu().tolist() == [[1, 3, -1, -1]]
+        assert sibling.cpu().tolist() == [[-1, 2, -1, -1]]
+
+    # Padding node (empty row at idx=1) must not shift positions or attach false links.
+    pad_mask = torch.tensor([[[1, 0, 0], [0, 0, 0], [1, 0, 1]]], dtype=torch.bool).to(gaudi)
+    pos3, ids3, child3, sib3 = [
+        torch.empty((1, 3), dtype=torch.int64, device=gaudi) for _ in range(4)
+    ]
+    for fn in (gaudi_reconstruct_indices_from_tree_mask, reconstruct_indices_from_tree_mask_func):
+        fn(pad_mask, start, pos3.view(-1), ids3, child3, sib3, 1, 3)
+        assert pos3.cpu().tolist() == [[31, 31, 32]]
+        assert ids3.cpu().tolist() == [[0, 1, 2]]
+        assert child3.cpu().tolist() == [[2, -1, -1]]
+        assert sib3.cpu().tolist() == [[-1, -1, -1]]
 
 
 def test_fused_gate_returns_linear_input(gaudi):

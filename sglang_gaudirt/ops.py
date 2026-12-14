@@ -462,101 +462,93 @@ def _unquantized_moe_gaudi(self, layer: torch.nn.Module, dispatch_output):
     return StandardCombineInput(hidden_states=out)
 
 
-class GaudiMhcOps:
-    """Native Gaudi2 multi-stream hyper-connection (mHC) op bundle for `SRTPlatform.get_mhc_ops()`."""
-
-    def mix_stats(self, hc, x: torch.Tensor):
-        cfg = hc.cfg
-        T = int(x.shape[0])
-        M = int(cfg.mult)
-        dev = x.device
-        if T == 0:
-            return (
-                torch.empty((0, M), dtype=torch.float32, device=dev),
-                torch.empty((0, M), dtype=torch.float32, device=dev),
-                torch.empty((0, M, M), dtype=torch.float32, device=dev),
-            )
-        out_pre = torch.empty((T, M), dtype=torch.float32, device=dev)
-        out_post = torch.empty((T, M), dtype=torch.float32, device=dev)
-        out_comb = torch.empty((T, M, M), dtype=torch.float32, device=dev)
-        torch.ops.gaudi.stream_mix_stats_out(
-            x,
-            hc.fn,
-            hc.scale,
-            hc.base,
-            out_pre,
-            out_post,
-            out_comb,
-            int(cfg.sinkhorn_iters),
-            float(cfg.rms_eps),
-            float(cfg.eps),
-        )
-        return out_pre, out_post, out_comb
-
-    def combine(self, x_flat: torch.Tensor, apply_pre: torch.Tensor) -> torch.Tensor:
-        T = int(apply_pre.shape[0])
-        M = int(apply_pre.shape[1])
-        H = int(x_flat.shape[-1]) // M if x_flat.dim() == 2 else int(x_flat.shape[-1])
-        if T == 0:
-            return x_flat.new_empty((0, H))
-        out = x_flat.new_empty((T, H))
-        return torch.ops.gaudi.stream_mix_combine_out(x_flat, apply_pre, out)
-
-    def post(
-        self,
-        y: torch.Tensor,
-        residual: torch.Tensor,
-        post_mix: torch.Tensor,
-        comb: torch.Tensor,
-    ) -> torch.Tensor:
-        if residual.shape[0] == 0:
-            return torch.empty_like(residual)
-        return torch.ops.gaudi.stream_mix_post_out(
-            y, residual, post_mix, comb, torch.empty_like(residual)
-        )
-
-
-_GAUDI_MHC_OPS = GaudiMhcOps()
-
-
-def get_gaudi_mhc_ops() -> GaudiMhcOps:
-    return _GAUDI_MHC_OPS
-
-
-def gaudi_apply_silu_and_mul_clamp(
-    gate_up: torch.Tensor, limit: float
-) -> torch.Tensor:
-    if gate_up.numel() == 0:
-        return gate_up.new_empty((*gate_up.shape[:-1], gate_up.shape[-1] // 2))
-    orig_dtype = gate_up.dtype
-    gu_c = (
-        gate_up
-        if (gate_up.dtype == torch.bfloat16 and gate_up.is_contiguous())
-        else gate_up.to(torch.bfloat16).contiguous()
-    )
-    out = torch.empty(
-        (*gu_c.shape[:-1], gu_c.shape[-1] // 2),
-        dtype=torch.bfloat16,
-        device=gu_c.device,
-    )
-    torch.ops.gaudi.swiglu_out(gu_c, out, float(limit))
-    return out if orig_dtype == torch.bfloat16 else out.to(orig_dtype)
-
-
-def gaudi_apply_dsv4_wo_a(o: torch.Tensor, wo_a: torch.Tensor) -> torch.Tensor:
-    """Grouped BF16 projection `o [T, G, D] @ wo_a [G, R, D]^T -> [T, G, R]` via zero-copy MME 3D BMM."""
-    T, G, _ = o.shape
-    R = int(wo_a.shape[1])
+def _mhc_mix_stats_gaudi(self, hc, x: torch.Tensor):
+    cfg = hc.cfg
+    T = int(x.shape[0])
+    M = int(cfg.mult)
+    dev = x.device
     if T == 0:
-        return o.new_empty((0, G, R))
-    o_c = o if o.is_contiguous() else o.contiguous()
-    w_c = wo_a if wo_a.is_contiguous() else wo_a.contiguous()
-    out = o_c.new_empty((T, G, R))
-    torch.bmm(o_c.transpose(0, 1), w_c.transpose(1, 2), out=out.transpose(0, 1))
-    return out
+        return (
+            torch.empty((0, M), dtype=torch.float32, device=dev),
+            torch.empty((0, M), dtype=torch.float32, device=dev),
+            torch.empty((0, M, M), dtype=torch.float32, device=dev),
+        )
+    out_pre = torch.empty((T, M), dtype=torch.float32, device=dev)
+    out_post = torch.empty((T, M), dtype=torch.float32, device=dev)
+    out_comb = torch.empty((T, M, M), dtype=torch.float32, device=dev)
+    torch.ops.gaudi.stream_mix_stats_out(
+        x,
+        hc.fn,
+        hc.scale,
+        hc.base,
+        out_pre,
+        out_post,
+        out_comb,
+        int(cfg.sinkhorn_iters),
+        float(cfg.rms_eps),
+        float(cfg.eps),
+    )
+    return out_pre, out_post, out_comb
 
 
-def gaudi_apply_engram_gate(
+def _mhc_combine_gaudi(
+    self, x_flat: torch.Tensor, apply_pre: torch.Tensor
+) -> torch.Tensor:
+    T = int(apply_pre.shape[0])
+    M = int(apply_pre.shape[1])
+    H = int(x_flat.shape[-1]) // M if x_flat.dim() == 2 else int(x_flat.shape[-1])
+    if T == 0:
+        return x_flat.new_empty((0, H))
+    out = x_flat.new_empty((T, H))
+    return torch.ops.gaudi.stream_mix_combine_out(x_flat, apply_pre, out)
+
+
+def _mhc_post_gaudi(
+    self,
+    y: torch.Tensor,
+    residual: torch.Tensor,
+    post_mix: torch.Tensor,
+    comb: torch.Tensor,
+) -> torch.Tensor:
+    if residual.shape[0] == 0:
+        return torch.empty_like(residual)
+    return torch.ops.gaudi.stream_mix_post_out(
+        y, residual, post_mix, comb, torch.empty_like(residual)
+    )
+
+
+def _silu_and_mul_clamp_gaudi(
+    self,
+    input: torch.Tensor,
+    output: torch.Tensor,
+    swiglu_limit: float,
+) -> None:
+    if input.numel() == 0:
+        return
+    if (
+        input.dtype == torch.bfloat16
+        and output.dtype == torch.bfloat16
+        and output.is_contiguous()
+    ):
+        x_c = input if input.is_contiguous() else input.contiguous()
+        torch.ops.gaudi.swiglu_out(x_c, output, float(swiglu_limit))
+        return
+    x_c = (
+        input
+        if (input.dtype == torch.bfloat16 and input.is_contiguous())
+        else input.to(torch.bfloat16).contiguous()
+    )
+    tmp = torch.empty(
+        (*x_c.shape[:-1], x_c.shape[-1] // 2),
+        dtype=torch.bfloat16,
+        device=x_c.device,
+    )
+    torch.ops.gaudi.swiglu_out(x_c, tmp, float(swiglu_limit))
+    output.copy_(tmp if output.dtype == torch.bfloat16 else tmp.to(output.dtype))
+
+
+def _engram_gate_gaudi(
+    self,
     x: torch.Tensor,
     kv: torch.Tensor,
     q_weight: torch.Tensor,
@@ -623,31 +615,42 @@ def _u64_to_i64(addr: Optional[int]) -> Optional[int]:
     return v - (1 << 64) if v >= (1 << 63) else v
 
 
-def gaudi_apply_dsv4_rope_tail(
+def _dsv4_rope_tail_gaudi(
+    self,
     x: torch.Tensor,
-    layer,
-    positions: torch.Tensor,
-    *,
+    freqs_cis: torch.Tensor,
+    positions: Optional[torch.Tensor] = None,
     inverse: bool = False,
-    quant_fp8_g32: bool = False,
+    inplace: bool = False,
 ) -> torch.Tensor:
-    """Apply complex tail-slice RoPE (forward or inverse) via `rotary_pos_tail_out`."""
-    del quant_fp8_g32  # Gaudi2 keeps BF16 KV cache natively (zero FP8 KV quant noise).
+    """Apply (inverse) tail-slice RoPE via native `rotary_pos_tail_out`."""
+    if x.numel() == 0:
+        return x if inplace else x.clone()
+    if x.dim() not in (2, 3):
+        return self.forward_native(x, freqs_cis, positions, inverse, inplace)
     orig_dtype = x.dtype
-    x_c = x if (x.dtype == torch.bfloat16 and x.is_contiguous()) else x.to(torch.bfloat16).contiguous()
-    # True in-place when x was already contiguous BF16 (only reads/writes the 64-elem tail!).
-    out = x_c if (x.dtype == torch.bfloat16 and x.is_contiguous()) else torch.empty_like(x_c)
-    freqs_c = layer.freqs_cis.contiguous()
-    pos_c = (
-        positions
-        if (positions.is_contiguous() and positions.dtype in (torch.int32, torch.int64))
-        else positions.to(torch.int32).contiguous()
-    )
+    was_contig_bf16 = x.dtype == torch.bfloat16 and x.is_contiguous()
+    x_c = x if was_contig_bf16 else x.to(torch.bfloat16).contiguous()
+    out = x_c if (inplace and was_contig_bf16) else torch.empty_like(x_c)
+    freqs_c = freqs_cis if freqs_cis.is_contiguous() else freqs_cis.contiguous()
+    if freqs_c.device != x_c.device:
+        freqs_c = freqs_c.to(x_c.device)
+    if positions is None:
+        pos_c = torch.arange(x_c.shape[0], dtype=torch.int32, device=x_c.device)
+    elif positions.is_contiguous() and positions.dtype in (torch.int32, torch.int64):
+        pos_c = positions
+    else:
+        pos_c = positions.to(torch.int32).contiguous()
     torch.ops.gaudi.rotary_pos_tail_out(x_c, freqs_c, pos_c, out, bool(inverse))
-    return out if orig_dtype == torch.bfloat16 else out.to(orig_dtype)
+    res = out if orig_dtype == torch.bfloat16 else out.to(orig_dtype)
+    if inplace and not was_contig_bf16:
+        x.copy_(res)
+        return x
+    return res
 
 
-def gaudi_apply_engram_gather(
+def _engram_gather_gaudi(
+    self,
     weight: Optional[torch.Tensor],
     scale: Optional[torch.Tensor],
     indices: torch.Tensor,
@@ -658,8 +661,13 @@ def gaudi_apply_engram_gather(
     block_size: int = 32,
     weight_dev_addr: Optional[int] = None,
     scale_dev_addr: Optional[int] = None,
+    mxfp4: bool = False,
 ) -> torch.Tensor:
     """Gather OCP E4M3FN + UE8M0 rows (from HBM or Host PMMU) into BF16 `out`."""
+    if mxfp4:
+        raise NotImplementedError(
+            "Gaudi Engram gather supports E4M3FN + UE8M0 tables only"
+        )
     idx_c = (
         indices
         if (indices.is_contiguous() and indices.dtype in (torch.int32, torch.int64))
@@ -682,23 +690,46 @@ def gaudi_apply_engram_gather(
     )
 
 
+def _create_gaudi_dsv4_backend(runner):
+    from sglang_gaudirt.compressed_attention import GaudiCompressedAttnBackend
+
+    return GaudiCompressedAttnBackend(runner)
+
+
 def register_gaudi_ops() -> None:
-    """Register all Gaudi2 `MultiPlatformOp` OOT forwards via SGLang's official API."""
+    """Register all Gaudi2 `MultiPlatformOp`, `BaseFusedOp`, and OOT attention forwards."""
     global _OPS_REGISTERED
     if _OPS_REGISTERED:
         return
 
     from sglang.kernels.fused_op import BaseFusedOp
+    from sglang.kernels.ops.activation.silu_and_mul_clamp import SiluAndMulClamp
+    from sglang.kernels.ops.attention.dsv4.norm_rope import DSV4RopeTail
     from sglang.kernels.ops.attention.fla.layernorm_gated import RMSNorm as GatedRMSNorm
     from sglang_gaudirt.plugins import _fla_rmsnorm_gated_forward
     from sglang.srt.layers.activation import GeluAndMul, SiluAndMul
+    from sglang.srt.layers.attention.attention_registry import (
+        register_oot_attention_backend,
+    )
+    from sglang.srt.layers.engram import EngramGather, EngramGate
     from sglang.srt.layers.layernorm import GemmaRMSNorm, RMSNorm
     from sglang.srt.layers.moe.topk import TopK
     from sglang.srt.layers.quantization.unquant import UnquantizedFusedMoEMethod
     from sglang.srt.layers.rotary_embedding.base import RotaryEmbedding
     from sglang.srt.layers.rotary_embedding.mrope import MRotaryEmbedding
+    from sglang.srt.models.deepseek_v4_mhc import MhcCombine, MhcMixStats, MhcPost
+
+    register_oot_attention_backend("dsv4", _create_gaudi_dsv4_backend, "gaudi")
 
     BaseFusedOp.register_oot_forward(GatedRMSNorm, _fla_rmsnorm_gated_forward, "gaudi")
+    BaseFusedOp.register_oot_forward(SiluAndMulClamp, _silu_and_mul_clamp_gaudi, "gaudi")
+    BaseFusedOp.register_oot_forward(DSV4RopeTail, _dsv4_rope_tail_gaudi, "gaudi")
+    BaseFusedOp.register_oot_forward(MhcMixStats, _mhc_mix_stats_gaudi, "gaudi")
+    BaseFusedOp.register_oot_forward(MhcCombine, _mhc_combine_gaudi, "gaudi")
+    BaseFusedOp.register_oot_forward(MhcPost, _mhc_post_gaudi, "gaudi")
+    BaseFusedOp.register_oot_forward(EngramGather, _engram_gather_gaudi, "gaudi")
+    BaseFusedOp.register_oot_forward(EngramGate, _engram_gate_gaudi, "gaudi")
+
     MultiPlatformOp.register_oot_forward(RMSNorm, _rms_norm_gaudi, "gaudi")
     MultiPlatformOp.register_oot_forward(GemmaRMSNorm, _gemma_rms_norm_gaudi, "gaudi")
     MultiPlatformOp.register_oot_forward(SiluAndMul, _silu_and_mul_gaudi, "gaudi")
@@ -714,4 +745,4 @@ def register_gaudi_ops() -> None:
         UnquantizedFusedMoEMethod, _unquantized_moe_gaudi, "gaudi"
     )
     _OPS_REGISTERED = True
-    logger.debug("Registered Gaudi MultiPlatformOp OOT forwards")
+    logger.debug("Registered Gaudi MultiPlatformOp, BaseFusedOp, and OOT attention forwards")

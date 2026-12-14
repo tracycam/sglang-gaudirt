@@ -4,7 +4,6 @@
 from __future__ import annotations
 
 import logging
-from contextlib import contextmanager
 from typing import TYPE_CHECKING, Any, Optional, Tuple, Union
 
 import torch
@@ -159,12 +158,13 @@ class GaudiSRTPlatform(SRTPlatform):
         return None
 
     def supports_speculative_algorithm(self, algorithm: str) -> bool:
-        return algorithm == "NGRAM"
-
-    def get_speculative_tree_reconstruction_fn(self):
-        from sglang_gaudirt.speculative import gaudi_reconstruct_indices_from_tree_mask
-
-        return gaudi_reconstruct_indices_from_tree_mask
+        return str(algorithm).upper() in {
+            "NGRAM",
+            "EAGLE",
+            "EAGLE3",
+            "NEXTN",
+            "STANDALONE",
+        }
 
     def get_speculative_cache_locs_fn(self):
         from sglang_gaudirt.speculative import gaudi_assign_extend_cache_locs
@@ -203,110 +203,13 @@ class GaudiSRTPlatform(SRTPlatform):
 
         return GaudiPagedTokenToKVPoolAllocator
 
-    def get_mhc_ops(self):
-        from sglang_gaudirt.ops import get_gaudi_mhc_ops
-
-        return get_gaudi_mhc_ops()
-
-    def apply_silu_and_mul_clamp(self, gate_up: torch.Tensor, limit: float):
-        from sglang_gaudirt.ops import gaudi_apply_silu_and_mul_clamp
-
-        return gaudi_apply_silu_and_mul_clamp(gate_up, limit)
-
-    def apply_dsv4_wo_a(self, o: torch.Tensor, wo_a: torch.Tensor):
-        from sglang_gaudirt.ops import gaudi_apply_dsv4_wo_a
-
-        return gaudi_apply_dsv4_wo_a(o, wo_a)
-
-    def get_dsv4_attn_backend_cls(self):
-        from sglang_gaudirt.compressed_attention import GaudiCompressedAttnBackend
-
-        return GaudiCompressedAttnBackend
-
-    def has_dsv4_rope_tail(self) -> bool:
-        return True
-
-    def apply_dsv4_rope_tail(
-        self,
-        x: torch.Tensor,
-        layer,
-        positions: torch.Tensor,
-        *,
-        inverse: bool = False,
-        quant_fp8_g32: bool = False,
-    ) -> torch.Tensor:
-        from sglang_gaudirt.ops import gaudi_apply_dsv4_rope_tail
-
-        return gaudi_apply_dsv4_rope_tail(
-            x,
-            layer,
-            positions,
-            inverse=inverse,
-            quant_fp8_g32=quant_fp8_g32,
-        )
-
-    def apply_engram_gate(
-        self,
-        x: torch.Tensor,
-        kv: torch.Tensor,
-        q_weight: torch.Tensor,
-        k_weight: torch.Tensor,
-        eps: float,
-        clamp_value: float,
-        input_ids: Optional[torch.Tensor] = None,
-        image_token_id: Optional[int] = None,
-    ):
-        from sglang_gaudirt.ops import gaudi_apply_engram_gate
-
-        return gaudi_apply_engram_gate(
-            x, kv, q_weight, k_weight, eps, clamp_value, input_ids, image_token_id
-        )
-
     def register_host_memory(self, tensor_or_ptr, nbytes: int) -> int:
         if isinstance(tensor_or_ptr, torch.Tensor):
-            return int(torch.gaudi.host_register(tensor_or_ptr))
+            return int(torch.gaudi.host_register(tensor_or_ptr, int(nbytes)))
         return int(torch.gaudi.host_register(int(tensor_or_ptr), int(nbytes)))
 
-    def apply_engram_gather(
-        self,
-        weight: Optional[torch.Tensor],
-        scale: Optional[torch.Tensor],
-        indices: torch.Tensor,
-        out: torch.Tensor,
-        num_rows: int,
-        dim: int,
-        row_lo: int = 0,
-        block_size: int = 32,
-        weight_dev_addr: Optional[int] = None,
-        scale_dev_addr: Optional[int] = None,
-    ):
-        from sglang_gaudirt.ops import gaudi_apply_engram_gather
-
-        return gaudi_apply_engram_gather(
-            weight,
-            scale,
-            indices,
-            out,
-            num_rows,
-            dim,
-            row_lo=row_lo,
-            block_size=block_size,
-            weight_dev_addr=weight_dev_addr,
-            scale_dev_addr=scale_dev_addr,
-        )
-
-    @contextmanager
-    def rope_cache_initialization_context(self):
-        # Gaudi2 executes pow/cos/sin/polar natively in FP32 with full accuracy on device.
-        yield
-
-    def prepare_rope_cache(self, cache: torch.Tensor) -> torch.Tensor:
-        out = cache.contiguous() if cache.is_complex() else cache.to(torch.bfloat16).contiguous()
-        if hasattr(torch, "gaudi") and torch.gaudi.is_available():
-            idx = int(torch.gaudi.current_device())
-            if torch.gaudi.is_initialized(idx):
-                out = out.to(device=torch.device("gaudi", idx))
-        return out
+    def host_mapping_is_hugepage(self, dev_addr: int) -> Optional[bool]:
+        return bool(torch.gaudi.host_mapping_is_hugepage(int(dev_addr)))
 
     # ── ServerArgs Defaults & Backend Initialization ──────────────────────────
 

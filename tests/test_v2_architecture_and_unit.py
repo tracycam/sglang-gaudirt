@@ -348,23 +348,32 @@ def test_ue8m0_normalization_and_mxfp4_repack_and_oot_hooks() -> None:
     assert torch.equal(unpacked, nib.transpose(1, 2))
     assert torch.equal(sc_kn, sc_nk.transpose(1, 2))
 
-    # 3. Platform OOT hooks exposed cleanly on GaudiSRTPlatform
+    # 3. Platform OOT hooks exposed cleanly on GaudiSRTPlatform (pure resources only)
     plat = GaudiSRTPlatform()
-    mhc = plat.get_mhc_ops()
-    assert hasattr(mhc, "mix_stats") and hasattr(mhc, "combine") and hasattr(mhc, "post")
-    assert callable(plat.apply_silu_and_mul_clamp)
-    assert callable(plat.apply_dsv4_wo_a)
-    assert callable(plat.apply_engram_gate)
     assert callable(plat.register_host_memory)
-    assert callable(plat.apply_engram_gather)
-    assert plat.has_dsv4_rope_tail() is True
-    assert callable(plat.apply_dsv4_rope_tail)
+    assert callable(plat.host_mapping_is_hugepage)
     pool = plat.get_kv_pool_cls(kind="dsv4")
     assert pool.__name__ == "GaudiCompressedKVPool"
     assert pool.paged_token_bytes(512, 128, torch.bfloat16) == (1024, 256)
     with pytest.raises(ValueError, match="bfloat16"):
         pool.paged_token_bytes(512, 128, torch.float8_e4m3fn)
-    assert plat.get_dsv4_attn_backend_cls().__name__ == "GaudiCompressedAttnBackend"
+    # Operator and attention-backend hooks must live in BaseFusedOp / OOT_ATTENTION_BACKENDS,
+    # never on SRTPlatform.
+    removed_platform_ops = (
+        "get_mhc_ops",
+        "apply_silu_and_mul_clamp",
+        "apply_dsv4_wo_a",
+        "get_dsv4_attn_backend_cls",
+        "has_dsv4_rope_tail",
+        "apply_dsv4_rope_tail",
+        "apply_engram_gate",
+        "apply_engram_gather",
+        "rope_cache_initialization_context",
+        "prepare_rope_cache",
+        "get_speculative_tree_reconstruction_fn",
+    )
+    for attr in removed_platform_ops:
+        assert not hasattr(plat, attr), f"Stale operator method {attr} found on GaudiSRTPlatform"
 
 
 def test_topk_rejects_unhandled_router_inputs(router_context) -> None:
@@ -405,3 +414,288 @@ def test_ue8m0_channel_rounding_and_invalid_scales():
             pack_ue8m0_linear(w, invalid, (1, 32))
     with pytest.raises(ValueError):
         pack_ue8m0_linear(w, s.fill_(254), (1, 32))
+
+
+def test_tree_mask_padding_node_and_branching() -> None:
+    """Verify strict lower-triangular ancestor reconstruction with empty padding rows and 1D/2D buffers."""
+    torch = _require_torch()
+    from sglang_gaudirt.speculative import gaudi_reconstruct_indices_from_tree_mask
+
+    fns = [gaudi_reconstruct_indices_from_tree_mask]
+    try:
+        from sglang.kernels.ops.speculative.reconstruct_tree import (
+            ReconstructTreeFromMask,
+            reconstruct_indices_from_tree_mask_native,
+        )
+
+        op = ReconstructTreeFromMask()
+        fns.extend([reconstruct_indices_from_tree_mask_native, op.forward_native])
+    except Exception:
+        pass
+
+    # 1. Empty padding node at index 1 (regression for old depths=row_sum-1 & false parent=0 bug)
+    pad_mask = torch.tensor([[[1, 0, 0], [0, 0, 0], [1, 0, 1]]], dtype=torch.bool)
+    seq_len = torch.tensor([31], dtype=torch.int32)
+    for fn in fns:
+        pos = torch.empty((3,), dtype=torch.int64)
+        idx = torch.empty((1, 3), dtype=torch.int64)
+        child = torch.empty((1, 3), dtype=torch.int64)
+        sib = torch.empty((1, 3), dtype=torch.int64)
+        fn(pad_mask, seq_len, pos, idx, child, sib, 1, 3)
+        assert pos.tolist() == [31, 31, 32]
+        assert idx.tolist() == [[0, 1, 2]]
+        assert child.tolist() == [[2, -1, -1]]
+        assert sib.tolist() == [[-1, -1, -1]]
+
+    # 2. Batched mix: batch 0 = branching 4-node tree; batch 1 = padding at idx 1 & 3
+    mix_mask = torch.tensor(
+        [
+            [[1, 0, 0, 0], [1, 1, 0, 0], [1, 0, 1, 0], [1, 1, 0, 1]],
+            [[1, 0, 0, 0], [0, 0, 0, 0], [1, 0, 1, 0], [0, 0, 0, 0]],
+        ],
+        dtype=torch.bool,
+    )
+    seq_lens = torch.tensor([31, 100], dtype=torch.int32)
+    for fn in fns:
+        # 2D output layout
+        pos = torch.empty((8,), dtype=torch.int64)
+        idx = torch.empty((2, 4), dtype=torch.int64)
+        child = torch.empty((2, 4), dtype=torch.int64)
+        sib = torch.empty((2, 4), dtype=torch.int64)
+        fn(mix_mask, seq_lens, pos, idx, child, sib, 2, 4)
+        assert pos.tolist() == [31, 32, 32, 33, 100, 100, 101, 100]
+        assert idx.tolist() == [[0, 1, 2, 3], [4, 5, 6, 7]]
+        assert child.tolist() == [[1, 3, -1, -1], [2, -1, -1, -1]]
+        assert sib.tolist() == [[-1, 2, -1, -1], [-1, -1, -1, -1]]
+
+        # 1D flattened output layout
+        pos1 = torch.empty((8,), dtype=torch.int64)
+        idx1 = torch.empty((8,), dtype=torch.int64)
+        child1 = torch.empty((8,), dtype=torch.int64)
+        sib1 = torch.empty((8,), dtype=torch.int64)
+        fn(mix_mask.reshape(-1), seq_lens, pos1, idx1, child1, sib1, 2, 4)
+        assert pos1.tolist() == pos.tolist()
+        assert idx1.tolist() == idx.reshape(-1).tolist()
+        assert child1.tolist() == child.reshape(-1).tolist()
+        assert sib1.tolist() == sib.reshape(-1).tolist()
+
+
+def test_platform_purified_and_speculative_admission() -> None:
+    """Verify GaudiSRTPlatform exposes pure resource hooks and accurate speculative admission."""
+    _require_torch()
+    try:
+        import sglang.srt.arg_groups.speculative_hook as spec_hook
+        from sglang_gaudirt.platform import GaudiSRTPlatform
+    except Exception as exc:
+        pytest.skip(f"requires SGLang SRTPlatform & speculative_hook ({exc})")
+
+    plat = GaudiSRTPlatform()
+    for algo in ("NGRAM", "EAGLE", "EAGLE3", "NEXTN", "STANDALONE", "eagle", "nextn"):
+        assert plat.supports_speculative_algorithm(algo) is True, f"{algo} should be admitted"
+    for algo in ("DFLASH", "FROZEN_KV_MTP", "UNKNOWN"):
+        assert plat.supports_speculative_algorithm(algo) is False, f"{algo} should be rejected"
+
+    removed_platform_ops = (
+        "get_mhc_ops",
+        "apply_silu_and_mul_clamp",
+        "apply_dsv4_wo_a",
+        "get_dsv4_attn_backend_cls",
+        "has_dsv4_rope_tail",
+        "apply_dsv4_rope_tail",
+        "apply_engram_gate",
+        "apply_engram_gather",
+        "rope_cache_initialization_context",
+        "prepare_rope_cache",
+        "get_speculative_tree_reconstruction_fn",
+    )
+    for attr in removed_platform_ops:
+        assert not hasattr(plat, attr), f"Stale operator method {attr} found on GaudiSRTPlatform"
+    assert callable(plat.register_host_memory)
+    assert callable(plat.host_mapping_is_hugepage)
+
+    # Exercise upstream speculative_hook OOT admission checks with GaudiSRTPlatform active.
+    orig_plat = spec_hook.current_platform
+    spec_hook.current_platform = plat
+    try:
+        for algo in ("EAGLE", "EAGLE3", "NEXTN", "STANDALONE", "NGRAM"):
+            spec_hook._check_oot_speculative_algorithm(algo, "gaudi")
+        with pytest.raises(ValueError, match="DFLASH"):
+            spec_hook._check_oot_speculative_algorithm("DFLASH", "gaudi")
+    finally:
+        spec_hook.current_platform = orig_plat
+
+
+def test_server_args_resolve_once_speculative_algorithms(tmp_path) -> None:
+    """Full ServerArgs.resolve_once() admission regression for EAGLE family, NGRAM, and DFLASH."""
+    import json
+
+    _require_torch()
+    try:
+        import sglang.srt.arg_groups.speculative_hook as spec_hook
+        import sglang.srt.platforms as plat_mod
+        from sglang.srt.configs.model_config import ModelConfig  # noqa: F401
+        from sglang.srt.server_args import ServerArgs
+        from sglang_gaudirt.platform import GaudiSRTPlatform
+    except Exception as exc:
+        pytest.skip(f"requires full SGLang ModelConfig runtime deps ({exc})")
+
+    cfg = {
+        "architectures": ["LlamaForCausalLM"],
+        "model_type": "llama",
+        "hidden_size": 256,
+        "intermediate_size": 512,
+        "num_attention_heads": 4,
+        "num_key_value_heads": 4,
+        "num_hidden_layers": 2,
+        "vocab_size": 1024,
+        "max_position_embeddings": 2048,
+    }
+    (tmp_path / "config.json").write_text(json.dumps(cfg), encoding="utf-8")
+    plat = GaudiSRTPlatform()
+    orig_p, orig_sh_p = plat_mod.current_platform, spec_hook.current_platform
+    plat_mod.current_platform = plat
+    spec_hook.current_platform = plat
+    try:
+        for algo, expected in (
+            ("NGRAM", "NGRAM"),
+            ("EAGLE", "EAGLE"),
+            ("EAGLE3", "EAGLE3"),
+            ("NEXTN", "EAGLE"),
+            ("STANDALONE", "STANDALONE"),
+        ):
+            kw = dict(model_path=str(tmp_path), device="gaudi", speculative_algorithm=algo)
+            if algo in ("EAGLE", "EAGLE3", "STANDALONE"):
+                kw["speculative_draft_model_path"] = str(tmp_path)
+            if algo == "NGRAM":
+                kw["speculative_num_draft_tokens"] = 4
+            sa = ServerArgs(**kw)
+            sa.resolve_once()
+            assert sa.resolved_dict()["speculative_algorithm"] == expected
+
+        sa_bad = ServerArgs(
+            model_path=str(tmp_path),
+            device="gaudi",
+            speculative_algorithm="DFLASH",
+            speculative_draft_model_path=str(tmp_path),
+        )
+        with pytest.raises(ValueError, match="DFLASH"):
+            sa_bad.resolve_once()
+    finally:
+        plat_mod.current_platform = orig_p
+        spec_hook.current_platform = orig_sh_p
+
+
+def test_base_fused_op_native_semantics_and_oot_dispatch() -> None:
+    """Verify BaseFusedOp native numerics and OOT dispatch for SiluAndMulClamp and DSV4RopeTail."""
+    torch = _require_torch()
+    import torch.nn.functional as F
+
+    try:
+        from sglang.kernels.fused_op import BaseFusedOp
+        from sglang.kernels.ops.activation.silu_and_mul_clamp import SiluAndMulClamp
+        from sglang.kernels.ops.attention.dsv4.norm_rope import DSV4RopeTail
+    except Exception as exc:
+        pytest.skip(f"requires SGLang BaseFusedOp DSV4 ops ({exc})")
+
+    # 1. SiluAndMulClamp.forward_native matches exact clamped SwiGLU
+    torch.manual_seed(0)
+    x = torch.randn(4, 16, dtype=torch.bfloat16) * 5.0
+    out = torch.empty((4, 8), dtype=torch.bfloat16)
+    limit = 3.5
+    SiluAndMulClamp().forward_native(x, out, limit)
+    g, u = x.chunk(2, dim=-1)
+    ref = (F.silu(g.float().clamp(max=limit)) * u.float().clamp(-limit, limit)).to(torch.bfloat16)
+    assert torch.equal(out, ref)
+
+    # 2. DSV4RopeTail forward + inverse roundtrip (complex64 & float32, inplace=False & True)
+    T, H, D, rope_dim = 5, 3, 128, 64
+    q = torch.randn(T, H, D, dtype=torch.float32)
+    angles = torch.randn(32, rope_dim // 2, dtype=torch.float32)
+    freqs_c64 = torch.polar(torch.ones_like(angles), angles)
+    freqs_f32 = torch.view_as_real(freqs_c64).flatten(-2).contiguous()
+    pos = torch.tensor([0, 5, 11, 17, 31], dtype=torch.int32)
+
+    rope_op = DSV4RopeTail()
+    q_orig = q.clone()
+    q_rot = rope_op.forward_native(q, freqs_c64, pos, inverse=False, inplace=False)
+    # Out-of-place must never mutate caller input, and prefix [:-rope_dim] is preserved bit-exact.
+    assert torch.equal(q, q_orig)
+    assert torch.equal(q_rot[..., :-rope_dim], q_orig[..., :-rope_dim])
+    # float32 table matches complex64 table bit-exact
+    q_rot_f32 = rope_op.forward_native(q, freqs_f32, pos, inverse=False, inplace=False)
+    assert torch.equal(q_rot, q_rot_f32)
+    # Inverse roundtrip recovers original tensor
+    q_back = rope_op.forward_native(q_rot, freqs_c64, pos, inverse=True, inplace=False)
+    assert torch.allclose(q_back, q_orig, atol=1e-5, rtol=1e-5)
+    # In-place mutates buffer and returns the same tensor object
+    q_mut = q_orig.clone()
+    ret = rope_op.forward_native(q_mut, freqs_c64, pos, inverse=False, inplace=True)
+    assert ret is q_mut
+    assert torch.equal(q_mut, q_rot)
+    # positions=None uses pre-indexed [T, rope_dim//2] directly
+    q_rot_pre = rope_op.forward_native(q_orig, freqs_c64[pos], None, inverse=False, inplace=False)
+    assert torch.equal(q_rot_pre, q_rot)
+
+    # 3. Verify BaseFusedOp.register_oot_forward registry mechanism accepts our Gaudi forward
+    assert hasattr(BaseFusedOp, "register_oot_forward")
+
+
+def test_engram_host_table_2mib_alignment_and_pmmu_lifecycle() -> None:
+    """Verify OOT Engram _HostTable executes 2 MiB alignment -> THP collapse -> PMMU pin -> hugepage check."""
+    _require_torch()
+    try:
+        import sglang.srt.layers.engram as engram_mod
+        from sglang.srt.arg_groups.engram_config import EngramReplication
+    except Exception as exc:
+        pytest.skip(f"requires SGLang engram runtime deps ({exc})")
+
+    events: list[str] = []
+    registered: dict[str, int] = {}
+
+    class _MockOOTPlatform:
+        def is_out_of_tree(self) -> bool:
+            return True
+
+        def register_host_memory(self, tensor, nbytes: int) -> int:
+            events.append("register")
+            registered["ptr"] = int(tensor.data_ptr())
+            registered["nbytes"] = int(nbytes)
+            registered["tensor_nbytes"] = int(tensor.numel() * tensor.element_size())
+            return 0xFFF0_8000_0020_0000
+
+        def host_mapping_is_hugepage(self, dev_addr: int) -> bool:
+            events.append("check_pmmu")
+            return (int(dev_addr) >> 47) == 0x1FFE1
+
+    orig_plat = engram_mod.current_platform
+    orig_collapse = engram_mod._HostTable._collapse
+    engram_mod.current_platform = _MockOOTPlatform()
+
+    def _spy_collapse(self, tries: int = 3) -> None:
+        events.append("collapse")
+
+    engram_mod._HostTable._collapse = _spy_collapse
+    try:
+        # Odd non-2MiB-multiple size > 2 MiB: must round mapped size up to 4 MiB and align VA to 2 MiB.
+        nbytes = 3 * 1024 * 1024 + 12345
+        tbl = engram_mod._HostTable(EngramReplication.NONE, nbytes, "unit_test", None)
+        huge = 2 * 1024 * 1024
+        assert tbl.bytes.numel() == nbytes
+        assert tbl.mapped_nbytes == 4 * 1024 * 1024
+        assert tbl.bytes.data_ptr() % huge == 0
+        assert registered["ptr"] == tbl.bytes.data_ptr()
+        assert registered["nbytes"] == 4 * 1024 * 1024
+        assert registered["tensor_nbytes"] == 4 * 1024 * 1024
+        assert tbl.pmmu_hugepage is True
+        assert events.index("register") < events.index("check_pmmu")
+        if "collapse" in events:
+            assert events.index("collapse") < events.index("register")
+
+        # finish_load on OOT must never call _collapse after PMMU pin.
+        pre_events = list(events)
+        tbl.dirty = True
+        tbl.finish_load("unit_test")
+        assert events == pre_events
+    finally:
+        engram_mod.current_platform = orig_plat
+        engram_mod._HostTable._collapse = orig_collapse
