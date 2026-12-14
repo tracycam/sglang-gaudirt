@@ -5,13 +5,15 @@ build-backend = "setuptools.build_meta"
 [project]
 name = "sglang-gaudirt"
 version = "2.2.0"
-description = "Out-of-tree GaudiRT v2.0 hardware platform plugin for SGLang 1.0.0 via torch-gaudirt"
+description = "Out-of-tree GaudiRT v2.0 hardware platform plugin for SGLang (>=1.0.0 with OOT boundary extensions) via torch-gaudirt"
 readme = "README.md"
 license = { text = "Apache-2.0" }
 requires-python = ">=3.11"
+# Note: requires SGLang >= 1.0.0 with the OOT boundary extensions from `sglang-oot-v1`
+# (`refactor/v1-oot-boundaries`); stock PyPI `sglang==1.0.0` lacks those extensions.
 dependencies = [
     "numpy",
-    "sglang==1.0.0",
+    "sglang>=1.0.0",
     "torch>=2.5",
     "torch-gaudirt",
 ]
