@@ -28,4 +28,15 @@
 | W3 设备变长行写入 | 每批 0 次主机回读，至多 4 次 TPC 发射，验证空段、跨行、图回放和 128K 行宽实测 | [x] | 0894214 | 128K 行宽 1/16/48 请求隔离中位耗时 17.64/17.63/17.98 µs，删除三次回读 |
 | W5 压缩注意力与缓存计价 | 真实 40 层配置由正式版派生分支选择设备后端，预算与 BF16 数据、索引行的分配相符 | [x] | 29ba130、a123a8a7 | 真实 40 层配置，1024 逻辑槽，压缩主表及索引分配 4554752 B，与预算完全相同。上游通过注册表建立设备后端 |
 | W6 mHC 与主机嵌入 | 使用官方层对象，核对真实权重、越界置零、图回放，设备映射不依赖 CUDA | [x] | 977675a、4512c887、ad910c2b、9071671 | 9 组 mHC 回放稳定，最大差 0.00390625。256 行真实主机分片两种顺序逐位一致，门控最大差 0.001953125。未加载全表 |
-| W7 八卡服务验收 | 全表加载、长上下文、生成质量、多卡稳定性和无插桩端到端吞吐 | [ ] | — | — |
+
+## Phase A/B/C：OOT 边界净化、全模闭环与通用演进
+
+| 步骤编号与内容 | 预期目标与判据 | 完成情况 | Commit ID | 实际效果（实测数据与代价） |
+| :--- | :--- | :---: | :---: | :--- |
+| A1 EAGLE 准入与树重建语义 | 准确声明已实现推测算法并补 `ServerArgs.resolve_once()` 回归；统一由严格下三角祖先矩阵推导 `positions`/`parent`/`child`/`sibling`（含空 padding 节点） | [~] | 61cadd7、1dc5c608、ea1712a3 | `supports_speculative_algorithm()` 已准确声明 `NGRAM/EAGLE/EAGLE3/NEXTN/STANDALONE`；`ReconstructTreeFromMask` 与 `gaudi_reconstruct_indices_from_tree_mask` 统一由严格下三角 `ancestors` 推导，空 padding 节点复现用例 `[31,31,32]`/`[2,-1,-1]`/`[-1,-1,-1]` 主机通过；完整 `ServerArgs.resolve_once()` 与真机测试待在 v1.0.0 完整环境验收 |
+| A2 净化 `SRTPlatform` 与补通 V4.1 边界 | 踢出 `SRTPlatform` 中的模型专有数学算子，统一转走 `BaseFusedOp` + 非 CUDA 纯 PyTorch 兜底；在 `sglang v1.0.0` 补通 `_prewarm_mhc_kernels`、`wo_a`、主干/压缩 RoPE、`silu_and_mul_clamp` 与末层 `hc_head`/`mhc_combine` | [~] | 61cadd7、1dc5c608、da20834f、09be63a0、ea1712a3 | 已从 `SRTPlatform` 与 `GaudiSRTPlatform` 移除全部 11 个算子/后端方法，仅保留纯资源契约；`SiluAndMulClamp`/`DSV4RopeTail`/`Mhc*`/`Engram*`/`ReconstructTreeFromMask` 迁入 `BaseFusedOp` 且 `dsv4` 迁入 `OOT_ATTENTION_BACKENDS`；6 处 V4.1 断点全量补通，主机 6 项核心单测与 `forward_native` 数值对拍通过；待真机 W7 验收 |
+| A3 Engram 2 MiB THP 与 PMMU 生命周期 | 补全 2 MiB 对齐分配 → `MADV_HUGEPAGE` → 清缓存 → 预缺页 → Linux THP 检查 → 注册 Host PMMU → 验证设备映射类型，并独立回归 | [~] | 09be63a0、25aaee2、61cadd7 | `_HostTable` 已补齐 2 MiB 基址与映射长度双对齐、`MADV_HUGEPAGE`、清页缓存、预缺页、Pin 前 `MADV_COLLAPSE`、Host PMMU 注册及 `host_mapping_is_hugepage` 双维度观测日志；主机 4 MiB Linux mmap 实测 2 MiB 对齐且 THP `4096/4096 kB`；49.5 GiB 真机 PMMU 映射待实卡验收 |
+| W7 八卡整模验收 | 全表加载、长上下文、生成质量（单平面 W8A8 精度门禁）、2 MiB 大页占比、多卡稳定性和无插桩端到端吞吐 | [ ] | — | 待真机执行 |
+| B1 多档 KV 图桶 | `ShapeKey` 支持几何分档 `graph_kv_bucket_len`（如 2K/8K/32K/128K），消除长文掉 Eager | [ ] | — | 规划中 |
+| B2 全栈 Fork-Join 重叠与 FP8 KV | 对接 `torch-gaudirt` 多流重叠与 `GaudiRT` FP8 KV Loader | [ ] | — | 规划中 |
+| C1 剩余 19 个 Hook 上游化与全模型覆盖 | 补齐 MLA / EP AllToAll，将 GDN/EAGLE/allocation 剩余 Hook 迁入官方 `BaseFusedOp` / `SRTPlatform` | [ ] | — | 规划中 |
