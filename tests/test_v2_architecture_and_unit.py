@@ -568,6 +568,7 @@ def test_server_args_resolve_once_speculative_algorithms(tmp_path) -> None:
                 kw["speculative_draft_model_path"] = str(tmp_path)
             if algo == "NGRAM":
                 kw["speculative_num_draft_tokens"] = 4
+                kw["speculative_ngram_max_bfs_breadth"] = 1
             sa = ServerArgs(**kw)
             sa.resolve_once()
             assert sa.resolved_dict()["speculative_algorithm"] == expected
