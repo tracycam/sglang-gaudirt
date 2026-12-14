@@ -313,9 +313,10 @@ class _GaudiFullTopKIndexer(FullTopKIndexer):
         self.use_deep_select_decode = False
 
     def topk_decode(self, inputs: DecodeInputs) -> None:
-        lens = (inputs.positions.int() + 1) // inputs.compress_ratio
-        rows = _index_rows(inputs, self.req_to_token, lens)
-        _score_and_select(inputs, self.token_to_kv_pool, rows)
+        with torch.gaudi.profiler.scope("dsv4.indexer_decode_full", category="mme"):
+            lens = (inputs.positions.int() + 1) // inputs.compress_ratio
+            rows = _index_rows(inputs, self.req_to_token, lens)
+            _score_and_select(inputs, self.token_to_kv_pool, rows)
 
 
 class _GaudiCandidateIndexer(DenseBlocksBackend):
@@ -330,28 +331,30 @@ class _GaudiCandidateIndexer(DenseBlocksBackend):
         )
 
     def publish_decode(self, inputs: DecodeInputs) -> Optional[_IndexRows]:
-        lens = (inputs.positions.int() + 1) // inputs.compress_ratio
-        rows = _index_rows(inputs, self.req_to_token, lens)
-        scores = _score_and_select(inputs, self.token_to_kv_pool, rows)
-        if scores is None:
-            return None
-        blocks = select_candidate_block_ids(
-            scores, lens[:, None], topk_blocks=self.topk_blocks, block_size=self.block_size
-        )
-        offsets = torch.arange(self.block_size, dtype=torch.int32, device=blocks.device)
-        cols = (blocks[:, :, None] * self.block_size + offsets).flatten(1)
-        width = rows.slots.shape[1]
-        valid = (cols >= 0) & (cols < lens[:, None]) & (cols < width)
-        slots = rows.slots.gather(1, cols.masked_fill(~valid, 0).long())
-        return _IndexRows(slots, valid, rows.ratio, cols.masked_fill(~valid, width))
+        with torch.gaudi.profiler.scope("dsv4.indexer_decode_publish", category="mme"):
+            lens = (inputs.positions.int() + 1) // inputs.compress_ratio
+            rows = _index_rows(inputs, self.req_to_token, lens)
+            scores = _score_and_select(inputs, self.token_to_kv_pool, rows)
+            if scores is None:
+                return None
+            blocks = select_candidate_block_ids(
+                scores, lens[:, None], topk_blocks=self.topk_blocks, block_size=self.block_size
+            )
+            offsets = torch.arange(self.block_size, dtype=torch.int32, device=blocks.device)
+            cols = (blocks[:, :, None] * self.block_size + offsets).flatten(1)
+            width = rows.slots.shape[1]
+            valid = (cols >= 0) & (cols < lens[:, None]) & (cols < width)
+            slots = rows.slots.gather(1, cols.masked_fill(~valid, 0).long())
+            return _IndexRows(slots, valid, rows.ratio, cols.masked_fill(~valid, width))
 
     def consume_decode(self, inputs: DecodeInputs, published: Optional[_IndexRows]) -> None:
-        if inputs.req_rows.numel() == 0 or inputs.paged_metadata.max_compressed_seq_len == 0:
-            inputs.reset_outputs()
-            return
-        if published is None or published.ratio != inputs.compress_ratio:
-            raise ValueError("Candidate decode needs a publication at the same compression ratio")
-        _score_and_select(inputs, self.token_to_kv_pool, published)
+        with torch.gaudi.profiler.scope("dsv4.indexer_decode_consume", category="mme"):
+            if inputs.req_rows.numel() == 0 or inputs.paged_metadata.max_compressed_seq_len == 0:
+                inputs.reset_outputs()
+                return
+            if published is None or published.ratio != inputs.compress_ratio:
+                raise ValueError("Candidate decode needs a publication at the same compression ratio")
+            _score_and_select(inputs, self.token_to_kv_pool, published)
 
 
 class GaudiCompressedAttnBackend(DeepseekV4AttnBackend):
@@ -598,7 +601,8 @@ class GaudiCompressedAttnBackend(DeepseekV4AttnBackend):
         pool = self.token_to_kv_pool
 
         if save_kv_cache:
-            self.store_cache(layer_id, k, forward_batch)
+            with torch.gaudi.profiler.scope("dsv4.kv_store", category="tpc"):
+                self.store_cache(layer_id, k, forward_batch)
 
         q_3d = q.squeeze(1) if q.ndim == 4 else q
         real_heads = int(layer.tp_q_head_num)
@@ -640,16 +644,18 @@ class GaudiCompressedAttnBackend(DeepseekV4AttnBackend):
             sink_f32 = s if (s.dtype == torch.float32 and s.is_contiguous()) else s.to(torch.float32).contiguous()
 
         out = torch.empty_like(q_c)
-        torch.ops.gaudi.sparse_kv_attention_sram_out(
-            q_c,
-            swa_k_cache,
-            swa_idx,
-            out,
-            swa_len,
-            extra_k_cache,
-            extra_idx,
-            extra_len,
-            sink_f32,
-            float(self.softmax_scale),
-        )
+        attn_tag = "dsv4.attn_swa_only" if compress_ratio == 0 else "dsv4.attn_swa_ext"
+        with torch.gaudi.profiler.scope(attn_tag, category="mme"):
+            torch.ops.gaudi.sparse_kv_attention_sram_out(
+                q_c,
+                swa_k_cache,
+                swa_idx,
+                out,
+                swa_len,
+                extra_k_cache,
+                extra_idx,
+                extra_len,
+                sink_f32,
+                float(self.softmax_scale),
+            )
         return out

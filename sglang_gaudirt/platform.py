@@ -314,3 +314,26 @@ class GaudiSRTPlatform(SRTPlatform):
 
         HookRegistry.apply_hooks()
         self._backend_initialized = True
+
+    def start_hardware_profile(
+        self, output_dir: str, profile_id: str, rank: int
+    ) -> bool:
+        import torch_gaudirt
+
+        torch_gaudirt.profiler.enable(reset_stats=True)
+        return True
+
+    def stop_hardware_profile(
+        self, output_dir: str, profile_id: str, rank: int
+    ) -> Optional[str]:
+        import os
+        import torch_gaudirt
+
+        raw_json = torch_gaudirt.profiler.export_json()
+        torch_gaudirt.profiler.disable()
+        os.makedirs(output_dir, exist_ok=True)
+        fname = f"{profile_id}-TP-{rank}.gaudi_hw_bill.json"
+        out_path = os.path.join(output_dir, fname)
+        with open(out_path, "w", encoding="utf-8") as f:
+            f.write(raw_json)
+        return out_path
