@@ -690,6 +690,27 @@ def _engram_gather_gaudi(
     )
 
 
+def _index_score_reduce_gaudi(
+    self, scores: torch.Tensor, weights: torch.Tensor
+) -> torch.Tensor:
+    if (
+        scores.device.type == "gaudi"
+        and scores.ndim == 3
+        and scores.dtype == torch.bfloat16
+        and weights.dtype in (torch.bfloat16, torch.float32)
+        and 1 <= scores.shape[1] <= 128
+        and scores.shape[0] > 0
+        and scores.shape[2] > 0
+    ):
+        s_c = scores if scores.is_contiguous() else scores.contiguous()
+        w_c = weights if weights.is_contiguous() else weights.contiguous()
+        out = torch.empty(
+            (s_c.shape[0], s_c.shape[2]), device=s_c.device, dtype=torch.float32
+        )
+        return torch.ops.gaudi.weighted_relu_reduce_out(s_c, w_c, out)
+    return self.forward_native(scores, weights)
+
+
 def _create_gaudi_dsv4_backend(runner):
     from sglang_gaudirt.compressed_attention import GaudiCompressedAttnBackend
 
@@ -704,6 +725,7 @@ def register_gaudi_ops() -> None:
 
     from sglang.kernels.fused_op import BaseFusedOp
     from sglang.kernels.ops.activation.silu_and_mul_clamp import SiluAndMulClamp
+    from sglang.kernels.ops.attention.dsv4.index_score_reduce import IndexScoreReduceOp
     from sglang.kernels.ops.attention.dsv4.norm_rope import DSV4RopeTail
     from sglang.kernels.ops.attention.fla.layernorm_gated import RMSNorm as GatedRMSNorm
     from sglang_gaudirt.plugins import _fla_rmsnorm_gated_forward
@@ -724,6 +746,9 @@ def register_gaudi_ops() -> None:
     BaseFusedOp.register_oot_forward(GatedRMSNorm, _fla_rmsnorm_gated_forward, "gaudi")
     BaseFusedOp.register_oot_forward(SiluAndMulClamp, _silu_and_mul_clamp_gaudi, "gaudi")
     BaseFusedOp.register_oot_forward(DSV4RopeTail, _dsv4_rope_tail_gaudi, "gaudi")
+    BaseFusedOp.register_oot_forward(
+        IndexScoreReduceOp, _index_score_reduce_gaudi, "gaudi"
+    )
     BaseFusedOp.register_oot_forward(MhcMixStats, _mhc_mix_stats_gaudi, "gaudi")
     BaseFusedOp.register_oot_forward(MhcCombine, _mhc_combine_gaudi, "gaudi")
     BaseFusedOp.register_oot_forward(MhcPost, _mhc_post_gaudi, "gaudi")
