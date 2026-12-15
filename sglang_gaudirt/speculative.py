@@ -66,84 +66,6 @@ def gaudi_assign_extend_cache_locs(
     return req_to_token.reshape(-1).index_select(0, flat_idx).to(torch.int64).contiguous()
 
 
-def gaudi_assign_draft_cache_locs_contiguous(
-    req_pool_indices: torch.Tensor,
-    req_to_token: torch.Tensor,
-    seq_lens: torch.Tensor,
-    out_cache_loc: torch.Tensor,
-    pool_len: int,
-    topk: int,
-    speculative_num_steps: int,
-) -> None:
-    """Vectorized zero-sync gather of `[bs * topk * num_steps]` draft write slots."""
-    bs = int(req_pool_indices.shape[0])
-    copy_len = int(topk) * int(speculative_num_steps)
-    if bs <= 0 or copy_len <= 0:
-        return
-    dev = req_to_token.device
-    offs = torch.arange(copy_len, dtype=torch.int64, device=dev)
-    rows = req_pool_indices.to(torch.int64).unsqueeze(1)
-    cols = seq_lens.to(torch.int64).unsqueeze(1) + offs.unsqueeze(0)
-    flat_idx = (rows * int(pool_len) + cols).reshape(-1)
-    gathered = req_to_token.reshape(-1).index_select(0, flat_idx).to(out_cache_loc.dtype)
-    out_cache_loc.copy_(gathered)
-
-
-def gaudi_fill_bonus_tokens(
-    accept_tokens: torch.Tensor,
-    accept_lens: torch.Tensor,
-    bonus_tokens: torch.Tensor,
-    accept_stride: int,
-    batch_size: int,
-) -> None:
-    """Extract each request's last accepted (bonus) token without host sync."""
-    if batch_size <= 0:
-        return
-    dev = accept_tokens.device
-    base = torch.arange(batch_size, dtype=torch.int64, device=dev) * int(accept_stride)
-    idx = base + (accept_lens[:batch_size].to(torch.int64) - 1).clamp(min=0)
-    vals = accept_tokens.reshape(-1).index_select(0, idx).to(bonus_tokens.dtype)
-    bonus_tokens[:batch_size].copy_(vals)
-
-
-def gaudi_fill_accept_out_cache_loc(
-    accept_index: torch.Tensor,
-    out_cache_loc: torch.Tensor,
-    accept_out_cache_loc: torch.Tensor,
-    size: int,
-) -> None:
-    """Compact accepted `out_cache_loc[accept_index[i]]` (skipping -1 sentinels)."""
-    flat = accept_index.reshape(-1)[:size]
-    valid = flat > -1
-    valid_idx = flat[valid].to(torch.int64)
-    n_valid = int(valid_idx.shape[0])
-    if n_valid > 0:
-        gathered = out_cache_loc.index_select(0, valid_idx).to(
-            accept_out_cache_loc.dtype
-        )
-        accept_out_cache_loc[:n_valid].copy_(gathered)
-
-
-def gaudi_gather_spec_extras(
-    indices: torch.Tensor,
-    topk_p_buf: torch.Tensor,
-    topk_index_buf: torch.Tensor,
-    output_tokens_buf: torch.Tensor,
-    hidden_states_buf: Optional[torch.Tensor],
-):
-    """Pure-Gaudi row gather for Overlap Scheduler FutureMap spec extras."""
-    idx = indices.to(torch.int64).contiguous()
-    topk_p = topk_p_buf.index_select(0, idx)
-    topk_index = topk_index_buf.index_select(0, idx)
-    bonus_tokens = output_tokens_buf.index_select(0, idx)
-    hidden_states = (
-        hidden_states_buf.index_select(0, idx)
-        if hidden_states_buf is not None
-        else None
-    )
-    return topk_p, topk_index, bonus_tokens, hidden_states
-
-
 # ── Tree / Chain Construction & Greedy / Stochastic Verification ──────────────
 
 
@@ -252,7 +174,6 @@ def gaudi_build_tree_kernel_efficient(
         nxt[-1] = -1
         retrieve_next_token = nxt.unsqueeze(0).expand(bs, k).contiguous()
         retrieve_next_sibling = torch.full((bs, k), -1, dtype=torch.int64, device=dev)
-        retrieve_next_token._gaudi_is_linear_chain = True
         # GaudiAttnBackend uses hardware causal masking for topk=1 chains;
         # return a tiny placeholder mask on device (or reuse tree_mask_buf if provided).
         tree_mask = (
@@ -349,10 +270,8 @@ def gaudi_verify_tree_greedy(
     if bs == 0 or k == 0:
         return predicts, accept_index, accept_token_num
 
-    # Detect linear chain: explicit topk == 1, pre-tagged chain link tensor, or single-path links.
-    is_chain = int(topk) == 1 or bool(
-        getattr(retrieve_next_token, "_gaudi_is_linear_chain", False)
-    )
+    # Detect linear chain: explicit tree_topk == 1 (zero sync) or single-path link inspection.
+    is_chain = int(topk) == 1
     if not is_chain:
         nxt_chain = torch.arange(1, k + 1, dtype=retrieve_next_token.dtype, device=dev)
         nxt_chain[-1] = -1
@@ -613,10 +532,7 @@ def gaudi_move_accept_tokens_to_target_kvcache(
     # every accepted token j in [0..num_correct_drafts[b]] sits at accept_index[b, j] == b*k + j,
     # whose out_cache_loc IS ALREADY req_to_token[req[b], seq_len[b] + j] -> 0-copy identity!
     spec_info = getattr(batch, "spec_info", None)
-    if (
-        getattr(spec_info, "tree_topk", -1) == 1
-        or bool(getattr(spec_info, "_gaudi_is_linear_chain", False))
-    ):
+    if getattr(spec_info, "tree_topk", -1) == 1:
         return
 
     dev = accept_index.device

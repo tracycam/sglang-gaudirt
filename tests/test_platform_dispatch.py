@@ -160,44 +160,46 @@ def test_official_oot_seams_on_silicon(gaudi, router_context):
     assert mq_i.shape == mq_c.shape and z_i.shape == z_c.shape and b_i.shape == (T, Hv) and a_i.shape == (T, Hv)
 
     # 4. fill_bonus_tokens_func, fill_accept_out_cache_loc_func, gather_spec_extras
+    #    run directly via upstream zero-sync forward_native (no redundant OOT wrapper).
     acc_tok = torch.tensor([[10, 11, 12], [20, 21, 22]], dtype=torch.int32, device=gaudi)
     acc_len = torch.tensor([2, 3], dtype=torch.int32, device=gaudi)
     bonus = torch.zeros((2,), dtype=torch.int32, device=gaudi)
-    fill_bonus_tokens_func(acc_tok, acc_len, bonus, 3, 2)
-    assert bonus.cpu().tolist() == [11, 22]
-
     acc_idx = torch.tensor([[0, 1, -1], [3, -1, -1]], dtype=torch.int32, device=gaudi)
     out_loc = torch.tensor([100, 101, 102, 103, 104, 105], dtype=torch.int64, device=gaudi)
     compact = torch.zeros((6,), dtype=torch.int64, device=gaudi)
-    fill_accept_out_cache_loc_func(acc_idx, out_loc, compact, 6)
-    assert compact[:3].cpu().tolist() == [100, 101, 103]
-
     idx = torch.tensor([1, 0], dtype=torch.int32, device=gaudi)
     tp_b = torch.tensor([[1.0, 2.0], [3.0, 4.0]], dtype=torch.float32, device=gaudi)
     ti_b = torch.tensor([[5, 6], [7, 8]], dtype=torch.int64, device=gaudi)
     ot_b = torch.tensor([9, 10], dtype=torch.int64, device=gaudi)
-    tp_g, ti_g, ot_g, hs_g = gather_spec_extras(idx, tp_b, ti_b, ot_b, None)
+
+    with torch.gaudi.forbid_sync():
+        fill_bonus_tokens_func(acc_tok, acc_len, bonus, 3, 2)
+        fill_accept_out_cache_loc_func(acc_idx, out_loc, compact, 6)
+        tp_g, ti_g, ot_g, hs_g = gather_spec_extras(idx, tp_b, ti_b, ot_b, None)
+
+    assert bonus.cpu().tolist() == [11, 22]
+    assert compact[:3].cpu().tolist() == [100, 101, 103]
     assert ot_g.cpu().tolist() == [10, 9] and hs_g is None and ti_g.cpu().tolist() == [[7, 8], [5, 6]]
 
-    # 5. build_tree_kernel_efficient & verify_tree_greedy_func
+    # 5. build_tree_kernel_efficient & verify_tree_greedy_func (zero-sync linear chain via tree_topk=1)
     bonus_t = torch.tensor([5, 1], dtype=torch.int64, device=gaudi)
     draft_t = torch.tensor([[6, 7], [2, 3]], dtype=torch.int64, device=gaudi)
     seq_t = torch.tensor([10, 20], dtype=torch.int64, device=gaudi)
     parent_l = torch.empty((2, 0), dtype=torch.int64, device=gaudi)
     top_idx = torch.tensor([[0, 1], [0, 1]], dtype=torch.int64, device=gaudi)
-    _, pos_t, r_idx, r_nxt, r_sib, d_out = build_tree_kernel_efficient(
-        bonus_t, parent_l, top_idx, draft_t, seq_t, 30, 1, 2, 3
-    )
-    assert pos_t.cpu().tolist() == [10, 11, 12, 20, 21, 22]
-    assert d_out.cpu().tolist() == [5, 6, 7, 1, 2, 3]
-
     pred = torch.zeros((6,), dtype=torch.int32, device=gaudi)
     acc_i = torch.full((2, 3), -1, dtype=torch.int32, device=gaudi)
     acc_n = torch.zeros((2,), dtype=torch.int32, device=gaudi)
     tgt = torch.tensor([[6, 99, 0], [42, 0, 0]], dtype=torch.int64, device=gaudi)
-    verify_tree_greedy_func(
-        pred, acc_i, acc_n, d_out.view(2, 3), r_idx, r_nxt, r_sib, tgt
-    )
+    with torch.gaudi.forbid_sync():
+        _, pos_t, r_idx, r_nxt, r_sib, d_out = build_tree_kernel_efficient(
+            bonus_t, parent_l, top_idx, draft_t, seq_t, 30, 1, 2, 3
+        )
+        verify_tree_greedy_func(
+            pred, acc_i, acc_n, d_out.view(2, 3), r_idx, r_nxt, r_sib, tgt, tree_topk=1
+        )
+    assert pos_t.cpu().tolist() == [10, 11, 12, 20, 21, 22]
+    assert d_out.cpu().tolist() == [5, 6, 7, 1, 2, 3]
     assert acc_n.cpu().tolist() == [1, 0]
 
     # 6. top_k_renorm_prob, top_p_renorm_prob, tree/chain speculative sampling
@@ -350,7 +352,6 @@ def test_draft_factory_wrapper_and_move_accept_seams(gaudi, router_context):
         retrieve_next_sibling=torch.tensor([[-1, -1, -1]], dtype=torch.int64, device=gaudi),
         draft_probs=None,
     )
-    verify_in.retrieve_next_token._gaudi_is_linear_chain = True
     logits_out = SimpleNamespace(next_token_logits=logits, next_token_logits_vocab_shard=None)
     with get_parallel().override(tp_group=SimpleNamespace(world_size=1)):
         for is_greedy in (True, False):

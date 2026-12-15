@@ -18,8 +18,6 @@ if TYPE_CHECKING:
     from sglang.srt.layers.radix_attention import RadixAttention
     from sglang.srt.model_executor.model_runner import ModelRunner
 
-from sglang_gaudirt.ops import note_forward_batch_mrope
-
 
 logger = logging.getLogger(__name__)
 
@@ -161,7 +159,6 @@ class GaudiAttnBackend(AttentionBackend):
         forward_batch: ForwardBatch,
         in_capture: bool = False,
     ) -> None:
-        note_forward_batch_mrope(forward_batch)
         bs = int(forward_batch.batch_size)
         assert self._cg_block_table is not None, (
             "init_cuda_graph_state must be called before init_forward_metadata_out_graph"
@@ -227,7 +224,6 @@ class GaudiAttnBackend(AttentionBackend):
         self._gather_block_table(meta.req_pool_indices_i32, meta.block_table)
 
     def init_forward_metadata(self, forward_batch: ForwardBatch) -> None:
-        note_forward_batch_mrope(forward_batch)
         bs = int(forward_batch.batch_size)
         fmode = forward_batch.forward_mode
         is_verify = fmode.is_target_verify()
@@ -527,7 +523,6 @@ class GaudiMultiStepDraftBackend:
     def init_forward_metadata_out_graph(
         self, forward_batch: ForwardBatch, in_capture: bool = False
     ) -> None:
-        note_forward_batch_mrope(forward_batch)
         if not self.attn_backends:
             return
         bs = int(forward_batch.batch_size)
@@ -587,7 +582,6 @@ class GaudiMultiStepDraftBackend:
         )
 
     def init_forward_metadata(self, forward_batch: ForwardBatch) -> None:
-        note_forward_batch_mrope(forward_batch)
         if not self.attn_backends:
             return
         bs = int(forward_batch.batch_size)

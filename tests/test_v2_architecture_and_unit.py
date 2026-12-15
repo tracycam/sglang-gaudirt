@@ -53,6 +53,9 @@ def test_zero_legacy_debt_boundaries() -> None:
         r"\bHookRegistry\b",
         r"\bimport\s+sgl_kernel\b",
         r"\bfrom\s+sgl_kernel\b",
+        r"_gaudi_is_linear_chain",
+        r"_MROPE_UNIFORM_HINT",
+        r"note_forward_batch_mrope",
     ]
     py_files = sorted(PKG_ROOT.glob("*.py"))
     assert len(py_files) >= 8, f"Expected v2.0 package modules, got {py_files}"
@@ -319,18 +322,15 @@ def test_zero_hook_registry_and_official_oot_registrations() -> None:
         entry = OOT_DRAFT_ATTENTION_BACKENDS.get("gaudi", {}).get(name, {})
         assert "decode" in entry and "extend" in entry
 
+    from sglang.srt.layers.activation import GeluAndMul
+    from sglang.srt.layers.utils.multi_platform import MultiPlatformOp
     gaudi_ops = BaseFusedOp._oot_forward_registry.get("gaudi", {})
     for op_cls in (
         GatedRMSNorm,
         FusedRMSNormGated,
         FusedSigmoidMul,
         FusedQkvzbaSplitReshapeCatContiguous,
-        FusedQkvzbaSplitReshapeCat,
         AssignReqToTokenPool,
-        AssignDraftCacheLocsContiguous,
-        FillBonusTokens,
-        FillAcceptOutCacheLoc,
-        GatherSpecExtras,
         VerifyTreeGreedy,
         BuildTreeKernelEfficient,
         MoveAcceptTokensToTargetKVCache,
@@ -340,6 +340,19 @@ def test_zero_hook_registry_and_official_oot_registrations() -> None:
         TopPRenormProb,
     ):
         assert op_cls in gaudi_ops, f"Missing BaseFusedOp OOT registration for {op_cls.__name__}"
+    # Pure-PyTorch zero-sync micro-ops must dispatch directly to upstream forward_native,
+    # NOT carry redundant OOT wrapper registrations in sglang-gaudirt.
+    for redundant_cls in (
+        FusedQkvzbaSplitReshapeCat,
+        AssignDraftCacheLocsContiguous,
+        FillBonusTokens,
+        FillAcceptOutCacheLoc,
+        GatherSpecExtras,
+    ):
+        assert redundant_cls not in gaudi_ops, (
+            f"Redundant BaseFusedOp OOT wrapper must stay deleted for {redundant_cls.__name__}"
+        )
+    assert GeluAndMul not in MultiPlatformOp._oot_forward_registry.get("gaudi", {})
 
 
 def test_platform_contract_metadata() -> None:

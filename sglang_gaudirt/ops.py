@@ -154,46 +154,6 @@ def _silu_and_mul_gaudi(self, x: torch.Tensor) -> torch.Tensor:
     return torch.ops.gaudi.swiglu_out(x, out)
 
 
-def _gelu_and_mul_gaudi(self, x: torch.Tensor) -> torch.Tensor:
-    return self.forward_native(x)
-
-
-# Per-device zero-sync MRoPE uniformity cache populated once per forward pass
-# from ForwardBatch host metadata in AttentionBackend.init_forward_metadata*().
-# Avoids any device-to-host `.item()` sync across all full-attention layers.
-_MROPE_UNIFORM_HINT: dict[int, tuple[int, int, bool]] = {}
-
-
-def note_forward_batch_mrope(forward_batch) -> None:
-    """Record whether `forward_batch.mrope_positions` has identical 3 axes using host metadata only."""
-    mrope_pos = getattr(forward_batch, "mrope_positions", None)
-    if mrope_pos is None or mrope_pos.ndim != 2 or mrope_pos.shape[0] != 3:
-        return
-    dev_idx = mrope_pos.device.index if mrope_pos.device.index is not None else 0
-    mm_list = getattr(forward_batch, "mm_inputs", None)
-    is_uniform = True
-    if mm_list:
-        fmode = getattr(forward_batch, "forward_mode", None)
-        is_dec = bool(fmode is not None and fmode.is_decode_or_idle())
-        seq_cpu = getattr(forward_batch, "seq_lens_cpu", None)
-        for i, m in enumerate(mm_list):
-            if m is None:
-                continue
-            mp = getattr(m, "mrope_positions", None)
-            if mp is None:
-                continue
-            if is_dec and seq_cpu is not None and i < int(seq_cpu.numel()):
-                if int(mp.shape[1]) < int(seq_cpu[i].item()):
-                    continue  # Standard scalar delta repeat across 3 axes.
-            is_uniform = False
-            break
-    _MROPE_UNIFORM_HINT[dev_idx] = (
-        int(mrope_pos.data_ptr()),
-        int(mrope_pos.numel()),
-        is_uniform,
-    )
-
-
 def _rotary_embedding_gaudi(
     self,
     positions: torch.Tensor,
@@ -202,7 +162,6 @@ def _rotary_embedding_gaudi(
     offsets: Optional[torch.Tensor] = None,
     fused_set_kv_buffer_arg=None,
 ) -> Tuple[torch.Tensor, torch.Tensor]:
-    orig_pos = positions
     if offsets is not None:
         positions = positions + offsets
 
@@ -215,23 +174,12 @@ def _rotary_embedding_gaudi(
         cos_sin = cos_sin.contiguous()
         self.cos_sin_cache = cos_sin
 
-    # Collapse uniform 3-axis MRoPE positions [3, T] (all text prefills and standard
-    # decode steps) to 1D [T] with ZERO device-to-host sync using the host-side
-    # ForwardBatch hint; true multimodal image/video prefills run exact forward_native.
+    # Zero-side-channel layout proof: a stride-0 broadcast [3, T] view (e.g. expand(3, -1))
+    # is mathematically guaranteed identical across all 3 MRoPE axes; materialized 3-axis
+    # multimodal positions run exact zero-sync forward_native.
     eff_pos = positions
-    if eff_pos.ndim == 2 and eff_pos.shape[0] == 3:
-        if torch.gaudi.is_capturing():
-            eff_pos = eff_pos[0]
-        else:
-            dev_idx = orig_pos.device.index if orig_pos.device.index is not None else 0
-            hint = _MROPE_UNIFORM_HINT.get(dev_idx)
-            if (
-                hint is not None
-                and hint[0] == int(orig_pos.data_ptr())
-                and hint[1] == int(orig_pos.numel())
-                and hint[2]
-            ):
-                eff_pos = eff_pos[0]
+    if eff_pos.ndim == 2 and eff_pos.shape[0] == 3 and eff_pos.stride(0) == 0:
+        eff_pos = eff_pos[0]
 
     if (
         fused_set_kv_buffer_arg is not None
@@ -358,107 +306,73 @@ def _unquantized_moe_gaudi(self, layer: torch.nn.Module, dispatch_output):
     with_bias = bool(getattr(layer, "with_bias", False))
 
     # Fast native GaudiRT MoE path (zero Python loop, zero host sync, 100% Graph-capturable).
-    if is_gated and not with_bias and x.dtype == torch.bfloat16:
-        if not getattr(layer, "_gaudi_moe_transposed", False):
-            # Transpose weights ONCE in-place to GaudiRT canonical FCD-first layouts:
-            #   w13: [E, 2*I, H] -> [E, H, 2*I],  w2: [E, H, I] -> [E, I, H]
-            dev = layer.w13_weight.device
-            w13_t = layer.w13_weight.data.cpu().transpose(1, 2).contiguous().to(dev)
-            w2_t = layer.w2_weight.data.cpu().transpose(1, 2).contiguous().to(dev)
-            layer.w13_weight = torch.nn.Parameter(w13_t, requires_grad=False)
-            layer.w2_weight = torch.nn.Parameter(w2_t, requires_grad=False)
-            layer._gaudi_moe_transposed = True
+    if not (is_gated and not with_bias and x.dtype == torch.bfloat16):
+        raise NotImplementedError(
+            "Gaudi UnquantizedFusedMoEMethod requires gated bias-free BF16 MoE "
+            f"(got is_gated={is_gated}, with_bias={with_bias}, dtype={x.dtype})"
+        )
+    if not getattr(layer, "_gaudi_moe_transposed", False):
+        # On-device SIMD transpose ONCE to GaudiRT canonical FCD-first layouts:
+        #   w13: [E, 2*I, H] -> [E, H, 2*I],  w2: [E, H, I] -> [E, I, H]
+        w13_t = layer.w13_weight.data.transpose(1, 2).contiguous()
+        w2_t = layer.w2_weight.data.transpose(1, 2).contiguous()
+        layer.w13_weight = torch.nn.Parameter(w13_t, requires_grad=False)
+        layer.w2_weight = torch.nn.Parameter(w2_t, requires_grad=False)
+        layer._gaudi_moe_transposed = True
 
-        x_in = x if x.is_contiguous() else x.contiguous()
-        ids_i32 = (
-            topk_ids
-            if (topk_ids.dtype == torch.int32 and topk_ids.is_contiguous())
-            else topk_ids.to(torch.int32).contiguous()
-        )
-        w_f32 = (
-            topk_weights
-            if (topk_weights.dtype == torch.float32 and topk_weights.is_contiguous())
-            else topk_weights.to(torch.float32).contiguous()
-        )
-        if cfg is not None and getattr(cfg, "apply_router_weight_on_input", False):
-            if int(ids_i32.shape[1]) != 1:
-                raise NotImplementedError(
-                    "apply_router_weight_on_input is only supported for top_k == 1"
-                )
-            x_in = (x_in * w_f32.to(x_in.dtype)).contiguous()
-            w_f32 = torch.ones_like(w_f32)
-
-        act_mode = map_sglang_moe_act(
-            getattr(cfg, "activation", "silu") if cfg is not None else "silu"
-        )
-        clamp_limit = float(
-            (
-                getattr(cfg, "gemm1_clamp_limit", None)
-                or getattr(cfg, "swiglu_limit", None)
-                or 0.0
-            )
-            if cfg is not None
-            else 0.0
-        )
-        num_local = int(layer.w13_weight.shape[0])
-        num_global = max(int(getattr(layer, "num_experts", num_local)), num_local)
-        out = torch.empty(x_in.shape, dtype=torch.bfloat16, device=x_in.device)
-        torch.ops.gaudi.moe_routed_experts_out(
-            x_in,
-            ids_i32,
-            w_f32,
-            layer.w13_weight,
-            layer.w2_weight,
-            out,
-            None,
-            None,
-            None,
-            num_global,
-            0,  # StandardDispatcher already remapped EP expert IDs to [0..num_local-1] / -1
-            num_local,
-            "bf16",
-            act_mode,
-            "auto",
-            0,
-            clamp_limit,
-        )
-        return StandardCombineInput(hidden_states=out)
-
-    # General ATen fallback for biased / non-gated MoE layers.
-    num_tokens = x.shape[0]
-    top_k = topk_ids.shape[1]
-    w13 = layer.w13_weight
-    w2 = layer.w2_weight
-    num_local_experts = w13.shape[0]
-    inter_size = w2.shape[2]
-
-    out = torch.zeros_like(x)
-    flat_ids = topk_ids.reshape(-1)
-    flat_weights = topk_weights.reshape(-1).to(x.dtype)
-    tok_indices = (
-        torch.arange(num_tokens, device=x.device, dtype=torch.int64)
-        .unsqueeze(1)
-        .expand(num_tokens, top_k)
-        .reshape(-1)
+    x_in = x if x.is_contiguous() else x.contiguous()
+    ids_i32 = (
+        topk_ids
+        if (topk_ids.dtype == torch.int32 and topk_ids.is_contiguous())
+        else topk_ids.to(torch.int32).contiguous()
     )
-    for e_idx in range(num_local_experts):
-        mask = flat_ids == e_idx
-        sel = torch.nonzero(mask).reshape(-1)
-        if sel.numel() == 0:
-            continue
-        t_idx = tok_indices[sel]
-        x_e = x[t_idx]
-        gu = F.linear(x_e, w13[e_idx])
-        if gu.shape[-1] == 2 * inter_size:
-            act = torch.empty(
-                (gu.shape[0], inter_size), dtype=gu.dtype, device=gu.device
+    w_f32 = (
+        topk_weights
+        if (topk_weights.dtype == torch.float32 and topk_weights.is_contiguous())
+        else topk_weights.to(torch.float32).contiguous()
+    )
+    if cfg is not None and getattr(cfg, "apply_router_weight_on_input", False):
+        if int(ids_i32.shape[1]) != 1:
+            raise NotImplementedError(
+                "apply_router_weight_on_input is only supported for top_k == 1"
             )
-            torch.ops.gaudi.swiglu_out(gu.contiguous(), act)
-        else:
-            act = F.silu(gu)
-        y_e = F.linear(act, w2[e_idx]) * flat_weights[sel].unsqueeze(-1)
-        out[t_idx] = out[t_idx] + y_e
+        x_in = (x_in * w_f32.to(x_in.dtype)).contiguous()
+        w_f32 = torch.ones_like(w_f32)
 
+    act_mode = map_sglang_moe_act(
+        getattr(cfg, "activation", "silu") if cfg is not None else "silu"
+    )
+    clamp_limit = float(
+        (
+            getattr(cfg, "gemm1_clamp_limit", None)
+            or getattr(cfg, "swiglu_limit", None)
+            or 0.0
+        )
+        if cfg is not None
+        else 0.0
+    )
+    num_local = int(layer.w13_weight.shape[0])
+    num_global = max(int(getattr(layer, "num_experts", num_local)), num_local)
+    out = torch.empty(x_in.shape, dtype=torch.bfloat16, device=x_in.device)
+    torch.ops.gaudi.moe_routed_experts_out(
+        x_in,
+        ids_i32,
+        w_f32,
+        layer.w13_weight,
+        layer.w2_weight,
+        out,
+        None,
+        None,
+        None,
+        num_global,
+        0,  # StandardDispatcher already remapped EP expert IDs to [0..num_local-1] / -1
+        num_local,
+        "bf16",
+        act_mode,
+        "auto",
+        0,
+        clamp_limit,
+    )
     return StandardCombineInput(hidden_states=out)
 
 
@@ -875,20 +789,6 @@ def _gaudi_fused_qkvzba_split_contiguous(
     )
 
 
-def _gaudi_fused_qkvzba_split_interleaved(
-    self,
-    mixed_qkvz: torch.Tensor,
-    mixed_ba: torch.Tensor,
-    num_heads_qk: int,
-    num_heads_v: int,
-    head_qk: int,
-    head_v: int,
-):
-    return self.forward_native(
-        mixed_qkvz, mixed_ba, num_heads_qk, num_heads_v, head_qk, head_v
-    )
-
-
 def _wrap_gaudi_attention_backend(runner, full_attn_backend):
     from sglang.srt.configs.hybrid_arch import hybrid_gdn_config
 
@@ -957,89 +857,6 @@ def _gaudi_assign_req_to_token_pool_op(
     )
 
 
-def _gaudi_assign_draft_cache_locs_op(
-    self,
-    req_pool_indices: torch.Tensor,
-    req_to_token: torch.Tensor,
-    seq_lens: torch.Tensor,
-    out_cache_loc: torch.Tensor,
-    topk: int,
-    num_cols: int,
-    positions: Optional[torch.Tensor] = None,
-    mrope: Optional[torch.Tensor] = None,
-) -> None:
-    from sglang_gaudirt.speculative import gaudi_assign_draft_cache_locs_contiguous
-
-    gaudi_assign_draft_cache_locs_contiguous(
-        req_pool_indices,
-        req_to_token,
-        seq_lens,
-        out_cache_loc,
-        req_to_token.shape[1],
-        topk,
-        num_cols,
-    )
-    bs = int(req_pool_indices.shape[0])
-    if positions is not None:
-        pos_src = (
-            seq_lens.unsqueeze(1).expand(bs, int(topk)).reshape(-1)
-            if int(topk) > 1
-            else seq_lens
-        )
-        positions.copy_(pos_src.to(positions.dtype))
-    if mrope is not None:
-        pos_src = (
-            seq_lens.unsqueeze(1).expand(bs, int(topk)).reshape(-1)
-            if int(topk) > 1
-            else seq_lens
-        )
-        mrope.copy_(pos_src.to(mrope.dtype))
-
-
-def _gaudi_fill_bonus_tokens_op(
-    self,
-    accept_tokens: torch.Tensor,
-    accept_lens: torch.Tensor,
-    bonus_tokens: torch.Tensor,
-    accept_stride: int,
-    batch_size: int,
-) -> None:
-    from sglang_gaudirt.speculative import gaudi_fill_bonus_tokens
-
-    gaudi_fill_bonus_tokens(
-        accept_tokens, accept_lens, bonus_tokens, accept_stride, batch_size
-    )
-
-
-def _gaudi_fill_accept_out_cache_loc_op(
-    self,
-    accept_index: torch.Tensor,
-    out_cache_loc: torch.Tensor,
-    accept_out_cache_loc: torch.Tensor,
-    size: int,
-) -> None:
-    from sglang_gaudirt.speculative import gaudi_fill_accept_out_cache_loc
-
-    gaudi_fill_accept_out_cache_loc(
-        accept_index, out_cache_loc, accept_out_cache_loc, size
-    )
-
-
-def _gaudi_gather_spec_extras_op(
-    self,
-    indices: torch.Tensor,
-    topk_p_buf: torch.Tensor,
-    topk_index_buf: torch.Tensor,
-    output_tokens_buf: torch.Tensor,
-    hidden_states_buf: Optional[torch.Tensor],
-):
-    from sglang_gaudirt.speculative import gaudi_gather_spec_extras
-
-    return gaudi_gather_spec_extras(
-        indices, topk_p_buf, topk_index_buf, output_tokens_buf, hidden_states_buf
-    )
-
-
 def _gaudi_verify_tree_greedy_op(
     self,
     predicts: torch.Tensor,
@@ -1050,6 +867,7 @@ def _gaudi_verify_tree_greedy_op(
     retrieve_next_token: torch.Tensor,
     retrieve_next_sibling: torch.Tensor,
     target_predict: torch.Tensor,
+    tree_topk: Optional[int] = None,
 ):
     from sglang_gaudirt.speculative import gaudi_verify_tree_greedy
 
@@ -1062,6 +880,7 @@ def _gaudi_verify_tree_greedy_op(
         retrieve_next_token=retrieve_next_token,
         retrieve_next_sibling=retrieve_next_sibling,
         target_predict=target_predict,
+        topk=int(tree_topk) if tree_topk is not None else -1,
     )
 
 
@@ -1136,25 +955,16 @@ def register_gaudi_ops() -> None:
     from sglang.kernels.ops.attention.fla.fused_norm_gate import FusedRMSNormGated
     from sglang.kernels.ops.attention.fla.layernorm_gated import RMSNorm as GatedRMSNorm
     from sglang.kernels.ops.attention.triton_gdn_fused_proj import (
-        FusedQkvzbaSplitReshapeCat,
         FusedQkvzbaSplitReshapeCatContiguous,
     )
     from sglang.kernels.ops.elementwise.elementwise import FusedSigmoidMul
     from sglang.kernels.ops.sampling.renorm import TopKRenormProb, TopPRenormProb
-    from sglang.kernels.ops.speculative.cache_locs import (
-        AssignDraftCacheLocsContiguous,
-    )
-    from sglang.kernels.ops.speculative.eagle import (
-        FillAcceptOutCacheLoc,
-        FillBonusTokens,
-    )
-    from sglang.kernels.ops.speculative.gather_spec_extras import GatherSpecExtras
     from sglang.kernels.ops.speculative.reject_sampling import ChainSpeculativeSampling
     from sglang.kernels.ops.speculative.spec_tree import VerifyTreeGreedy
     from sglang.kernels.ops.speculative.verify_sampling import (
         TreeSpeculativeSamplingTargetOnly,
     )
-    from sglang.srt.layers.activation import GeluAndMul, SiluAndMul
+    from sglang.srt.layers.activation import SiluAndMul
     from sglang.srt.layers.attention.attention_registry import (
         register_oot_attention_backend,
         register_oot_attention_wrapper,
@@ -1193,24 +1003,7 @@ def register_gaudi_ops() -> None:
         "gaudi",
     )
     BaseFusedOp.register_oot_forward(
-        FusedQkvzbaSplitReshapeCat,
-        _gaudi_fused_qkvzba_split_interleaved,
-        "gaudi",
-    )
-    BaseFusedOp.register_oot_forward(
         AssignReqToTokenPool, _gaudi_assign_req_to_token_pool_op, "gaudi"
-    )
-    BaseFusedOp.register_oot_forward(
-        AssignDraftCacheLocsContiguous, _gaudi_assign_draft_cache_locs_op, "gaudi"
-    )
-    BaseFusedOp.register_oot_forward(
-        FillBonusTokens, _gaudi_fill_bonus_tokens_op, "gaudi"
-    )
-    BaseFusedOp.register_oot_forward(
-        FillAcceptOutCacheLoc, _gaudi_fill_accept_out_cache_loc_op, "gaudi"
-    )
-    BaseFusedOp.register_oot_forward(
-        GatherSpecExtras, _gaudi_gather_spec_extras_op, "gaudi"
     )
     BaseFusedOp.register_oot_forward(
         VerifyTreeGreedy, _gaudi_verify_tree_greedy_op, "gaudi"
@@ -1253,7 +1046,6 @@ def register_gaudi_ops() -> None:
     MultiPlatformOp.register_oot_forward(RMSNorm, _rms_norm_gaudi, "gaudi")
     MultiPlatformOp.register_oot_forward(GemmaRMSNorm, _gemma_rms_norm_gaudi, "gaudi")
     MultiPlatformOp.register_oot_forward(SiluAndMul, _silu_and_mul_gaudi, "gaudi")
-    MultiPlatformOp.register_oot_forward(GeluAndMul, _gelu_and_mul_gaudi, "gaudi")
     MultiPlatformOp.register_oot_forward(
         RotaryEmbedding, _rotary_embedding_gaudi, "gaudi"
     )
