@@ -701,3 +701,53 @@ def test_engram_host_table_2mib_alignment_and_pmmu_lifecycle() -> None:
     finally:
         engram_mod.current_platform = orig_plat
         engram_mod._HostTable._collapse = orig_collapse
+
+
+def test_b20_dynamic_slice_copy_base_fused_op():
+    """Verify DynamicSliceCopy replaces memcpy_torch via official BaseFusedOp."""
+    import torch
+    from sglang.kernels.fused_op import BaseFusedOp
+    from sglang.srt.layers import dp_attention
+    from sglang_gaudirt import ops as gaudi_ops
+
+    assert not hasattr(dp_attention, "memcpy_torch")
+    assert issubclass(dp_attention.DynamicSliceCopy, BaseFusedOp)
+
+    # Host / CPU correctness for both offset_src modes + negative / 0 / OOB edges.
+    src = torch.arange(20, dtype=torch.int32).view(5, 4)
+    dst = torch.full((4, 4), -1, dtype=torch.int32)
+    dp_attention.memcpy(dst, src, 0, 2, 2, True)
+    assert torch.equal(dst[:2], src[2:4]) and torch.equal(dst[2:], torch.full((2, 4), -1, dtype=torch.int32))
+
+    dst2 = torch.full((5, 4), -1, dtype=torch.int32)
+    dp_attention.memcpy(dst2, src, 0, 1, 3, False)
+    assert torch.equal(dst2[1:4], src[0:3]) and (dst2[0] == -1).all() and (dst2[4] == -1).all()
+
+    dst3 = torch.full((4, 4), -1, dtype=torch.int32)
+    dp_attention.memcpy(dst3, src, 0, -1, 3, True)
+    assert (dst3[0] == -1).all() and torch.equal(dst3[1:3], src[0:2]) and (dst3[3] == -1).all()
+
+    # Verify Gaudi OOT registration dispatches device-scalar calls to slice_copy_dynamic_.
+    calls = []
+    orig_op = getattr(torch.ops.gaudi, "slice_copy_dynamic_", None)
+
+    class _FakeOp:
+        def __call__(self, d, s, o, z, offset_src):
+            calls.append((d.shape, s.shape, o.tolist(), z.tolist(), offset_src))
+            return d
+
+    try:
+        torch.ops.gaudi.slice_copy_dynamic_ = _FakeOp()
+        op = dp_attention.DynamicSliceCopy()
+        d_t = torch.zeros((8, 16), dtype=torch.bfloat16)
+        s_t = torch.ones((16, 16), dtype=torch.bfloat16)
+        gaudi_ops._dynamic_slice_copy_gaudi(
+            op, d_t, s_t, 0, torch.tensor(4, dtype=torch.int64), torch.tensor(3, dtype=torch.int64), True
+        )
+        assert calls == [((8, 16), (16, 16), [4], [3], True)]
+    finally:
+        if orig_op is not None:
+            torch.ops.gaudi.slice_copy_dynamic_ = orig_op
+        else:
+            delattr(torch.ops.gaudi, "slice_copy_dynamic_")
+

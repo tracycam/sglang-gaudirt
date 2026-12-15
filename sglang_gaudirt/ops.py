@@ -711,6 +711,40 @@ def _index_score_reduce_gaudi(
     return self.forward_native(scores, weights)
 
 
+def _dynamic_slice_copy_gaudi(self, dst, src, dim, offset, sz, offset_src):
+    assert dim == 0, "Only dim=0 supported"
+    assert src.shape[1:] == dst.shape[1:], "src and dst must have same trailing shape"
+    if dst.shape[0] == 0 or src.shape[0] == 0:
+        return dst
+
+    # Static host-int path -> single EDMA slice copy (zero scalar buffer overhead).
+    if not isinstance(offset, torch.Tensor) and not isinstance(sz, torch.Tensor):
+        return self.forward_native(dst, src, dim, offset, sz, offset_src)
+
+    # Device-scalar path -> single 24-core 256B-SIMD `slice_copy_dynamic_` launch (0 sync, 0 temp).
+    dev = dst.device
+
+    def _to_dev_scalar(val):
+        if isinstance(val, torch.Tensor):
+            t = val if val.device == dev else val.to(device=dev)
+            if t.dtype not in (torch.int32, torch.int64):
+                t = t.to(torch.int64)
+            return t.reshape(1).contiguous()
+        return torch.tensor([int(val)], device=dev, dtype=torch.int64)
+
+    off_t = _to_dev_scalar(offset)
+    sz_t = _to_dev_scalar(sz)
+    src_c = src if src.is_contiguous() else src.contiguous()
+    if dst.is_contiguous():
+        return torch.ops.gaudi.slice_copy_dynamic_(
+            dst, src_c, off_t, sz_t, bool(offset_src)
+        )
+    dst_c = dst.contiguous()
+    torch.ops.gaudi.slice_copy_dynamic_(dst_c, src_c, off_t, sz_t, bool(offset_src))
+    dst.copy_(dst_c)
+    return dst
+
+
 def _create_gaudi_dsv4_backend(runner):
     from sglang_gaudirt.compressed_attention import GaudiCompressedAttnBackend
 
@@ -733,6 +767,7 @@ def register_gaudi_ops() -> None:
     from sglang.srt.layers.attention.attention_registry import (
         register_oot_attention_backend,
     )
+    from sglang.srt.layers.dp_attention import DynamicSliceCopy
     from sglang.srt.layers.engram import EngramGather, EngramGate
     from sglang.srt.layers.layernorm import GemmaRMSNorm, RMSNorm
     from sglang.srt.layers.moe.topk import TopK
@@ -754,6 +789,9 @@ def register_gaudi_ops() -> None:
     BaseFusedOp.register_oot_forward(MhcPost, _mhc_post_gaudi, "gaudi")
     BaseFusedOp.register_oot_forward(EngramGather, _engram_gather_gaudi, "gaudi")
     BaseFusedOp.register_oot_forward(EngramGate, _engram_gate_gaudi, "gaudi")
+    BaseFusedOp.register_oot_forward(
+        DynamicSliceCopy, _dynamic_slice_copy_gaudi, "gaudi"
+    )
 
     MultiPlatformOp.register_oot_forward(RMSNorm, _rms_norm_gaudi, "gaudi")
     MultiPlatformOp.register_oot_forward(GemmaRMSNorm, _gemma_rms_norm_gaudi, "gaudi")
