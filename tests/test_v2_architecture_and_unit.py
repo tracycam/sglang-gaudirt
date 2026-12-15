@@ -877,54 +877,47 @@ def test_b22_fork_join_async_overlap_seams(monkeypatch):
             for token in required:
                 assert token in src, f"Missing {token!r} in {rel}"
 
-    # 2. Verify exact Compute->Comm Fork -> Comm(on_comm_stream=True) -> Compute -> Comm->Compute Join
-    #    sequence + self-slice copy on GaudiCommunicator.{all_gather_async, reduce_scatter_async, all_reduce_async}.
-    events = []
-    next_ev = [100]
+    # 2. Verify thin delegation to ProcessGroupGaudi.*_async (zero event/self-copy duplication in
+    #    sglang-gaudirt), fail-fast on unavailable multi-rank backend, and clean pynccl vs device_comm boundary.
+    import sglang_gaudirt.communicator as comm_mod
+    assert not hasattr(comm_mod, "_GaudiAsyncCommHandle")
 
-    import torch_gaudirt.comm as comm_mod
+    calls = []
 
-    class _FakeGaudiEvent:
-        def __init__(self, handle: int):
-            self._h = handle
+    class _FakeWork:
+        def __init__(self, tag: str):
+            self.tag = tag
+            self.waited = False
 
-        def _require_handle(self) -> int:
-            return self._h
+        def is_completed(self) -> bool:
+            return True
 
-    def _fake_comp_rec():
-        h = next_ev[0]
-        next_ev[0] += 1
-        events.append(("comp_rec", h))
-        return _FakeGaudiEvent(h)
-
-    monkeypatch.setattr(torch.gaudi, "record_event", _fake_comp_rec)
-    monkeypatch.setattr(torch.gaudi, "wait_event", lambda ev: events.append(("comp_wait", ev._require_handle())))
-    monkeypatch.setattr(comm_mod, "GaudiEvent", _FakeGaudiEvent)
+        def wait(self) -> bool:
+            self.waited = True
+            calls.append(("wait", self.tag))
+            return True
 
     class _FakePgBackend:
-        def record_event(self):
-            h = next_ev[0]
-            next_ev[0] += 1
-            events.append(("comm_rec", h))
-            return h
-
-        def wait_event(self, h):
-            events.append(("comm_wait", int(h)))
-
         def all_gather_v(self, send, recv, counts, on_comm_stream, slice_slot):
-            events.append(("ag_v", list(counts), bool(on_comm_stream)))
             return recv
 
         def reduce_scatter_v(self, send, recv, recv_counts, reduce_op, on_comm_stream, slice_slot):
-            events.append(("rs_v", list(recv_counts), str(reduce_op), bool(on_comm_stream)))
             return recv
 
         def all_to_all_v(self, send, recv, send_counts, recv_counts, on_comm_stream, slice_slot):
             return recv
 
-        def all_reduce_bf16(self, send, recv, on_comm_stream):
-            events.append(("ar_bf16", int(send.numel()), bool(on_comm_stream)))
-            return send if recv is None else recv
+        def all_gather_v_async(self, recv, send, counts, slice_slot):
+            calls.append(("ag_v_async", tuple(recv.shape), tuple(send.shape), list(counts), slice_slot))
+            return _FakeWork("ag")
+
+        def reduce_scatter_v_async(self, recv, send, recv_counts, reduce_op, slice_slot):
+            calls.append(("rs_v_async", tuple(recv.shape), tuple(send.shape), list(recv_counts), str(reduce_op), slice_slot))
+            return _FakeWork("rs")
+
+        def all_reduce_async(self, tensor, reduce_op):
+            calls.append(("ar_async", tuple(tensor.shape), str(reduce_op)))
+            return _FakeWork("ar")
 
     class _FakeGroup:
         def _get_backend(self, dev):
@@ -939,56 +932,68 @@ def test_b22_fork_join_async_overlap_seams(monkeypatch):
     assert comm.supports_native_reduce_scatter is True
     assert comm.supports_async_fork_join is True
 
-    # (a) Variable-length all_gather_async: rank 1 has 2 rows at offset 3 (sizes=[3, 2, 0, 1]).
+    # (a) Variable-length all_gather_async delegates directly to ProcessGroupGaudi.all_gather_v_async.
     local_in = torch.full((2, 8), 7.0, dtype=torch.bfloat16)
     global_out = torch.zeros((6, 8), dtype=torch.bfloat16)
-    h_ag = comm.all_gather_async(global_out, local_in, sizes=[3, 2, 0, 1])
-    # Self-slice MUST already be copied before Fork, and Join MUST NOT have fired yet.
-    assert torch.equal(global_out[3:5], local_in)
-    assert torch.all(global_out[:3] == 0)
-    events.append(("shared_expert_compute",))
-    h_ag.wait()
-    h_ag.wait()  # idempotent
-    assert events == [
-        ("comp_rec", 100),
-        ("comm_wait", 100),
-        ("ag_v", [24, 16, 0, 8], True),
-        ("comm_rec", 101),
+    w_ag = comm.all_gather_async(global_out, local_in, sizes=[3, 2, 0, 1])
+    calls.append(("shared_expert_compute",))
+    w_ag.wait()
+    assert calls == [
+        ("ag_v_async", (6, 8), (2, 8), [24, 16, 0, 8], None),
         ("shared_expert_compute",),
-        ("comp_wait", 101),
+        ("wait", "ag"),
     ]
 
-    # (b) 1-phase In-NIC BF16 reduce_scatter_async: rank 1 seeds self-shard from rows [3:5].
-    events.clear()
+    # (b) reduce_scatter_async delegates directly to ProcessGroupGaudi.reduce_scatter_v_async.
+    calls.clear()
     global_in = torch.arange(6 * 8, dtype=torch.bfloat16).view(6, 8)
     local_out = torch.zeros((2, 8), dtype=torch.bfloat16)
-    h_rs = comm.reduce_scatter_async(local_out, global_in, op=dist.ReduceOp.SUM, sizes=[3, 2, 0, 1])
-    assert torch.equal(local_out, global_in[3:5])
-    events.append(("tbo_other_ubatch_compute",))
-    h_rs.wait()
-    assert events == [
-        ("comp_rec", 102),
-        ("comm_wait", 102),
-        ("rs_v", [24, 16, 0, 8], "sum", True),
-        ("comm_rec", 103),
+    w_rs = comm.reduce_scatter_async(local_out, global_in, op=dist.ReduceOp.SUM, sizes=[3, 2, 0, 1])
+    calls.append(("tbo_other_ubatch_compute",))
+    w_rs.wait()
+    assert calls == [
+        ("rs_v_async", (2, 8), (6, 8), [24, 16, 0, 8], "sum", None),
         ("tbo_other_ubatch_compute",),
-        ("comp_wait", 103),
+        ("wait", "rs"),
     ]
 
-    # (c) In-place BF16 SUM all_reduce_async (TP+EP SharedExpert || Post-Experts AllReduce).
-    events.clear()
+    # (c) all_reduce_async delegates directly to ProcessGroupGaudi.all_reduce_async.
+    calls.clear()
     routed_out = torch.ones((4, 8), dtype=torch.bfloat16)
-    h_ar = comm.all_reduce_async(routed_out, op=dist.ReduceOp.SUM)
-    events.append(("shared_expert_compute",))
-    h_ar.wait()
-    assert events == [
-        ("comp_rec", 104),
-        ("comm_wait", 104),
-        ("ar_bf16", 32, True),
-        ("comm_rec", 105),
+    w_ar = comm.all_reduce_async(routed_out, op=dist.ReduceOp.SUM)
+    calls.append(("shared_expert_compute",))
+    w_ar.wait()
+    assert calls == [
+        ("ar_async", (4, 8), "sum"),
         ("shared_expert_compute",),
-        ("comp_wait", 105),
+        ("wait", "ar"),
     ]
+
+    # (d) Multi-rank unavailable backend MUST fail fast (zero silent local-copy downgrade!).
+    class _BrokenGroup:
+        def _get_backend(self, dev):
+            return None
+
+    broken = GaudiCommunicator(group=_BrokenGroup(), device=torch.device("cpu"), group_name="broken")
+    assert broken.available is False
+    for fn in (
+        lambda: broken.all_gather_async(global_out, local_in, sizes=[3, 2, 0, 1]),
+        lambda: broken.reduce_scatter_async(local_out, global_in, sizes=[3, 2, 0, 1]),
+        lambda: broken.all_reduce_async(routed_out),
+    ):
+        with pytest.raises(RuntimeError, match="unavailable"):
+            fn()
+
+    # (e) Capability boundary in parallel_state.py: get_available_pynccl_comm() must NOT return device_comm.
+    pstate_path = oot_root / "distributed" / "parallel_state.py"
+    if pstate_path.exists():
+        pstate_src = pstate_path.read_text(encoding="utf-8")
+        assert "def require_device_comm(" in pstate_src
+        # Extract get_available_pynccl_comm body and confirm it checks self.pynccl_comm only.
+        idx_fn = pstate_src.index("def get_available_pynccl_comm(")
+        snippet = pstate_src[idx_fn : idx_fn + 300]
+        assert "self.pynccl_comm" in snippet
+        assert "get_available_device_comm" not in snippet
 
 
 def test_b23_paged_indexer_and_no_kv_buckets(monkeypatch) -> None:
