@@ -31,7 +31,7 @@ SGLang 1.0.0 的解码元数据使用 MAX_SEQ_LEN_FOR_CAPTURE。设备录图状�
 
 ## 注册与同步审计
 
-插件只向 HookRegistry 登记定义所在的符号。正式版会传播导入别名。实际解析的 19 个目标各登记一次。移除全局 CUDA 函数替换、复制的 Worker 和重复别名。草稿图选择与扩展槽位走平台接口。128K 列请求表使用设备端变长写入，1、16、48 个请求的隔离中位耗时分别从 93.85、441.19、1202.11 µs 降至 17.64、17.63、17.98 µs。
+插件通过 `PlatformCapabilities`、`BaseFusedOp.register_oot_forward`、`register_oot_attention_backend`、`register_oot_attention_wrapper` 与 `register_oot_draft_attention_backend` 接入上游正式扩展点，全仓保持 `HookRegistry == 0`，无运行时猴子补丁。草稿图选择与扩展槽位走平台与注册表接口。128K 列请求表使用设备端变长写入，1、16、48 个请求的隔离中位耗时分别从 93.85、441.19、1202.11 µs 降至 17.64、17.63、17.98 µs。
 
 完整推测解码还有阻塞点。分叉树构造、部分贪心检查、随机验证和非连续接受槽位整理仍有主机读回。插件的 `init_backend` 对当前进程设置强制 eager 编译策略。不能由注册成功推出整条解码路径无同步。当前设备构建用 PyTorch 2.11.0a0，原版 wheel 声明 2.14.1。还没有八卡整模服务、生成质量或端到端吞吐的验收结果。
 

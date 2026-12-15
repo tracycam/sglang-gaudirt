@@ -4,8 +4,8 @@
 Dependency tiers:
   1. Pure-stdlib boundary & AST syntax guards (always run, zero torch/sglang needed).
   2. Pure-PyTorch speculative & helper math tests (run whenever `torch` + `numpy` are installed).
-  3. SGLang OOT contract tests (run whenever upstream `sglang` with `SRTPlatform` +
-     `HookRegistry` is installed; cleanly skipped in minimal host CI without SGLang).
+  3. SGLang OOT contract tests (run whenever upstream `sglang` with `SRTPlatform`
+     and `BaseFusedOp` is installed; cleanly skipped in minimal host CI without SGLang).
 """
 
 from __future__ import annotations
@@ -29,7 +29,7 @@ def _require_sglang_oot():
     _require_torch()
     try:
         importlib.import_module("sglang.srt.platforms.interface")
-        importlib.import_module("sglang.srt.plugins.hook_registry")
+        importlib.import_module("sglang.kernels.fused_op")
         importlib.import_module("sglang.srt.model_executor.forward_batch_info")
     except Exception as exc:
         pytest.skip(
@@ -50,6 +50,7 @@ def test_zero_legacy_debt_boundaries() -> None:
         r"\bdeepseek_v4\b",
         r"\bDeepseekV4\b",
         r"\bsys\.modules\b",
+        r"\bHookRegistry\b",
         r"\bimport\s+sgl_kernel\b",
         r"\bfrom\s+sgl_kernel\b",
     ]
@@ -213,13 +214,14 @@ def test_paged_allocator_extend_and_decode_exact_on_cpu() -> None:
     assert alloc.alloc_extend(oom_pre, oom_pre, oom_seq, oom_seq, torch.tensor([-1]), 160) is None
 
 
-def test_gdn_qkvzba_split_hooks_math() -> None:
+def test_gdn_qkvzba_split_oot_math() -> None:
     _require_sglang_oot()
     torch = _require_torch()
-    from sglang_gaudirt.plugins import (
-        _hook_fused_qkvzba_split_contiguous,
-        _hook_fused_qkvzba_split_interleaved,
+    from sglang.kernels.ops.attention.triton_gdn_fused_proj import (
+        fused_qkvzba_split_reshape_cat,
+        fused_qkvzba_split_reshape_cat_contiguous,
     )
+    from sglang_gaudirt.ops import _gaudi_fused_qkvzba_split_contiguous
 
     T, Hk, Hv, Dk, Dv = 5, 4, 8, 16, 16
     q = torch.randn(T, Hk * Dk)
@@ -229,39 +231,115 @@ def test_gdn_qkvzba_split_hooks_math() -> None:
     b = torch.randn(T, Hv)
     a = torch.randn(T, Hv)
 
-    # Contiguous format (Qwen3.5): [all_q | all_k | all_v | all_z], [all_b | all_a]
+    # Contiguous format: [all_q | all_k | all_v | all_z], [all_b | all_a]
     mixed_qkvz_c = torch.cat([q, k, v, z], dim=-1)
     mixed_ba_c = torch.cat([b, a], dim=-1)
-    # Verify non-gaudi passes through to original_fn unchanged.
-    called = []
-    _hook_fused_qkvzba_split_contiguous(
-        lambda *args: called.append(args), mixed_qkvz_c, mixed_ba_c, Hk, Hv, Dk, Dv
+    mq_ref, z_ref, b_ref, a_ref = fused_qkvzba_split_reshape_cat_contiguous(
+        mixed_qkvz_c, mixed_ba_c, Hk, Hv, Dk, Dv
     )
-    assert len(called) == 1
+    mq_g, z_g, b_g, a_g = _gaudi_fused_qkvzba_split_contiguous(
+        None, mixed_qkvz_c, mixed_ba_c, Hk, Hv, Dk, Dv
+    )
+    assert torch.equal(mq_ref, torch.cat([q, k, v], dim=-1))
+    assert torch.equal(mq_g, mq_ref)
+    assert torch.equal(z_g, z_ref)
+    assert torch.equal(b_g, b_ref)
+    assert torch.equal(a_g, a_ref)
 
-    # Verify the pure PyTorch splitting math matches reference for both layouts.
-    qkv_dim = Hk * Dk * 2 + Hv * Dv
-    z_dim = Hv * Dv
-    mq, zf = torch.split(mixed_qkvz_c, [qkv_dim, z_dim], dim=-1)
-    assert torch.equal(mq, torch.cat([q, k, v], dim=-1))
-    assert torch.equal(zf.view(T, Hv, Dv), z.view(T, Hv, Dv))
-
-    # Interleaved format (Qwen3-Next): per-qk-group [q_g, k_g, v_g, z_g]
+    # Interleaved format: per-qk-group [q_g, k_g, v_g, z_g]
     v_per_g = Hv // Hk
     q_g = q.view(T, Hk, Dk)
     k_g = k.view(T, Hk, Dk)
     v_g = v.view(T, Hk, v_per_g * Dv)
-    z_g = z.view(T, Hk, v_per_g * Dv)
-    mixed_qkvz_i = torch.cat([q_g, k_g, v_g, z_g], dim=-1).reshape(T, -1)
-    b_g = b.view(T, Hk, v_per_g)
-    a_g = a.view(T, Hk, v_per_g)
-    mixed_ba_i = torch.cat([b_g, a_g], dim=-1).reshape(T, -1)
-
-    called_i = []
-    _hook_fused_qkvzba_split_interleaved(
-        lambda *args: called_i.append(args), mixed_qkvz_i, mixed_ba_i, Hk, Hv, Dk, Dv
+    z_g_in = z.view(T, Hk, v_per_g * Dv)
+    mixed_qkvz_i = torch.cat([q_g, k_g, v_g, z_g_in], dim=-1).reshape(T, -1)
+    b_g_in = b.view(T, Hk, v_per_g)
+    a_g_in = a.view(T, Hk, v_per_g)
+    mixed_ba_i = torch.cat([b_g_in, a_g_in], dim=-1).reshape(T, -1)
+    mq_i, z_i, b_i, a_i = fused_qkvzba_split_reshape_cat(
+        mixed_qkvz_i, mixed_ba_i, Hk, Hv, Dk, Dv
     )
-    assert len(called_i) == 1
+    assert torch.equal(mq_i, mq_ref)
+    assert torch.equal(z_i, z_ref)
+    assert torch.equal(b_i, b_ref)
+    assert torch.equal(a_i, a_ref)
+
+
+def test_zero_hook_registry_and_official_oot_registrations() -> None:
+    """Assert 0 runtime HookRegistry entries and full official OOT registration coverage."""
+    _require_sglang_oot()
+    from sglang.kernels.fused_op import BaseFusedOp
+    from sglang.kernels.ops.attention.fla.fused_norm_gate import FusedRMSNormGated
+    from sglang.kernels.ops.attention.fla.layernorm_gated import RMSNorm as GatedRMSNorm
+    from sglang.kernels.ops.attention.triton_gdn_fused_proj import (
+        FusedQkvzbaSplitReshapeCat,
+        FusedQkvzbaSplitReshapeCatContiguous,
+    )
+    from sglang.kernels.ops.elementwise.elementwise import FusedSigmoidMul
+    from sglang.kernels.ops.sampling.renorm import TopKRenormProb, TopPRenormProb
+    from sglang.kernels.ops.speculative.cache_locs import (
+        AssignDraftCacheLocsContiguous,
+    )
+    from sglang.kernels.ops.speculative.eagle import (
+        FillAcceptOutCacheLoc,
+        FillBonusTokens,
+    )
+    from sglang.kernels.ops.speculative.gather_spec_extras import GatherSpecExtras
+    from sglang.kernels.ops.speculative.reject_sampling import ChainSpeculativeSampling
+    from sglang.kernels.ops.speculative.spec_tree import VerifyTreeGreedy
+    from sglang.kernels.ops.speculative.verify_sampling import (
+        TreeSpeculativeSamplingTargetOnly,
+    )
+    from sglang.srt.layers.attention.attention_registry import (
+        OOT_ATTENTION_BACKENDS,
+        OOT_ATTENTION_WRAPPERS,
+        OOT_DRAFT_ATTENTION_BACKENDS,
+    )
+    from sglang.srt.mem_cache.allocation import AssignReqToTokenPool
+    from sglang.srt.plugins.hook_registry import HookRegistry
+    from sglang.srt.speculative.eagle_utils import BuildTreeKernelEfficient
+    from sglang.srt.speculative.spec_utils import MoveAcceptTokensToTargetKVCache
+    from sglang_gaudirt import register_plugins
+    from sglang_gaudirt.ops import register_gaudi_ops
+    from sglang_gaudirt.platform import GaudiSRTPlatform
+
+    register_plugins()
+    register_gaudi_ops()
+
+    # Zero runtime HookRegistry monkey-patches are allowed in sglang-gaudirt.
+    assert sum(len(v) for v in HookRegistry._hooks.values()) == 0
+
+    plat = GaudiSRTPlatform()
+    assert plat.capabilities.supports_triton is False
+    assert plat.capabilities.mamba_conv_window_dedup is False
+
+    assert "dsv4" in OOT_ATTENTION_BACKENDS.get("gaudi", {})
+    assert "gaudi" in OOT_ATTENTION_WRAPPERS
+    for name in ("gaudi", "dsv4"):
+        entry = OOT_DRAFT_ATTENTION_BACKENDS.get("gaudi", {}).get(name, {})
+        assert "decode" in entry and "extend" in entry
+
+    gaudi_ops = BaseFusedOp._oot_forward_registry.get("gaudi", {})
+    for op_cls in (
+        GatedRMSNorm,
+        FusedRMSNormGated,
+        FusedSigmoidMul,
+        FusedQkvzbaSplitReshapeCatContiguous,
+        FusedQkvzbaSplitReshapeCat,
+        AssignReqToTokenPool,
+        AssignDraftCacheLocsContiguous,
+        FillBonusTokens,
+        FillAcceptOutCacheLoc,
+        GatherSpecExtras,
+        VerifyTreeGreedy,
+        BuildTreeKernelEfficient,
+        MoveAcceptTokensToTargetKVCache,
+        ChainSpeculativeSampling,
+        TreeSpeculativeSamplingTargetOnly,
+        TopKRenormProb,
+        TopPRenormProb,
+    ):
+        assert op_cls in gaudi_ops, f"Missing BaseFusedOp OOT registration for {op_cls.__name__}"
 
 
 def test_platform_contract_metadata() -> None:
@@ -715,6 +793,7 @@ def test_engram_host_table_2mib_alignment_and_pmmu_lifecycle() -> None:
 
 def test_b20_dynamic_slice_copy_base_fused_op():
     """Verify DynamicSliceCopy replaces memcpy_torch via official BaseFusedOp."""
+    _require_sglang_oot()
     import torch
     from sglang.kernels.fused_op import BaseFusedOp
     from sglang.srt.layers import dp_attention
@@ -765,6 +844,7 @@ def test_b20_dynamic_slice_copy_base_fused_op():
 def test_b21_gaudi_communicator_and_zero_padding_parallel_state(monkeypatch):
     """Verify SRTPlatform.create_device_communicator, GaudiCommunicator variable-length RDMA
     dispatch, and removal of max(sizes) padding fallback in parallel_state.py."""
+    _require_sglang_oot()
     torch = _require_torch()
     import torch.distributed as dist
     from sglang.srt.platforms.interface import SRTPlatform
@@ -845,6 +925,7 @@ def test_b21_gaudi_communicator_and_zero_padding_parallel_state(monkeypatch):
 def test_b22_fork_join_async_overlap_seams(monkeypatch):
     """Verify B2.2 Fork-Join HW SOB async overlap ordering on GaudiCommunicator and
     SGLang DP/TBO/MoE transport seams (zero torch.cuda hardcodes, exact self-slice + Fork -> Comm -> Compute -> Join)."""
+    _require_sglang_oot()
     torch = _require_torch()
     import types
     import torch.distributed as dist

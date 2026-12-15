@@ -51,8 +51,8 @@ def register_plugins() -> None:
     """Entry point for `sglang.srt.plugins`.
 
     Idempotently registers CLI choices (`gaudi` attention & sampling backends)
-    and installs minimal audited `HookRegistry` entries for upstream SGLang
-    non-OOT Triton call sites.
+    and wires all Gaudi2 official OOT `BaseFusedOp` / `MultiPlatformOp` /
+    attention registry extensions with zero runtime monkey-patches.
     """
     global _PLUGINS_REGISTERED
     if _PLUGINS_REGISTERED:
@@ -66,9 +66,9 @@ def register_plugins() -> None:
     if "gaudi" not in ATTENTION_BACKEND_CHOICES:
         add_attention_backend_choices(["gaudi"])
 
-    from sglang_gaudirt.plugins import register_gaudi_hooks
+    from sglang_gaudirt.ops import register_gaudi_ops
     from sglang_gaudirt.sampler import register_gaudi_sampler
 
     register_gaudi_sampler()
-    register_gaudi_hooks()
+    register_gaudi_ops()
     _PLUGINS_REGISTERED = True

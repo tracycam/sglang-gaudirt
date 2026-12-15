@@ -24,7 +24,7 @@ def gaudi():
     cuda = (torch.cuda.empty_cache, torch.cuda.synchronize)
     register_plugins()
     register_gaudi_ops()
-    HookRegistry.apply_hooks()
+    assert sum(len(v) for v in HookRegistry._hooks.values()) == 0
     assert cuda == (torch.cuda.empty_cache, torch.cuda.synchronize)
     assert current_platform.get_dispatch_key_name() == "gaudi"
     return f"gaudi:{selected}"
@@ -109,3 +109,313 @@ def test_packed_request_table_update(gaudi):
     ref[2, 63:66] = torch.arange(3)
     ref[0, 126:] = torch.arange(3, 5)
     assert torch.equal(table.cpu(), ref)
+
+
+def test_official_oot_seams_on_silicon(gaudi, router_context):
+    """Exercise all migrated BaseFusedOp / PlatformCapabilities seams on Gaudi2 with 0 hooks."""
+    from sglang.kernels.ops.attention.fla.fused_norm_gate import FusedRMSNormGated
+    from sglang.kernels.ops.attention.triton_gdn_fused_proj import (
+        fused_qkvzba_split_reshape_cat,
+        fused_qkvzba_split_reshape_cat_contiguous,
+    )
+    from sglang.kernels.ops.speculative.eagle import (
+        fill_accept_out_cache_loc_func,
+        fill_bonus_tokens_func,
+    )
+    from sglang.kernels.ops.speculative.gather_spec_extras import gather_spec_extras
+    from sglang.kernels.ops.speculative.reject_sampling import (
+        chain_speculative_sampling_triton,
+    )
+    from sglang.kernels.ops.speculative.spec_tree import verify_tree_greedy_func
+    from sglang.kernels.ops.speculative.verify_sampling import (
+        tree_speculative_sampling_target_only,
+    )
+    from sglang.srt.layers.sampling_renorm import top_k_renorm_prob, top_p_renorm_prob
+    from sglang.srt.mem_cache.allocation import get_last_loc
+    from sglang.srt.speculative.eagle_utils import build_tree_kernel_efficient
+
+    # 1. get_last_loc via PlatformCapabilities.supports_triton == False
+    table = torch.arange(32, dtype=torch.int32).view(2, 16).to(gaudi)
+    req_ids = torch.tensor([1, 0], dtype=torch.int64, device=gaudi)
+    prefix_lens = torch.tensor([4, 0], dtype=torch.int64, device=gaudi)
+    last_loc = get_last_loc(table, req_ids, prefix_lens)
+    assert last_loc.cpu().tolist() == [19, -1]
+
+    # 2. FusedRMSNormGated via BaseFusedOp
+    norm = FusedRMSNormGated(64, eps=1e-6, activation="swish", device=gaudi, dtype=torch.bfloat16)
+    torch.nn.init.ones_(norm.weight)
+    x = torch.ones((4, 64), dtype=torch.bfloat16, device=gaudi)
+    g = torch.zeros((4, 64), dtype=torch.bfloat16, device=gaudi)
+    y = norm(x, g)
+    assert y.shape == (4, 64)
+    assert torch.allclose(y.cpu().float(), torch.zeros(4, 64), atol=1e-2)
+
+    # 3. GDN QKVZ/BA split ops via BaseFusedOp
+    T, Hk, Hv, Dk, Dv = 2, 2, 4, 8, 8
+    qkvz = torch.arange(T * (Hk * Dk * 2 + Hv * Dv * 2), dtype=torch.bfloat16, device=gaudi).view(T, -1)
+    ba = torch.arange(T * Hv * 2, dtype=torch.bfloat16, device=gaudi).view(T, -1)
+    mq_c, z_c, b_c, a_c = fused_qkvzba_split_reshape_cat_contiguous(qkvz, ba, Hk, Hv, Dk, Dv)
+    assert mq_c.shape == (T, Hk * Dk * 2 + Hv * Dv) and z_c.shape == (T, Hv, Dv)
+    mq_i, z_i, b_i, a_i = fused_qkvzba_split_reshape_cat(qkvz, ba, Hk, Hv, Dk, Dv)
+    assert mq_i.shape == mq_c.shape and z_i.shape == z_c.shape and b_i.shape == (T, Hv) and a_i.shape == (T, Hv)
+
+    # 4. fill_bonus_tokens_func, fill_accept_out_cache_loc_func, gather_spec_extras
+    acc_tok = torch.tensor([[10, 11, 12], [20, 21, 22]], dtype=torch.int32, device=gaudi)
+    acc_len = torch.tensor([2, 3], dtype=torch.int32, device=gaudi)
+    bonus = torch.zeros((2,), dtype=torch.int32, device=gaudi)
+    fill_bonus_tokens_func(acc_tok, acc_len, bonus, 3, 2)
+    assert bonus.cpu().tolist() == [11, 22]
+
+    acc_idx = torch.tensor([[0, 1, -1], [3, -1, -1]], dtype=torch.int32, device=gaudi)
+    out_loc = torch.tensor([100, 101, 102, 103, 104, 105], dtype=torch.int64, device=gaudi)
+    compact = torch.zeros((6,), dtype=torch.int64, device=gaudi)
+    fill_accept_out_cache_loc_func(acc_idx, out_loc, compact, 6)
+    assert compact[:3].cpu().tolist() == [100, 101, 103]
+
+    idx = torch.tensor([1, 0], dtype=torch.int32, device=gaudi)
+    tp_b = torch.tensor([[1.0, 2.0], [3.0, 4.0]], dtype=torch.float32, device=gaudi)
+    ti_b = torch.tensor([[5, 6], [7, 8]], dtype=torch.int64, device=gaudi)
+    ot_b = torch.tensor([9, 10], dtype=torch.int64, device=gaudi)
+    tp_g, ti_g, ot_g, hs_g = gather_spec_extras(idx, tp_b, ti_b, ot_b, None)
+    assert ot_g.cpu().tolist() == [10, 9] and hs_g is None and ti_g.cpu().tolist() == [[7, 8], [5, 6]]
+
+    # 5. build_tree_kernel_efficient & verify_tree_greedy_func
+    bonus_t = torch.tensor([5, 1], dtype=torch.int64, device=gaudi)
+    draft_t = torch.tensor([[6, 7], [2, 3]], dtype=torch.int64, device=gaudi)
+    seq_t = torch.tensor([10, 20], dtype=torch.int64, device=gaudi)
+    parent_l = torch.empty((2, 0), dtype=torch.int64, device=gaudi)
+    top_idx = torch.tensor([[0, 1], [0, 1]], dtype=torch.int64, device=gaudi)
+    _, pos_t, r_idx, r_nxt, r_sib, d_out = build_tree_kernel_efficient(
+        bonus_t, parent_l, top_idx, draft_t, seq_t, 30, 1, 2, 3
+    )
+    assert pos_t.cpu().tolist() == [10, 11, 12, 20, 21, 22]
+    assert d_out.cpu().tolist() == [5, 6, 7, 1, 2, 3]
+
+    pred = torch.zeros((6,), dtype=torch.int32, device=gaudi)
+    acc_i = torch.full((2, 3), -1, dtype=torch.int32, device=gaudi)
+    acc_n = torch.zeros((2,), dtype=torch.int32, device=gaudi)
+    tgt = torch.tensor([[6, 99, 0], [42, 0, 0]], dtype=torch.int64, device=gaudi)
+    verify_tree_greedy_func(
+        pred, acc_i, acc_n, d_out.view(2, 3), r_idx, r_nxt, r_sib, tgt
+    )
+    assert acc_n.cpu().tolist() == [1, 0]
+
+    # 6. top_k_renorm_prob, top_p_renorm_prob, tree/chain speculative sampling
+    assert top_k_renorm_prob is not None and top_p_renorm_prob is not None
+    assert tree_speculative_sampling_target_only is not None
+    probs = torch.tensor([[0.5, 0.3, 0.15, 0.05]], dtype=torch.float32, device=gaudi)
+    pk = top_k_renorm_prob(probs, torch.tensor([2], device=gaudi))
+    pp = top_p_renorm_prob(probs, torch.tensor([0.75], device=gaudi))
+    assert torch.allclose(pk.cpu(), torch.tensor([[0.625, 0.375, 0.0, 0.0]]), atol=1e-5)
+    assert torch.allclose(pp.cpu(), torch.tensor([[0.625, 0.375, 0.0, 0.0]]), atol=1e-5)
+
+    tp_s = torch.zeros((1, 3, 4), dtype=torch.float32, device=gaudi)
+    tp_s[0, 0, 1] = 1.0
+    tp_s[0, 1, 2] = 1.0
+    tp_s[0, 2, 3] = 1.0
+    dp_s = torch.zeros_like(tp_s)
+    sp = torch.zeros((3,), dtype=torch.int32, device=gaudi)
+    sa = torch.full((1, 3), -1, dtype=torch.int32, device=gaudi)
+    sn = torch.zeros((1,), dtype=torch.int32, device=gaudi)
+    tree_speculative_sampling_target_only(
+        predicts=sp,
+        accept_index=sa,
+        accept_token_num=sn,
+        candidates=torch.tensor([[0, 1, 2]], dtype=torch.int64, device=gaudi),
+        retrive_index=r_idx[:1],
+        retrive_next_token=r_nxt[:1],
+        retrive_next_sibling=r_sib[:1],
+        uniform_samples=torch.full((1, 3), 0.5, dtype=torch.float32, device=gaudi),
+        uniform_samples_for_final_sampling=torch.tensor([0.5], dtype=torch.float32, device=gaudi),
+        target_probs=tp_s,
+        draft_probs=dp_s,
+        threshold_single=1.0,
+        threshold_acc=1.0,
+        deterministic=True,
+    )
+    assert sn.cpu().tolist() == [2]
+    assert sp[sa[0, :3].to(torch.int64)].cpu().tolist() == [1, 2, 3]
+
+    # Chain rejection sampling via ChainSpeculativeSampling BaseFusedOp
+    dp_chain = tp_s[:, :2, :].clone()
+    sp2 = torch.zeros((3,), dtype=torch.int32, device=gaudi)
+    sa2 = torch.full((1, 3), -1, dtype=torch.int32, device=gaudi)
+    sn2 = torch.zeros((1,), dtype=torch.int32, device=gaudi)
+    chain_speculative_sampling_triton(
+        sp2,
+        sa2,
+        sn2,
+        torch.tensor([[0, 1, 2]], dtype=torch.int64, device=gaudi),
+        r_idx[:1],
+        r_nxt[:1],
+        r_sib[:1],
+        torch.full((1, 3), 0.5, dtype=torch.float32, device=gaudi),
+        torch.tensor([0.5], dtype=torch.float32, device=gaudi),
+        tp_s,
+        dp_chain,
+        1.0,
+        1.0,
+        True,
+    )
+    assert sn2.cpu().tolist() == [2]
+    assert sp2[sa2[0, :3].to(torch.int64)].cpu().tolist() == [1, 2, 3]
+
+
+def test_draft_factory_wrapper_and_move_accept_seams(gaudi, router_context):
+    """Exercise DraftBackendFactory, attn_backend_wrapper, and MoveAcceptTokensToTargetKVCache."""
+    from types import SimpleNamespace
+    from sglang.srt.layers.attention.attention_registry import attn_backend_wrapper
+    from sglang.srt.speculative.draft_utils import DraftBackendFactory
+    from sglang.srt.speculative.spec_utils import move_accept_tokens_to_target_kvcache
+    from sglang_gaudirt.attention import GaudiAttnBackend, GaudiMultiStepDraftBackend
+
+    # 1. DraftBackendFactory via register_oot_draft_attention_backend (no HookRegistry)
+    fake_runner = SimpleNamespace(
+        device=gaudi,
+        draft_attention_backend="gaudi",
+        server_args=SimpleNamespace(
+            page_size=16,
+            context_length=256,
+            max_running_requests=8,
+            speculative_num_draft_tokens=4,
+            speculative_eagle_topk=1,
+            speculative_num_steps=3,
+        ),
+        model_config=SimpleNamespace(
+            context_len=256,
+            hf_config=SimpleNamespace(),
+            hf_text_config=SimpleNamespace(),
+            get_num_kv_heads=lambda _tp: 4,
+            head_dim=128,
+            num_attention_heads=16,
+            sliding_window_size=None,
+            is_encoder_decoder=False,
+        ),
+        tp_size=1,
+        page_size=16,
+        kv_cache_dtype=torch.bfloat16,
+        req_to_token_pool=SimpleNamespace(
+            size=8,
+            max_context_len=256,
+            req_to_token=torch.zeros((8, 256), dtype=torch.int32, device=gaudi),
+            mamba_pool=None,
+        ),
+        token_to_kv_pool=SimpleNamespace(page_size=16),
+        is_draft_worker=True,
+    )
+    factory = DraftBackendFactory(fake_runner, topk=1, speculative_num_steps=3)
+    dec_be = factory.create_decode_backend()
+    assert isinstance(dec_be, GaudiMultiStepDraftBackend)
+    ext_be = factory.create_draft_extend_backend()
+    assert isinstance(ext_be, GaudiAttnBackend)
+
+    # 2. attn_backend_wrapper via register_oot_attention_wrapper for hybrid GDN draft worker
+    from sglang.srt.configs.qwen3_next import Qwen3NextConfig
+
+    gdn_cfg = Qwen3NextConfig(
+        num_hidden_layers=2,
+        hidden_size=256,
+        intermediate_size=512,
+        num_attention_heads=4,
+        num_key_value_heads=2,
+    )
+    fake_runner.model_config.hf_config = gdn_cfg
+    fake_runner.model_config.hf_text_config = gdn_cfg
+    wrapped = attn_backend_wrapper(fake_runner, ext_be)
+    assert wrapped is ext_be
+
+    # 3. MambaPool conv-window dedup capability is declaratively disabled for OOT Gaudi
+    from sglang.srt.platforms import current_platform
+
+    assert current_platform.is_out_of_tree()
+    assert current_platform.capabilities.mamba_conv_window_dedup is False
+
+    # 4. Upstream eagle_sample runs natively on Gaudi (greedy + stochastic target-only)
+    from sglang.srt.model_executor.forward_mode import ForwardMode
+    from sglang.srt.runtime_context import get_parallel
+    from sglang.srt.speculative.eagle_utils import eagle_sample
+
+    logits = torch.tensor(
+        [[0.0, 10.0, 0.0, 0.0], [0.0, 0.0, 10.0, 0.0], [0.0, 0.0, 0.0, 10.0]],
+        dtype=torch.float32,
+        device=gaudi,
+    )
+    verify_in = SimpleNamespace(
+        draft_token=torch.tensor([0, 1, 2], dtype=torch.int64, device=gaudi),
+        draft_token_num=3,
+        max_tree_depth=3,
+        tree_topk=1,
+        retrieve_index=torch.tensor([[0, 1, 2]], dtype=torch.int64, device=gaudi),
+        retrieve_next_token=torch.tensor([[1, 2, -1]], dtype=torch.int64, device=gaudi),
+        retrieve_next_sibling=torch.tensor([[-1, -1, -1]], dtype=torch.int64, device=gaudi),
+        draft_probs=None,
+    )
+    verify_in.retrieve_next_token._gaudi_is_linear_chain = True
+    logits_out = SimpleNamespace(next_token_logits=logits, next_token_logits_vocab_shard=None)
+    with get_parallel().override(tp_group=SimpleNamespace(world_size=1)):
+        for is_greedy in (True, False):
+            s_info = SimpleNamespace(
+                is_all_greedy=is_greedy,
+                acc_additive_penalties=None,
+                acc_scaling_penalties=None,
+                logit_bias=None,
+                has_watermark_candidates=False,
+                sampling_seed=None,
+                need_min_p_sampling=False,
+                need_top_k_sampling=not is_greedy,
+                need_top_p_sampling=not is_greedy,
+                temperatures=torch.tensor([[1.0]], dtype=torch.float32, device=gaudi),
+                top_ks=torch.tensor([2], dtype=torch.int32, device=gaudi),
+                top_ps=torch.tensor([0.95], dtype=torch.float32, device=gaudi),
+            )
+            b_sample = SimpleNamespace(
+                device=gaudi,
+                is_idle=False,
+                forward_mode=ForwardMode.TARGET_VERIFY,
+                seq_lens=torch.tensor([10], dtype=torch.int32, device=gaudi),
+                sampling_info=s_info,
+                return_logprob=False,
+            )
+            pred_s, acc_len_s, acc_idx_s = eagle_sample(verify_in, b_sample, logits_out)
+            assert acc_len_s.cpu().tolist() == [3]
+            assert pred_s[acc_idx_s[0].to(torch.int64)].cpu().tolist() == [1, 2, 3]
+
+    # 5. move_accept_tokens_to_target_kvcache via MoveAcceptTokensToTargetKVCache BaseFusedOp
+    moved = []
+
+    class _FakeKV:
+        def move_kv_cache(self, tgt, src):
+            moved.append((tgt.cpu().tolist(), src.cpu().tolist()))
+
+    class _FakeAlloc:
+        def get_kvcache(self):
+            return _FakeKV()
+
+    batch = SimpleNamespace(
+        device=gaudi,
+        seq_lens=torch.tensor([4], dtype=torch.int32, device=gaudi),
+        req_pool_indices=torch.tensor([0], dtype=torch.int64, device=gaudi),
+        out_cache_loc=torch.tensor([10, 11, 12], dtype=torch.int64, device=gaudi),
+        req_to_token_pool=SimpleNamespace(
+            req_to_token=torch.arange(16, dtype=torch.int32, device=gaudi).view(1, 16)
+        ),
+        spec_info=SimpleNamespace(tree_topk=1),
+    )
+    # Linear chain fast path: 0-copy no-op
+    move_accept_tokens_to_target_kvcache(
+        batch,
+        torch.tensor([[0, 1, -1]], dtype=torch.int32, device=gaudi),
+        torch.tensor([1], dtype=torch.int32, device=gaudi),
+        _FakeAlloc(),
+    )
+    assert moved == []
+
+    # General tree (topk > 1): dispatches non-contiguous slots to move_kv_cache
+    batch.spec_info = SimpleNamespace(tree_topk=2)
+    move_accept_tokens_to_target_kvcache(
+        batch,
+        torch.tensor([[0, 2, -1]], dtype=torch.int32, device=gaudi),
+        torch.tensor([1], dtype=torch.int32, device=gaudi),
+        _FakeAlloc(),
+    )
+    assert moved == [([4, 5], [10, 12])]

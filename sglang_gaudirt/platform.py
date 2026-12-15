@@ -317,9 +317,6 @@ class GaudiSRTPlatform(SRTPlatform):
         from sglang_gaudirt import register_plugins
 
         register_plugins()
-        from sglang.srt.plugins.hook_registry import HookRegistry
-
-        HookRegistry.apply_hooks()
 
     def init_backend(self) -> None:
         if self._backend_initialized:
@@ -336,10 +333,6 @@ class GaudiSRTPlatform(SRTPlatform):
         # workers so decorated upstream helpers (e.g. vision RoPE) run natively.
         if hasattr(torch, "compiler") and hasattr(torch.compiler, "set_stance"):
             torch.compiler.set_stance("force_eager")
-        # Apply HookRegistry entries in worker processes spawned directly without CLI boot.
-        from sglang.srt.plugins.hook_registry import HookRegistry
-
-        HookRegistry.apply_hooks()
         self._backend_initialized = True
 
     def start_hardware_profile(

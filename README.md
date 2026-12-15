@@ -17,11 +17,10 @@ The plugin targets the [SGLang 1.0.0 release](https://github.com/sgl-project/sgl
 | `sglang_gaudirt/kv_pool.py` | `GaudiMHATokenToKVPool` (HND `[num_pages, H_kv, P, D]`) & zero-Triton `GaudiPagedTokenToKVPoolAllocator` |
 | `sglang_gaudirt/attention.py` | `GaudiAttnBackend` (`@register_attention_backend("gaudi")`) with on-device `row_gather_out` block table and `paged_attention_dynamic_out` |
 | `sglang_gaudirt/hybrid_attn.py` | `GaudiGDNBackend` & `GaudiHybridLinearAttnBackend` for hybrid linear-attention models (`causal_conv1d_*`, `delta_rule_prefill_wy_out`, `delta_rule_recurrent_out`) |
-| `sglang_gaudirt/ops.py` | Official `MultiPlatformOp` OOT forwards (`RMSNorm`, `GemmaRMSNorm`, `SiluAndMul`, `GeluAndMul`, `RotaryEmbedding`, `MRotaryEmbedding`, `UnquantizedFusedMoEMethod`) |
+| `sglang_gaudirt/ops.py` | Official `BaseFusedOp` / `MultiPlatformOp` / `attention_registry` OOT forwards & draft/hybrid backend registrations (zero `HookRegistry` entries) |
 | `sglang_gaudirt/sampler.py` | `GaudiSampler` registered via `register_sampler_backend("gaudi", ...)` |
 | `sglang_gaudirt/graph_runner.py` | `GaudiFullGraphBackend` & `GaudiGraphRunner(DecodeCudaGraphRunner)` (decode, verify, draft & draft-extend) |
 | `sglang_gaudirt/speculative.py` | Draft cache placement, tree links and verification operators for upstream workers |
-| `sglang_gaudirt/plugins.py` | Minimal audited `HookRegistry` entries for upstream SGLang non-OOT Triton call sites & `MambaRadixCache` |
 
 ## Historical silicon measurements on Intel Gaudi2 HL-225
 

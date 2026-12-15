@@ -745,6 +745,378 @@ def _dynamic_slice_copy_gaudi(self, dst, src, dim, offset, sz, offset_src):
     return dst
 
 
+def _gaudi_rms_norm_gated(
+    x: torch.Tensor,
+    z: Optional[torch.Tensor],
+    weight: torch.Tensor,
+    eps: float,
+    activation: str,
+    norm_before_gate: bool,
+) -> torch.Tensor:
+    orig_shape = x.shape
+    x_in = x if _is_2d_row_strided(x) else x.contiguous()
+    w_c = weight if weight.is_contiguous() else weight.contiguous()
+    if z is None:
+        out = torch.empty(x_in.shape, dtype=x_in.dtype, device=x_in.device)
+        if w_c.dtype != x_in.dtype:
+            w_c = w_c.to(x_in.dtype)
+        torch.ops.gaudi.rms_norm_out(x_in, w_c, out, float(eps), 0.0)
+        return out.view(orig_shape)
+
+    z_in = z if _is_2d_row_strided(z) else z.contiguous()
+    if z_in.dtype != x_in.dtype:
+        z_in = z_in.to(x_in.dtype)
+    out = torch.empty(x_in.shape, dtype=x_in.dtype, device=x_in.device)
+    sigmoid_gate = activation == "sigmoid"
+    torch.ops.gaudi.rms_norm_gated_out(
+        x_in, z_in, w_c, out, float(eps), sigmoid_gate, bool(norm_before_gate)
+    )
+    return out.view(orig_shape)
+
+
+def _fla_rmsnorm_gated_forward(self, x: torch.Tensor, z=None):
+    if self.group_size is not None or self.bias is not None:
+        raise NotImplementedError(
+            "Gaudi gated RMSNorm requires ungrouped inputs without bias"
+        )
+    return _gaudi_rms_norm_gated(
+        x,
+        z,
+        self.weight,
+        float(self.eps),
+        str(self.activation),
+        bool(self.norm_before_gate),
+    )
+
+
+def _fla_fused_rmsnorm_gated_forward(
+    self,
+    x: torch.Tensor,
+    g: torch.Tensor,
+    residual=None,
+    prenorm: bool = False,
+    residual_in_fp32: bool = False,
+):
+    if (
+        residual is None
+        and not prenorm
+        and self.weight is not None
+        and self.bias is None
+    ):
+        return _gaudi_rms_norm_gated(
+            x,
+            g,
+            self.weight,
+            float(self.eps),
+            str(getattr(self, "activation", "swish")),
+            True,
+        )
+    return self.forward_native(
+        x,
+        g,
+        residual=residual,
+        prenorm=prenorm,
+        residual_in_fp32=residual_in_fp32,
+    )
+
+
+def _gaudi_fused_sigmoid_mul(
+    self,
+    attn_output: torch.Tensor,
+    gate: torch.Tensor,
+    inplace: bool = False,
+    quant: bool = False,
+    round_sigmoid: bool = False,
+):
+    x_in = attn_output if _is_2d_row_strided(attn_output) else attn_output.contiguous()
+    if gate.shape == x_in.shape and _is_2d_row_strided(gate):
+        gate_in = gate
+    else:
+        gate_r = gate.reshape(x_in.shape)
+        gate_in = gate_r if _is_2d_row_strided(gate_r) else gate_r.contiguous()
+    if inplace and x_in.is_contiguous():
+        out = x_in
+    else:
+        out = torch.empty(x_in.shape, dtype=x_in.dtype, device=x_in.device)
+    if round_sigmoid:
+        torch.mul(x_in, torch.sigmoid(gate_in), out=out)
+    else:
+        torch.ops.gaudi.gated_mul_add_out(x_in, gate_in, out, None, True, False)
+    if inplace and out is not attn_output:
+        out = attn_output.copy_(out)
+    if quant:
+        from torch_gaudirt.ops import fp8_row_quant
+
+        q, scales = fp8_row_quant(out)
+        return q, scales.view(-1, 1)
+    return out
+
+
+def _gaudi_fused_qkvzba_split_contiguous(
+    self,
+    mixed_qkvz: torch.Tensor,
+    mixed_ba: torch.Tensor,
+    num_heads_qk: int,
+    num_heads_v: int,
+    head_qk: int,
+    head_v: int,
+):
+    # Pure zero-copy strided views consumed natively by GaudiRT TPC TensorDesc strides.
+    T = int(mixed_qkvz.shape[0])
+    qkv_dim = num_heads_qk * head_qk * 2 + num_heads_v * head_v
+    z_dim = num_heads_v * head_v
+    mixed_qkv, z_flat = torch.split(mixed_qkvz, [qkv_dim, z_dim], dim=-1)
+    b, a = torch.split(mixed_ba, [num_heads_v, num_heads_v], dim=-1)
+    return (
+        mixed_qkv,
+        z_flat.view(T, num_heads_v, head_v),
+        b,
+        a,
+    )
+
+
+def _gaudi_fused_qkvzba_split_interleaved(
+    self,
+    mixed_qkvz: torch.Tensor,
+    mixed_ba: torch.Tensor,
+    num_heads_qk: int,
+    num_heads_v: int,
+    head_qk: int,
+    head_v: int,
+):
+    return self.forward_native(
+        mixed_qkvz, mixed_ba, num_heads_qk, num_heads_v, head_qk, head_v
+    )
+
+
+def _wrap_gaudi_attention_backend(runner, full_attn_backend):
+    from sglang.srt.configs.hybrid_arch import hybrid_gdn_config
+
+    cfg = hybrid_gdn_config(runner.model_config)
+    if cfg is None:
+        return None
+    # MTP/EAGLE draft models for hybrid architectures use pure full attention
+    # without a MambaPool; route them directly to the full attention backend.
+    if (
+        runner.is_draft_worker
+        and getattr(runner.req_to_token_pool, "mamba_pool", None) is None
+    ):
+        return full_attn_backend
+    from sglang_gaudirt.hybrid_attn import (
+        GaudiGDNBackend,
+        GaudiHybridLinearAttnBackend,
+    )
+
+    full_layers = (
+        [0] if runner.is_draft_worker else list(cfg.full_attention_layer_ids)
+    )
+    linear_backend = GaudiGDNBackend(runner)
+    logger.info(
+        "Using GaudiHybridLinearAttnBackend (%d full-attn layers, native GaudiGDNBackend)",
+        len(full_layers),
+    )
+    return GaudiHybridLinearAttnBackend(
+        full_attn_backend, linear_backend, full_layers
+    )
+
+
+def _create_gaudi_draft_decode_backend(factory):
+    if factory.speculative_num_steps <= 1:
+        return None
+    from sglang_gaudirt.attention import GaudiMultiStepDraftBackend
+
+    return GaudiMultiStepDraftBackend(
+        factory.draft_model_runner, factory.topk, factory.speculative_num_steps
+    )
+
+
+def _create_gaudi_draft_extend_backend(factory):
+    from sglang_gaudirt.attention import GaudiAttnBackend
+
+    return GaudiAttnBackend(factory.draft_model_runner)
+
+
+def _gaudi_assign_req_to_token_pool_op(
+    self,
+    req_pool_indices: torch.Tensor,
+    req_to_token: torch.Tensor,
+    start_offset: torch.Tensor,
+    end_offset: torch.Tensor,
+    out_cache_loc: torch.Tensor,
+    batch_size: int,
+) -> None:
+    from sglang_gaudirt.speculative import gaudi_assign_req_to_token_pool
+
+    gaudi_assign_req_to_token_pool(
+        req_pool_indices,
+        req_to_token,
+        start_offset,
+        end_offset,
+        out_cache_loc,
+        batch_size,
+    )
+
+
+def _gaudi_assign_draft_cache_locs_op(
+    self,
+    req_pool_indices: torch.Tensor,
+    req_to_token: torch.Tensor,
+    seq_lens: torch.Tensor,
+    out_cache_loc: torch.Tensor,
+    topk: int,
+    num_cols: int,
+    positions: Optional[torch.Tensor] = None,
+    mrope: Optional[torch.Tensor] = None,
+) -> None:
+    from sglang_gaudirt.speculative import gaudi_assign_draft_cache_locs_contiguous
+
+    gaudi_assign_draft_cache_locs_contiguous(
+        req_pool_indices,
+        req_to_token,
+        seq_lens,
+        out_cache_loc,
+        req_to_token.shape[1],
+        topk,
+        num_cols,
+    )
+    bs = int(req_pool_indices.shape[0])
+    if positions is not None:
+        pos_src = (
+            seq_lens.unsqueeze(1).expand(bs, int(topk)).reshape(-1)
+            if int(topk) > 1
+            else seq_lens
+        )
+        positions.copy_(pos_src.to(positions.dtype))
+    if mrope is not None:
+        pos_src = (
+            seq_lens.unsqueeze(1).expand(bs, int(topk)).reshape(-1)
+            if int(topk) > 1
+            else seq_lens
+        )
+        mrope.copy_(pos_src.to(mrope.dtype))
+
+
+def _gaudi_fill_bonus_tokens_op(
+    self,
+    accept_tokens: torch.Tensor,
+    accept_lens: torch.Tensor,
+    bonus_tokens: torch.Tensor,
+    accept_stride: int,
+    batch_size: int,
+) -> None:
+    from sglang_gaudirt.speculative import gaudi_fill_bonus_tokens
+
+    gaudi_fill_bonus_tokens(
+        accept_tokens, accept_lens, bonus_tokens, accept_stride, batch_size
+    )
+
+
+def _gaudi_fill_accept_out_cache_loc_op(
+    self,
+    accept_index: torch.Tensor,
+    out_cache_loc: torch.Tensor,
+    accept_out_cache_loc: torch.Tensor,
+    size: int,
+) -> None:
+    from sglang_gaudirt.speculative import gaudi_fill_accept_out_cache_loc
+
+    gaudi_fill_accept_out_cache_loc(
+        accept_index, out_cache_loc, accept_out_cache_loc, size
+    )
+
+
+def _gaudi_gather_spec_extras_op(
+    self,
+    indices: torch.Tensor,
+    topk_p_buf: torch.Tensor,
+    topk_index_buf: torch.Tensor,
+    output_tokens_buf: torch.Tensor,
+    hidden_states_buf: Optional[torch.Tensor],
+):
+    from sglang_gaudirt.speculative import gaudi_gather_spec_extras
+
+    return gaudi_gather_spec_extras(
+        indices, topk_p_buf, topk_index_buf, output_tokens_buf, hidden_states_buf
+    )
+
+
+def _gaudi_verify_tree_greedy_op(
+    self,
+    predicts: torch.Tensor,
+    accept_index: torch.Tensor,
+    accept_token_num: torch.Tensor,
+    candidates: torch.Tensor,
+    retrieve_index: torch.Tensor,
+    retrieve_next_token: torch.Tensor,
+    retrieve_next_sibling: torch.Tensor,
+    target_predict: torch.Tensor,
+):
+    from sglang_gaudirt.speculative import gaudi_verify_tree_greedy
+
+    return gaudi_verify_tree_greedy(
+        predicts=predicts,
+        accept_index=accept_index,
+        accept_token_num=accept_token_num,
+        candidates=candidates,
+        retrieve_index=retrieve_index,
+        retrieve_next_token=retrieve_next_token,
+        retrieve_next_sibling=retrieve_next_sibling,
+        target_predict=target_predict,
+    )
+
+
+def _gaudi_build_tree_kernel_efficient_op(self, *args, **kwargs):
+    from sglang_gaudirt.speculative import gaudi_build_tree_kernel_efficient
+
+    return gaudi_build_tree_kernel_efficient(*args, **kwargs)
+
+
+def _gaudi_move_accept_tokens_op(
+    self,
+    batch,
+    accept_index: torch.Tensor,
+    num_correct_drafts: torch.Tensor,
+    token_to_kv_pool_allocator,
+) -> None:
+    from sglang_gaudirt.speculative import gaudi_move_accept_tokens_to_target_kvcache
+
+    gaudi_move_accept_tokens_to_target_kvcache(
+        batch, accept_index, num_correct_drafts, token_to_kv_pool_allocator
+    )
+
+
+def _gaudi_chain_speculative_sampling_op(self, *args, **kwargs):
+    from sglang_gaudirt.speculative import gaudi_speculative_sampling
+
+    if kwargs.pop("block_verification", False):
+        raise NotImplementedError(
+            "Gaudi chain sampling requires token-wise verification"
+        )
+    return gaudi_speculative_sampling(*args, use_rejection_sampling=True, **kwargs)
+
+
+def _gaudi_tree_speculative_sampling_target_only_op(self, *args, **kwargs):
+    from sglang_gaudirt.speculative import gaudi_speculative_sampling
+
+    return gaudi_speculative_sampling(*args, use_rejection_sampling=False, **kwargs)
+
+
+def _gaudi_top_k_renorm_prob_op(self, probs: torch.Tensor, top_k):
+    from sglang_gaudirt.speculative import gaudi_top_k_renorm_prob
+
+    if not isinstance(top_k, torch.Tensor):
+        top_k = torch.tensor(int(top_k), device=probs.device)
+    return gaudi_top_k_renorm_prob(probs, top_k)
+
+
+def _gaudi_top_p_renorm_prob_op(self, probs: torch.Tensor, top_p):
+    from sglang_gaudirt.speculative import gaudi_top_p_renorm_prob
+
+    if not isinstance(top_p, torch.Tensor):
+        top_p = torch.tensor(float(top_p), device=probs.device)
+    return gaudi_top_p_renorm_prob(probs, top_p)
+
+
 def _create_gaudi_dsv4_backend(runner):
     from sglang_gaudirt.compressed_attention import GaudiCompressedAttnBackend
 
@@ -761,11 +1133,32 @@ def register_gaudi_ops() -> None:
     from sglang.kernels.ops.activation.silu_and_mul_clamp import SiluAndMulClamp
     from sglang.kernels.ops.attention.dsv4.index_score_reduce import IndexScoreReduceOp
     from sglang.kernels.ops.attention.dsv4.norm_rope import DSV4RopeTail
+    from sglang.kernels.ops.attention.fla.fused_norm_gate import FusedRMSNormGated
     from sglang.kernels.ops.attention.fla.layernorm_gated import RMSNorm as GatedRMSNorm
-    from sglang_gaudirt.plugins import _fla_rmsnorm_gated_forward
+    from sglang.kernels.ops.attention.triton_gdn_fused_proj import (
+        FusedQkvzbaSplitReshapeCat,
+        FusedQkvzbaSplitReshapeCatContiguous,
+    )
+    from sglang.kernels.ops.elementwise.elementwise import FusedSigmoidMul
+    from sglang.kernels.ops.sampling.renorm import TopKRenormProb, TopPRenormProb
+    from sglang.kernels.ops.speculative.cache_locs import (
+        AssignDraftCacheLocsContiguous,
+    )
+    from sglang.kernels.ops.speculative.eagle import (
+        FillAcceptOutCacheLoc,
+        FillBonusTokens,
+    )
+    from sglang.kernels.ops.speculative.gather_spec_extras import GatherSpecExtras
+    from sglang.kernels.ops.speculative.reject_sampling import ChainSpeculativeSampling
+    from sglang.kernels.ops.speculative.spec_tree import VerifyTreeGreedy
+    from sglang.kernels.ops.speculative.verify_sampling import (
+        TreeSpeculativeSamplingTargetOnly,
+    )
     from sglang.srt.layers.activation import GeluAndMul, SiluAndMul
     from sglang.srt.layers.attention.attention_registry import (
         register_oot_attention_backend,
+        register_oot_attention_wrapper,
+        register_oot_draft_attention_backend,
     )
     from sglang.srt.layers.dp_attention import DynamicSliceCopy
     from sglang.srt.layers.engram import EngramGather, EngramGate
@@ -774,11 +1167,75 @@ def register_gaudi_ops() -> None:
     from sglang.srt.layers.quantization.unquant import UnquantizedFusedMoEMethod
     from sglang.srt.layers.rotary_embedding.base import RotaryEmbedding
     from sglang.srt.layers.rotary_embedding.mrope import MRotaryEmbedding
+    from sglang.srt.mem_cache.allocation import AssignReqToTokenPool
     from sglang.srt.models.deepseek_v4_mhc import MhcCombine, MhcMixStats, MhcPost
+    from sglang.srt.speculative.eagle_utils import BuildTreeKernelEfficient
+    from sglang.srt.speculative.spec_utils import MoveAcceptTokensToTargetKVCache
 
     register_oot_attention_backend("dsv4", _create_gaudi_dsv4_backend, "gaudi")
+    register_oot_attention_wrapper(_wrap_gaudi_attention_backend, "gaudi")
+    for backend_name in ("gaudi", "dsv4"):
+        register_oot_draft_attention_backend(
+            backend_name,
+            decode_factory=_create_gaudi_draft_decode_backend,
+            extend_factory=_create_gaudi_draft_extend_backend,
+            platform_key="gaudi",
+        )
 
     BaseFusedOp.register_oot_forward(GatedRMSNorm, _fla_rmsnorm_gated_forward, "gaudi")
+    BaseFusedOp.register_oot_forward(
+        FusedRMSNormGated, _fla_fused_rmsnorm_gated_forward, "gaudi"
+    )
+    BaseFusedOp.register_oot_forward(FusedSigmoidMul, _gaudi_fused_sigmoid_mul, "gaudi")
+    BaseFusedOp.register_oot_forward(
+        FusedQkvzbaSplitReshapeCatContiguous,
+        _gaudi_fused_qkvzba_split_contiguous,
+        "gaudi",
+    )
+    BaseFusedOp.register_oot_forward(
+        FusedQkvzbaSplitReshapeCat,
+        _gaudi_fused_qkvzba_split_interleaved,
+        "gaudi",
+    )
+    BaseFusedOp.register_oot_forward(
+        AssignReqToTokenPool, _gaudi_assign_req_to_token_pool_op, "gaudi"
+    )
+    BaseFusedOp.register_oot_forward(
+        AssignDraftCacheLocsContiguous, _gaudi_assign_draft_cache_locs_op, "gaudi"
+    )
+    BaseFusedOp.register_oot_forward(
+        FillBonusTokens, _gaudi_fill_bonus_tokens_op, "gaudi"
+    )
+    BaseFusedOp.register_oot_forward(
+        FillAcceptOutCacheLoc, _gaudi_fill_accept_out_cache_loc_op, "gaudi"
+    )
+    BaseFusedOp.register_oot_forward(
+        GatherSpecExtras, _gaudi_gather_spec_extras_op, "gaudi"
+    )
+    BaseFusedOp.register_oot_forward(
+        VerifyTreeGreedy, _gaudi_verify_tree_greedy_op, "gaudi"
+    )
+    BaseFusedOp.register_oot_forward(
+        BuildTreeKernelEfficient, _gaudi_build_tree_kernel_efficient_op, "gaudi"
+    )
+    BaseFusedOp.register_oot_forward(
+        MoveAcceptTokensToTargetKVCache, _gaudi_move_accept_tokens_op, "gaudi"
+    )
+    BaseFusedOp.register_oot_forward(
+        ChainSpeculativeSampling, _gaudi_chain_speculative_sampling_op, "gaudi"
+    )
+    BaseFusedOp.register_oot_forward(
+        TreeSpeculativeSamplingTargetOnly,
+        _gaudi_tree_speculative_sampling_target_only_op,
+        "gaudi",
+    )
+    BaseFusedOp.register_oot_forward(
+        TopKRenormProb, _gaudi_top_k_renorm_prob_op, "gaudi"
+    )
+    BaseFusedOp.register_oot_forward(
+        TopPRenormProb, _gaudi_top_p_renorm_prob_op, "gaudi"
+    )
+
     BaseFusedOp.register_oot_forward(SiluAndMulClamp, _silu_and_mul_clamp_gaudi, "gaudi")
     BaseFusedOp.register_oot_forward(DSV4RopeTail, _dsv4_rope_tail_gaudi, "gaudi")
     BaseFusedOp.register_oot_forward(
