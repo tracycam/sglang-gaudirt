@@ -711,7 +711,8 @@ def test_d3_yoco_engram_eplb_ragged_verify_and_graph_guards(gaudi, router_contex
             t.mul_(2.0)
             return _FakeWork()
 
-    fake_tp = SimpleNamespace(world_size=2, device_communicator=_FakeComm())
+    fake_comm = _FakeComm()
+    fake_tp = SimpleNamespace(world_size=2, get_available_device_comm=lambda: fake_comm)
     with get_parallel().override(
         tp_group=fake_tp, tp_size=2, attn_tp_size=2, attn_dp_size=1, moe_tp_size=2
     ):
