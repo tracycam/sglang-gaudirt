@@ -132,6 +132,21 @@ class GaudiSRTPlatform(SRTPlatform):
 
     # ── SGLang OOT Platform Capabilities & Extension Classes ──────────────────
 
+    def get_group_coordinator_device(self, local_rank: int) -> torch.device:
+        return torch.device(f"gaudi:{int(local_rank)}")
+
+    def create_device_communicator(
+        self,
+        group: Any,
+        device: torch.device,
+        *,
+        group_name: Optional[str] = None,
+    ) -> Optional[Any]:
+        from sglang_gaudirt.communicator import GaudiCommunicator
+
+        comm = GaudiCommunicator(group=group, device=device, group_name=group_name)
+        return comm if comm.available else None
+
     def get_dispatch_key_name(self) -> str:
         return "gaudi"
 

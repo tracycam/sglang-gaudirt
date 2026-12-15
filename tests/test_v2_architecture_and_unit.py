@@ -751,3 +751,84 @@ def test_b20_dynamic_slice_copy_base_fused_op():
         else:
             delattr(torch.ops.gaudi, "slice_copy_dynamic_")
 
+
+def test_b21_gaudi_communicator_and_zero_padding_parallel_state(monkeypatch):
+    """Verify SRTPlatform.create_device_communicator, GaudiCommunicator variable-length RDMA
+    dispatch, and removal of max(sizes) padding fallback in parallel_state.py."""
+    torch = _require_torch()
+    import torch.distributed as dist
+    from sglang.srt.platforms.interface import SRTPlatform
+    from sglang_gaudirt.communicator import GaudiCommunicator
+    from sglang_gaudirt.platform import GaudiSRTPlatform
+
+    # 1. Official SRTPlatform seam exists & parallel_state deleted max(sizes) padding fallback.
+    assert hasattr(SRTPlatform, "create_device_communicator")
+    pstate_path = (
+        pathlib.Path(__file__).resolve().parents[2]
+        / "sglang-oot-v1"
+        / "python"
+        / "sglang"
+        / "srt"
+        / "distributed"
+        / "parallel_state.py"
+    )
+    if pstate_path.exists():
+        pstate_src = pstate_path.read_text(encoding="utf-8")
+        ast.parse(pstate_src, filename=str(pstate_path))
+        assert "def get_available_device_comm(" in pstate_src
+        assert "create_device_communicator(" in pstate_src
+        assert "max_sz = max(sizes)" not in pstate_src
+        assert "padded_in" not in pstate_src
+
+    # 2. GaudiCommunicator delegates variable-length all_gather / reduce_scatter / all_to_all
+    #    directly to ProcessGroupGaudi.*_v with exact unpadded element counts.
+    calls = []
+
+    class _FakePgBackend:
+        def all_gather_v(self, send, recv, counts, on_comm_stream, slice_slot):
+            calls.append(("ag_v", tuple(send.shape), tuple(recv.shape), list(counts), on_comm_stream, slice_slot))
+            return recv
+
+        def reduce_scatter_v(self, send, recv, recv_counts, reduce_op, on_comm_stream, slice_slot):
+            calls.append(("rs_v", tuple(send.shape), tuple(recv.shape), list(recv_counts), reduce_op, on_comm_stream))
+            return recv
+
+        def all_to_all_v(self, send, recv, send_counts, recv_counts, on_comm_stream, slice_slot):
+            calls.append(("a2a_v", list(send_counts), list(recv_counts), on_comm_stream))
+            return recv
+
+        def all_reduce_bf16(self, send, recv, on_comm_stream):
+            calls.append(("ar_bf16", tuple(send.shape), recv is not None, on_comm_stream))
+            return send if recv is None else recv
+
+    class _FakeGroup:
+        def _get_backend(self, dev):
+            return _FakePgBackend()
+
+    monkeypatch.setattr(dist, "get_world_size", lambda g: 4)
+    monkeypatch.setattr(dist, "get_rank", lambda g: 0)
+
+    plat = GaudiSRTPlatform()
+    comm = plat.create_device_communicator(
+        group=_FakeGroup(), device=torch.device("cpu"), group_name="dp_test"
+    )
+    assert isinstance(comm, GaudiCommunicator)
+    assert comm.available is True
+    assert comm.disabled is True
+
+    # DP4 1x8K unbalanced split: rank 0 has 8192 rows, ranks 1..3 have 0 rows -> zero padding!
+    inp = torch.empty((8192, 16), dtype=torch.bfloat16)
+    out = torch.empty((8192, 16), dtype=torch.bfloat16)
+    with comm.change_state(enable=True):
+        comm.all_gather(out, inp, sizes=[8192, 0, 0, 0])
+        comm.reduce_scatter(out, inp, op=dist.ReduceOp.SUM, sizes=[8192, 0, 0, 0])
+        comm.all_to_all_single(out[:4], inp[:4], output_split_sizes=[2, 0, 2, 0], input_split_sizes=[2, 1, 1, 0])
+        comm.all_reduce(inp[:4])
+    assert comm.disabled is True
+
+    assert ("ag_v", (8192, 16), (8192, 16), [8192 * 16, 0, 0, 0], False, None) in calls
+    assert ("rs_v", (8192, 16), (8192, 16), [8192 * 16, 0, 0, 0], "sum", False) in calls
+    assert ("a2a_v", [32, 16, 16, 0], [32, 0, 32, 0], False) in calls
+    assert ("ar_bf16", (4, 16), False, False) in calls
+
+
