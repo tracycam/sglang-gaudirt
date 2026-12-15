@@ -1036,13 +1036,15 @@ def test_b23_paged_indexer_and_no_kv_buckets(monkeypatch) -> None:
         q, weights, k_pool, slot_table, out_vals, out_idx,
         req_rows=None, row_lens=None, out_block_max=None,
         max_cols=0, slot_stride=1, slot_shift=0, block_size=0,
+        bmax_skip_threshold=0,
     ):
         B, H, D = q.shape
-        k = out_vals.shape[1]
+        k = out_idx.shape[1]
         for b in range(B):
             lim = int(row_lens[b]) if row_lens is not None else max_cols
             lim = max(0, min(lim, max_cols))
             scores = torch.full((max_cols,), float("-inf"), dtype=torch.float32)
+            valid_c = torch.zeros((max_cols,), dtype=torch.bool)
             for c in range(lim):
                 if req_rows is not None:
                     r = int(req_rows[b])
@@ -1053,30 +1055,52 @@ def test_b23_paged_indexer_and_no_kv_buckets(monkeypatch) -> None:
                 if 0 <= sl < k_pool.shape[0]:
                     dots = (q[b].float() * k_pool[sl].float()).sum(dim=-1).clamp_min(0.0)
                     scores[c] = (dots * weights[b].float()).sum()
+                    valid_c[c] = True
             if block_size > 0 and out_block_max is not None:
-                mb = out_block_max.shape[1]
-                padded = torch.nn.functional.pad(
-                    scores, (0, mb * block_size - max_cols), value=float("-inf")
-                )
-                out_block_max[b] = padded.view(mb, block_size).amax(dim=-1)
-            valid_mask = scores > float("-inf")
-            if valid_mask.any():
+                vb = (lim + block_size - 1) // block_size
+                for blk in range(vb):
+                    out_block_max[b, blk] = scores[blk * block_size : min(max_cols, (blk + 1) * block_size)].max()
+            if valid_c.any():
                 # Stable descending score, smallest-index tie-break, ascending output order
                 order = scores.argsort(descending=True, stable=True)
-                valid_order = order[valid_mask[order]][:k]
+                valid_order = order[valid_c[order]][:k]
                 kept_idx = valid_order.sort().values
                 out_idx[b] = -1
-                out_vals[b] = float("-inf")
                 out_idx[b, : kept_idx.numel()] = kept_idx.to(torch.int32)
-                out_vals[b, : kept_idx.numel()] = scores[kept_idx]
+                if out_vals is not None:
+                    out_vals[b] = float("-inf")
+                    out_vals[b, : kept_idx.numel()] = scores[kept_idx]
             else:
                 out_idx[b] = -1
-                out_vals[b] = float("-inf")
+                if out_vals is not None:
+                    out_vals[b] = float("-inf")
+        return out_vals, out_idx
+
+    def _ref_row_topk_dynamic(inp, row_lens, out_vals, out_idx, sorted_flag=False):
+        B, C = inp.shape
+        k = out_idx.shape[1]
+        out_vals.fill_(float("-inf"))
+        out_idx.fill_(-1)
+        for b in range(B):
+            n = max(0, min(int(row_lens[b]), C))
+            if n == 0:
+                continue
+            m = min(n, k)
+            if not sorted_flag and n <= k:
+                out_vals[b, :n] = inp[b, :n]
+                out_idx[b, :n] = torch.arange(n, dtype=torch.int32)
+                continue
+            order = inp[b, :n].float().argsort(descending=True, stable=True)[:m]
+            if not sorted_flag:
+                order = order.sort().values
+            out_vals[b, :m] = inp[b, order]
+            out_idx[b, :m] = order.to(torch.int32)
         return out_vals, out_idx
 
     fake_ops = SimpleNamespace(
         gather_strided_2d_out=_ref_gather_strided_2d,
         paged_weighted_score_topk_out=_ref_paged_score_topk,
+        row_topk_dynamic_out=_ref_row_topk_dynamic,
     )
     monkeypatch.setattr(torch.ops, "gaudi", fake_ops, raising=False)
 

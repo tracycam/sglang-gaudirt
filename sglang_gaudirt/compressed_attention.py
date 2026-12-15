@@ -262,6 +262,7 @@ class _IndexRows(CandidateMetadata):
     valid: torch.Tensor
     ratio: int
     columns: Optional[torch.Tensor] = None
+    row_lens: Optional[torch.Tensor] = None
 
 
 def _resolve_index_k_pool(
@@ -334,11 +335,13 @@ def _paged_score_and_gather_slots(
     ratio: int,
     *,
     block_size: int = 0,
+    bmax_skip_threshold: int = 0,
 ) -> Optional[torch.Tensor]:
     """Composable B2.3 paged scoring + streaming Top-K (+ optional block_max).
 
     Zero `[B, max_cols]` dense score or key HBM materialization; reads `lens` on
-    device so runtime work is strictly `O(lens[b])` inside a single captured graph.
+    device and omits `out_topk_vals` so runtime work is strictly `O(lens[b])` and
+    short-circuits scoring completely whenever `lens[b] <= k` inside a single graph.
     """
     batch = int(req_rows.shape[0])
     k = min(int(inputs.indexer.index_topk), max_cols)
@@ -346,7 +349,6 @@ def _paged_score_and_gather_slots(
     q_c, w_c = _prepare_indexer_qw(inputs)
     k_pool = _resolve_index_k_pool(pool, inputs.layer_id)
 
-    out_vals = torch.empty((batch, k), dtype=torch.float32, device=q_c.device)
     out_idx = torch.empty((batch, k), dtype=torch.int32, device=q_c.device)
     block_max: Optional[torch.Tensor] = None
     if block_size > 0:
@@ -360,7 +362,7 @@ def _paged_score_and_gather_slots(
         w_c,
         k_pool,
         req_to_token,
-        out_vals,
+        None,
         out_idx,
         req_rows,
         lens,
@@ -369,6 +371,7 @@ def _paged_score_and_gather_slots(
         ratio,
         shift,
         block_size,
+        bmax_skip_threshold,
     )
     out_slots = torch.empty((batch, k), dtype=torch.int32, device=q_c.device)
     torch.ops.gaudi.gather_strided_2d_out(
@@ -468,24 +471,28 @@ class _GaudiCandidateIndexer(DenseBlocksBackend):
                 max_cols,
                 ratio,
                 block_size=self.block_size,
+                bmax_skip_threshold=self.topk_blocks,
             )
             assert block_max is not None
-            # Model-layer candidate-block publishing policy: retain the newest valid
-            # block unconditionally (+inf), select top-K blocks in deterministic score
-            # order, and gather ONLY the candidate block slots (never full max_cols).
+            # Model-layer candidate-block publishing policy: strictly O(valid_blocks)
+            # with zero [B, max_blocks] dense mask/arange scans. Pin the newest valid
+            # block (+inf) in O(B) via single-element scatter_, then run dynamic-length
+            # unsorted Top-K so selected blocks stay in strictly ascending logical order.
             max_blocks = int(block_max.shape[1])
-            blk_ids = torch.arange(
-                max_blocks, dtype=torch.int32, device=block_max.device
-            ).unsqueeze(0)
-            last_blk = ((lens - 1) // self.block_size).unsqueeze(1)
-            block_max = block_max.masked_fill(
-                (blk_ids == last_blk) & (lens > 0).unsqueeze(1), torch.inf
-            )
+            valid_blocks = (
+                (lens + self.block_size - 1) // self.block_size
+            ).clamp(0, max_blocks).to(torch.int32).contiguous()
+            last_blk = (
+                (lens - 1) // self.block_size
+            ).clamp(0, max_blocks - 1).unsqueeze(1).long()
+            block_max.scatter_(1, last_blk, float("inf"))
             k_blocks = min(self.topk_blocks, max_blocks)
-            top = block_max.topk(k_blocks, dim=-1, sorted=True)
-            blocks = top.indices.to(torch.int32).masked_fill_(
-                ~(top.values > -torch.inf), -1
+            top_vals = torch.empty((batch, k_blocks), dtype=torch.float32, device=block_max.device)
+            blocks = torch.empty((batch, k_blocks), dtype=torch.int32, device=block_max.device)
+            torch.ops.gaudi.row_topk_dynamic_out(
+                block_max, valid_blocks, top_vals, blocks, True
             )
+            blocks.masked_fill_(~(top_vals > -torch.inf), -1)
             offsets = torch.arange(
                 self.block_size, dtype=torch.int32, device=blocks.device
             )
@@ -506,8 +513,15 @@ class _GaudiCandidateIndexer(DenseBlocksBackend):
                 ratio,
                 ratio.bit_length() - 1,
             )
+            cand_lens = (
+                valid_blocks.clamp(0, k_blocks) * self.block_size
+            ).to(torch.int32).contiguous()
             return _IndexRows(
-                cand_slots, valid, ratio, cols.masked_fill(~valid, max_cols)
+                cand_slots,
+                valid,
+                ratio,
+                cols.masked_fill(~valid, max_cols),
+                row_lens=cand_lens,
             )
 
     def consume_decode(self, inputs: DecodeInputs, published: Optional[_IndexRows]) -> None:
@@ -537,20 +551,20 @@ class _GaudiCandidateIndexer(DenseBlocksBackend):
             direct_slots = _to_i32_contig(
                 published.slots.masked_fill(~published.valid, -1)
             )
-            out_vals = torch.empty((batch, k), dtype=torch.float32, device=q_c.device)
             picks = torch.empty((batch, k), dtype=torch.int32, device=q_c.device)
             torch.ops.gaudi.paged_weighted_score_topk_out(
                 q_c,
                 w_c,
                 k_pool,
                 direct_slots,
-                out_vals,
+                None,
                 picks,
                 None,
-                None,
+                published.row_lens,
                 None,
                 width,
                 1,
+                0,
                 0,
                 0,
             )
