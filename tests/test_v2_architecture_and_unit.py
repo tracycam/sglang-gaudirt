@@ -832,3 +832,153 @@ def test_b21_gaudi_communicator_and_zero_padding_parallel_state(monkeypatch):
     assert ("ar_bf16", (4, 16), False, False) in calls
 
 
+def test_b22_fork_join_async_overlap_seams(monkeypatch):
+    """Verify B2.2 Fork-Join HW SOB async overlap ordering on GaudiCommunicator and
+    SGLang DP/TBO/MoE transport seams (zero torch.cuda hardcodes, exact self-slice + Fork -> Comm -> Compute -> Join)."""
+    torch = _require_torch()
+    import types
+    import torch.distributed as dist
+    from sglang_gaudirt.communicator import GaudiCommunicator
+
+    # 1. Verify syntax and capability-driven Fork-Join wiring in upstream transport/MoE files.
+    oot_root = pathlib.Path(__file__).resolve().parents[2] / "sglang-oot-v1" / "python" / "sglang" / "srt"
+    if oot_root.exists():
+        for rel, required in (
+            (
+                "layers/dp_attention.py",
+                ("def dp_gather_replicate_async(", "supports_native_gatherv", "supports_async_fork_join"),
+            ),
+            (
+                "models/deepseek_common/moe_transport.py",
+                ("def _wait_async_comm(", "dp_gather_replicate_async(", "all_gather_async("),
+            ),
+            (
+                "models/deepseek_v4_platform_stage.py",
+                ("_wait_async_comm(",),
+            ),
+            (
+                "models/deepseek_v2.py",
+                ("all_reduce_async(", "supports_async_fork_join", "can_merge_post_experts_all_reduce"),
+            ),
+        ):
+            src_path = oot_root / rel
+            src = src_path.read_text(encoding="utf-8")
+            ast.parse(src, filename=str(src_path))
+            for token in required:
+                assert token in src, f"Missing {token!r} in {rel}"
+
+    # 2. Verify exact Compute->Comm Fork -> Comm(on_comm_stream=True) -> Compute -> Comm->Compute Join
+    #    sequence + self-slice copy on GaudiCommunicator.{all_gather_async, reduce_scatter_async, all_reduce_async}.
+    events = []
+    next_ev = [100]
+
+    import torch_gaudirt.comm as comm_mod
+
+    class _FakeGaudiEvent:
+        def __init__(self, handle: int):
+            self._h = handle
+
+        def _require_handle(self) -> int:
+            return self._h
+
+    def _fake_comp_rec():
+        h = next_ev[0]
+        next_ev[0] += 1
+        events.append(("comp_rec", h))
+        return _FakeGaudiEvent(h)
+
+    monkeypatch.setattr(torch.gaudi, "record_event", _fake_comp_rec)
+    monkeypatch.setattr(torch.gaudi, "wait_event", lambda ev: events.append(("comp_wait", ev._require_handle())))
+    monkeypatch.setattr(comm_mod, "GaudiEvent", _FakeGaudiEvent)
+
+    class _FakePgBackend:
+        def record_event(self):
+            h = next_ev[0]
+            next_ev[0] += 1
+            events.append(("comm_rec", h))
+            return h
+
+        def wait_event(self, h):
+            events.append(("comm_wait", int(h)))
+
+        def all_gather_v(self, send, recv, counts, on_comm_stream, slice_slot):
+            events.append(("ag_v", list(counts), bool(on_comm_stream)))
+            return recv
+
+        def reduce_scatter_v(self, send, recv, recv_counts, reduce_op, on_comm_stream, slice_slot):
+            events.append(("rs_v", list(recv_counts), str(reduce_op), bool(on_comm_stream)))
+            return recv
+
+        def all_to_all_v(self, send, recv, send_counts, recv_counts, on_comm_stream, slice_slot):
+            return recv
+
+        def all_reduce_bf16(self, send, recv, on_comm_stream):
+            events.append(("ar_bf16", int(send.numel()), bool(on_comm_stream)))
+            return send if recv is None else recv
+
+    class _FakeGroup:
+        def _get_backend(self, dev):
+            return _FakePgBackend()
+
+    monkeypatch.setattr(dist, "get_world_size", lambda g: 4)
+    monkeypatch.setattr(dist, "get_rank", lambda g: 1)
+
+    comm = GaudiCommunicator(group=_FakeGroup(), device=torch.device("cpu"), group_name="b22_test")
+    assert comm.available is True
+    assert comm.supports_native_gatherv is True
+    assert comm.supports_native_reduce_scatter is True
+    assert comm.supports_async_fork_join is True
+
+    # (a) Variable-length all_gather_async: rank 1 has 2 rows at offset 3 (sizes=[3, 2, 0, 1]).
+    local_in = torch.full((2, 8), 7.0, dtype=torch.bfloat16)
+    global_out = torch.zeros((6, 8), dtype=torch.bfloat16)
+    h_ag = comm.all_gather_async(global_out, local_in, sizes=[3, 2, 0, 1])
+    # Self-slice MUST already be copied before Fork, and Join MUST NOT have fired yet.
+    assert torch.equal(global_out[3:5], local_in)
+    assert torch.all(global_out[:3] == 0)
+    events.append(("shared_expert_compute",))
+    h_ag.wait()
+    h_ag.wait()  # idempotent
+    assert events == [
+        ("comp_rec", 100),
+        ("comm_wait", 100),
+        ("ag_v", [24, 16, 0, 8], True),
+        ("comm_rec", 101),
+        ("shared_expert_compute",),
+        ("comp_wait", 101),
+    ]
+
+    # (b) 1-phase In-NIC BF16 reduce_scatter_async: rank 1 seeds self-shard from rows [3:5].
+    events.clear()
+    global_in = torch.arange(6 * 8, dtype=torch.bfloat16).view(6, 8)
+    local_out = torch.zeros((2, 8), dtype=torch.bfloat16)
+    h_rs = comm.reduce_scatter_async(local_out, global_in, op=dist.ReduceOp.SUM, sizes=[3, 2, 0, 1])
+    assert torch.equal(local_out, global_in[3:5])
+    events.append(("tbo_other_ubatch_compute",))
+    h_rs.wait()
+    assert events == [
+        ("comp_rec", 102),
+        ("comm_wait", 102),
+        ("rs_v", [24, 16, 0, 8], "sum", True),
+        ("comm_rec", 103),
+        ("tbo_other_ubatch_compute",),
+        ("comp_wait", 103),
+    ]
+
+    # (c) In-place BF16 SUM all_reduce_async (TP+EP SharedExpert || Post-Experts AllReduce).
+    events.clear()
+    routed_out = torch.ones((4, 8), dtype=torch.bfloat16)
+    h_ar = comm.all_reduce_async(routed_out, op=dist.ReduceOp.SUM)
+    events.append(("shared_expert_compute",))
+    h_ar.wait()
+    assert events == [
+        ("comp_rec", 104),
+        ("comm_wait", 104),
+        ("ar_bf16", 32, True),
+        ("comm_rec", 105),
+        ("shared_expert_compute",),
+        ("comp_wait", 105),
+    ]
+
+
+

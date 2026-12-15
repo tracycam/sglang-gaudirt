@@ -198,6 +198,8 @@ class GaudiFp8MoEMethod(Fp8MoEMethod):
     """Native Gaudi2 Block-FP8 MoE execution backed by `torch.ops.gaudi.moe_routed_experts_out`."""
 
     def create_moe_runner(self, layer: torch.nn.Module, moe_runner_config) -> None:
+        # Gaudi routed MoE always writes to an independent output buffer (never in-place).
+        moe_runner_config.inplace = False
         self.moe_runner_config = moe_runner_config
 
     def process_weights_after_loading(self, layer: Module) -> None:
@@ -414,6 +416,8 @@ class GaudiMxFp4MoEMethod(Fp8MoEMethod):
         )
 
     def create_moe_runner(self, layer: torch.nn.Module, moe_runner_config) -> None:
+        # Gaudi routed MoE always writes to an independent output buffer (never in-place).
+        moe_runner_config.inplace = False
         self.moe_runner_config = moe_runner_config
 
     def process_weights_after_loading(self, layer: Module) -> None:
