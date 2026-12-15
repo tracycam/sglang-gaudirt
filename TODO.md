@@ -56,9 +56,9 @@
 
 | 步骤编号与内容 | 预期目标与判据 | 完成情况 | Commit ID | 实际效果（实测数据与代价） |
 | :--- | :--- | :---: | :---: | :--- |
-| D0.1 通信适配器再瘦身 | `communicator.py` 删手工 `all_reduce_bf16` 分支与冗余适配逻辑，全权委托收敛后的 `ProcessGroupGaudi` | [ ] | — | 待执行 |
-| D0.2 砍除过度微 `BaseFusedOp` 包装、私有属性、侧信道与 8 卡账单闭环 | 将纯张量微索引下沉为 `sglang-oot-v1` 无 Triton 零同步默认 `forward_native` 并删 `ops.py` 冗余包装；清除 `_gaudi_is_linear_chain`、`_MROPE_UNIFORM_HINT` 侧信道与未量化 MoE 逐专家 `nonzero()` 循环；排查 `test_moe_routing_padding_and_scale` 瞬态误差并补跑 8 卡 Pass 2 硬件账单闭环验证 `7ae8e04` | [ ] | — | 待执行 |
-| D0.3 Phase 0 干净基线合入 `main` | 四仓（前三仓直合 + `sglang-oot-v1` 规范收口）在全套仓内门禁与 8 卡账单闭环后合入 `main` | [ ] | — | 待执行 |
+| D0.1 通信适配器再瘦身 | `communicator.py` 删手工 `all_reduce_bf16` 分支与冗余适配逻辑，全权委托收敛后的 `ProcessGroupGaudi` | [x] | 2fbc7d1 | 删除 `communicator.py` 手工 `all_reduce_bf16` 分支与重复逻辑，全权委托 `ProcessGroupGaudi` |
+| D0.2 砍除过度微 `BaseFusedOp` 包装、私有属性、侧信道与 8 卡账单闭环 | 将纯张量微索引下沉为 `sglang-oot-v1` 无 Triton 零同步默认 `forward_native` 并删 `ops.py` 冗余包装；清除 `_gaudi_is_linear_chain`、`_MROPE_UNIFORM_HINT` 侧信道与未量化 MoE 逐专家 `nonzero()` 循环；排查 `test_moe_routing_padding_and_scale` 瞬态误差并补跑 8 卡 Pass 2 硬件账单闭环验证 `7ae8e04` | [x] | afd4b05、49128c1d | 净删 284 行（删 6 个冗余 OOT 注册、`_MROPE_UNIFORM_HINT` 侧信道、全部 `_gaudi_is_linear_chain` 私有属性及 CPU/D2H 路径，上游 `FillAcceptOutCacheLoc` 改零同步 `cumsum+scatter_` 并透传 `tree_topk`）；`moe_router_topk` 256B 对齐加固后 50/50 压力零漂移；主机 4 passed/17 skipped、单卡 40/40（含 `forbid_sync()`）与 `integration_v41` 全通；8 卡 `TP8+EP8` 非插桩 Pass 1（8K Prefill `3,156.9 tok/s`，`BS=16` Decode `228.6 tok/s`）与 Pass 2 硬件账单闭环验证 `7ae8e04`（Prefill/Decode `hbm.accounting_complete=false`、`known_lower_bound_util_pct=20.73%/2.43%`、`achieved_gbps=null`，Prefill MME `9.80%` 总 / `55.41%` 核内、Decode 串行通信暴露 `19.65%`） |
+| D0.3 Phase 0 干净基线合入 `main` | 四仓（前三仓直合 + `sglang-oot-v1` 规范收口）在全套仓内门禁与 8 卡账单闭环后合入 `main` | [x] | — | 前三仓（`GaudiRT`、`torch-gaudirt`、`sglang-gaudirt`）已干净快进合入 `main` 并清理临时分支；`sglang-oot-v1`（基于官方 `v1.0.0` 浅克隆）收口至干净分支 `oot/v1.0.0` |
 | D1 接入 QMAN 硬件谓词统一 MME 索引与空专家跳过 | 拆除 128K 单图短/长上下文割裂与索引碎算子，验收短上下文零倒退与长上下文 MME 实测提速 | [ ] | — | 待执行 |
 | D2 接入存算正交 FP8/FP4 KV、双引擎混合 MoE 与设备侧融合采样 | 彻底清零 `speculative.py` 全部 `.to("cpu")` 全词表 D2H 与 Python 循环；分项验收 FP8/FP4 KV 容量、HBM 流量、解包开销与 6 域同语料 PPL | [ ] | — | 待执行 |
 | D3 上层算法红利与 8 卡黄金拓扑验收 | 经 `sglang-oot-v1` 正式接口落地 YoCo Prefill 压缩、Layer 0 前异步预取 Engram、热路径 `forbid_device_sync()` + 隐藏 GC、8 卡 `TP4×DP2+EP8` + 启动期 RDMA 共享权重广播 / 2× 专家影副本与 DSpark2 置信度动态长度（`MTPVarlen`），以非插桩压测 + 独立屋顶线账单验收 | [ ] | — | 待执行 |
