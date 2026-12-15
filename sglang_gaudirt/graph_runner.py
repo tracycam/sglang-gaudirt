@@ -108,24 +108,13 @@ class GaudiFullGraphBackend(BaseGraphBackend):
         self._capture_inputs.clear()
 
 
-def _fits_kv_bucket(backend, batch: "ForwardBatch", extra: int = 0) -> bool:
-    """Use scheduler bounds only. Never drain the device queue for admission."""
-    if getattr(batch, "forward_mode", None) is not None and batch.forward_mode.is_idle():
-        return True
-    limit = getattr(backend, "graph_kv_bucket_len", None)
-    if limit is None:
-        return True
-    lengths = batch.seq_lens_cpu
-    if lengths is not None:
-        return lengths.numel() == 0 or int(lengths.max()) + extra <= limit
-    bound = batch.max_seq_len_override
-    if bound is None:
-        bound = getattr(backend, "max_context_len", None)
-    return bound is not None and bound + extra <= limit
+def _backend_can_run_graph(backend, batch: "ForwardBatch", extra: int = 0) -> bool:
+    check = getattr(backend, "can_run_graph_batch", None)
+    return True if check is None else bool(check(batch, extra))
 
 
 class GaudiGraphRunner(DecodeCudaGraphRunner):
-    """Thin subclass of upstream `DecodeCudaGraphRunner` with Gaudi2 KV bucket admission."""
+    """Thin subclass of upstream `DecodeCudaGraphRunner` for single-graph Gaudi2 decode."""
 
     def can_run_graph(self, forward_batch: "ForwardBatch") -> bool:
         if not super().can_run_graph(forward_batch):
@@ -134,7 +123,7 @@ class GaudiGraphRunner(DecodeCudaGraphRunner):
         extra = 0
         if forward_batch.forward_mode.is_target_verify() and forward_batch.spec_info is not None:
             extra = int(getattr(forward_batch.spec_info, "draft_token_num", 0) or 0)
-        return _fits_kv_bucket(self.attn_backend, forward_batch, extra)
+        return _backend_can_run_graph(self.attn_backend, forward_batch, extra)
 
     def execute(
         self,
@@ -166,7 +155,7 @@ def _make_gaudi_draft_graph_runners():
         def can_run_graph(self, forward_batch: "ForwardBatch") -> bool:
             if not super().can_run_graph(forward_batch):
                 return False
-            return _fits_kv_bucket(
+            return _backend_can_run_graph(
                 self.draft_attn_backend, forward_batch, int(self.speculative_num_steps)
             )
 
@@ -176,6 +165,6 @@ def _make_gaudi_draft_graph_runners():
         def can_run_graph(self, forward_batch: "ForwardBatch") -> bool:
             if not super().can_run_graph(forward_batch):
                 return False
-            return _fits_kv_bucket(self.draft_extend_attn_backend, forward_batch)
+            return _backend_can_run_graph(self.draft_extend_attn_backend, forward_batch)
 
     return GaudiDraftGraphRunner, GaudiDraftExtendGraphRunner

@@ -111,6 +111,23 @@ class GaudiAttnBackend(AttentionBackend):
     def get_cuda_graph_seq_len_fill_value(self) -> int:
         return 1
 
+    def can_run_graph_batch(
+        self, forward_batch: ForwardBatch, extra: int = 0
+    ) -> bool:
+        mode = getattr(forward_batch, "forward_mode", None)
+        if mode is not None and mode.is_idle():
+            return True
+        lengths = getattr(forward_batch, "seq_lens_cpu", None)
+        if lengths is not None:
+            return (
+                lengths.numel() == 0
+                or int(lengths.max()) + extra <= self.graph_kv_bucket_len
+            )
+        bound = getattr(forward_batch, "max_seq_len_override", None)
+        if bound is None:
+            bound = self.max_context_len
+        return bound is not None and bound + extra <= self.graph_kv_bucket_len
+
     def init_cuda_graph_state(self, max_bs: int, max_num_tokens: int) -> None:
         self._cg_max_bs = int(max_bs)
         self._cg_req_pool_indices_i32 = torch.zeros(
@@ -482,6 +499,13 @@ class GaudiMultiStepDraftBackend:
         )
         self._cg_req_pool_indices_i32: Optional[torch.Tensor] = None
         self._cg_block_table: Optional[torch.Tensor] = None
+
+    def can_run_graph_batch(
+        self, forward_batch: ForwardBatch, extra: int = 0
+    ) -> bool:
+        if not self.attn_backends:
+            return True
+        return self.attn_backends[0].can_run_graph_batch(forward_batch, extra)
 
     def init_cuda_graph_state(self, max_bs: int, max_num_tokens: int) -> None:
         if not self.attn_backends:

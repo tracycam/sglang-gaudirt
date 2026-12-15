@@ -296,17 +296,27 @@ def test_platform_contract_metadata() -> None:
 def test_graph_runner_bucket_admission() -> None:
     _require_sglang_oot()
     torch = _require_torch()
-    from sglang_gaudirt.graph_runner import _fits_kv_bucket
+    from sglang_gaudirt.attention import GaudiAttnBackend
+    from sglang_gaudirt.graph_runner import _backend_can_run_graph
 
-    backend = SimpleNamespace(graph_kv_bucket_len=1024, max_context_len=8192)
+    # Dense MHA backend checks its own graph_kv_bucket_len via can_run_graph_batch.
+    dense_be = SimpleNamespace(graph_kv_bucket_len=1024, max_context_len=8192)
+    dense_be.can_run_graph_batch = lambda b, extra=0: GaudiAttnBackend.can_run_graph_batch(
+        dense_be, b, extra
+    )
     batch = SimpleNamespace(seq_lens_cpu=torch.tensor([128, 1024]), max_seq_len_override=None)
-    assert _fits_kv_bucket(backend, batch)
-    assert not _fits_kv_bucket(backend, batch, extra=1)
+    assert _backend_can_run_graph(dense_be, batch)
+    assert not _backend_can_run_graph(dense_be, batch, extra=1)
     batch.seq_lens_cpu = None
-    assert not _fits_kv_bucket(backend, batch)
+    assert not _backend_can_run_graph(dense_be, batch)
     batch.max_seq_len_override = 1020
-    assert _fits_kv_bucket(backend, batch, extra=4)
-    assert not _fits_kv_bucket(backend, batch, extra=5)
+    assert _backend_can_run_graph(dense_be, batch, extra=4)
+    assert not _backend_can_run_graph(dense_be, batch, extra=5)
+
+    # Length-orthogonal backend (no can_run_graph_batch, e.g. GaudiCompressedAttnBackend)
+    # is always admitted across 1..128K with zero bucket checks in graph_runner.
+    ortho_be = SimpleNamespace(max_context_len=131072)
+    assert _backend_can_run_graph(ortho_be, batch, extra=128)
 
 
 def test_ue8m0_normalization_and_mxfp4_repack_and_oot_hooks() -> None:
@@ -979,6 +989,130 @@ def test_b22_fork_join_async_overlap_seams(monkeypatch):
         ("shared_expert_compute",),
         ("comp_wait", 105),
     ]
+
+
+def test_b23_paged_indexer_and_no_kv_buckets(monkeypatch) -> None:
+    """Pure-host B2.3 check: composable paged score+topk+block_max wiring and zero KV buckets."""
+    _require_sglang_oot()
+    torch = _require_torch()
+    import inspect
+    import sglang.srt.managers.scheduler_components.dp_attn as dp_attn_mod
+    import sglang_gaudirt.compressed_attention as ca
+    import sglang_gaudirt.graph_runner as gr
+
+    # 1. Static KV buckets, dp_attn bucket-voting patch, and _fits_kv_bucket are completely gone.
+    assert not hasattr(ca, "_DEFAULT_GRAPH_KV_BUCKETS")
+    assert not hasattr(ca, "_parse_kv_buckets")
+    assert not hasattr(ca, "_GaudiKvBucketVariants")
+    assert not hasattr(ca.GaudiCompressedAttnBackend, "get_decode_graph_variants")
+    assert not hasattr(ca.GaudiCompressedAttnBackend, "can_run_graph_batch")
+    assert not hasattr(gr, "_fits_kv_bucket")
+    assert "graph_kv_bucket_len" not in inspect.getsource(
+        dp_attn_mod._local_decode_cuda_graph_vote
+    )
+
+    # 2. End-to-end host reference check of full / publish / consume wiring via stubbed B2.3 ops.
+    def _ref_gather_strided_2d(table, row_ids, col_ids, out, row_lens=None, col_stride=1, val_shift=0):
+        B, C = col_ids.shape
+        for b in range(B):
+            r = int(row_ids[b])
+            lim = int(row_lens[b]) if row_lens is not None else table.shape[1]
+            for j in range(C):
+                c = int(col_ids[b, j])
+                tc = c * col_stride
+                if c < 0 or c >= lim or r < 0 or r >= table.shape[0] or tc >= table.shape[1]:
+                    out[b, j] = -1
+                else:
+                    v = int(table[r, tc])
+                    out[b, j] = (v >> val_shift) if v >= 0 else -1
+        return out
+
+    def _ref_paged_score_topk(
+        q, weights, k_pool, slot_table, out_vals, out_idx,
+        req_rows=None, row_lens=None, out_block_max=None,
+        max_cols=0, slot_stride=1, slot_shift=0, block_size=0,
+    ):
+        B, H, D = q.shape
+        k = out_vals.shape[1]
+        for b in range(B):
+            lim = int(row_lens[b]) if row_lens is not None else max_cols
+            lim = max(0, min(lim, max_cols))
+            scores = torch.full((max_cols,), float("-inf"), dtype=torch.float32)
+            for c in range(lim):
+                if req_rows is not None:
+                    r = int(req_rows[b])
+                    raw = int(slot_table[r, c * slot_stride])
+                    sl = (raw >> slot_shift) if raw >= 0 else -1
+                else:
+                    sl = int(slot_table[b, c])
+                if 0 <= sl < k_pool.shape[0]:
+                    dots = (q[b].float() * k_pool[sl].float()).sum(dim=-1).clamp_min(0.0)
+                    scores[c] = (dots * weights[b].float()).sum()
+            if block_size > 0 and out_block_max is not None:
+                mb = out_block_max.shape[1]
+                padded = torch.nn.functional.pad(
+                    scores, (0, mb * block_size - max_cols), value=float("-inf")
+                )
+                out_block_max[b] = padded.view(mb, block_size).amax(dim=-1)
+            valid_mask = scores > float("-inf")
+            if valid_mask.any():
+                # Stable descending score, smallest-index tie-break, ascending output order
+                order = scores.argsort(descending=True, stable=True)
+                valid_order = order[valid_mask[order]][:k]
+                kept_idx = valid_order.sort().values
+                out_idx[b] = -1
+                out_vals[b] = float("-inf")
+                out_idx[b, : kept_idx.numel()] = kept_idx.to(torch.int32)
+                out_vals[b, : kept_idx.numel()] = scores[kept_idx]
+            else:
+                out_idx[b] = -1
+                out_vals[b] = float("-inf")
+        return out_vals, out_idx
+
+    fake_ops = SimpleNamespace(
+        gather_strided_2d_out=_ref_gather_strided_2d,
+        paged_weighted_score_topk_out=_ref_paged_score_topk,
+    )
+    monkeypatch.setattr(torch.ops, "gaudi", fake_ops, raising=False)
+
+    rng = torch.Generator().manual_seed(7)
+    length, ratio = 128, 2
+    max_cols = length // ratio  # 64
+    k_topk = 16
+    table = torch.stack([torch.randperm(length, generator=rng) for _ in range(2)]).to(torch.int32)
+    k_pool = torch.randint(1, 50, (length, 16), generator=rng).to(torch.bfloat16)
+    q = torch.zeros((2, 4, 16), dtype=torch.bfloat16)
+    q[:, 0, 0] = 1
+    w = torch.ones((2, 4), dtype=torch.bfloat16)
+    proj = SimpleNamespace(index_head_dim=16, index_topk=k_topk, queries=lambda *a, **kw: q, head_weights=lambda _: w)
+    pool = SimpleNamespace(get_low_ratio_index_k_pool=lambda layer_id: k_pool)
+    positions = torch.tensor([119, 19], dtype=torch.long)  # lens = [60, 10] (< k_topk for row 1)
+    common = dict(
+        indexer=proj, compress_ratio=ratio, freqs_cis=None, x=None, q_lora=None,
+        positions=positions, req_rows=torch.tensor([0, 1], dtype=torch.int32),
+        paged_metadata=SimpleNamespace(max_compressed_seq_len=max_cols), is_verify=False,
+    )
+    out_full = torch.empty((2, k_topk), dtype=torch.int32)
+    out_pub = torch.empty((2, k_topk), dtype=torch.int32)
+    out_con = torch.empty((2, k_topk), dtype=torch.int32)
+    full = ca._GaudiFullTopKIndexer(token_to_kv_pool=pool, req_to_token=table)
+    cand = ca._GaudiCandidateIndexer(
+        token_to_kv_pool=pool, req_to_token=table, candidate_topk_blocks=4, candidate_block_size=8
+    )
+    full.topk_decode(ca.DecodeInputs(**common, layer_id=20, out_page_indices=out_full))
+    published = cand.publish_decode(ca.DecodeInputs(**common, layer_id=20, out_page_indices=out_pub))
+    cand.consume_decode(ca.DecodeInputs(**common, layer_id=24, out_page_indices=out_con), published)
+
+    assert published is not None and published.slots.shape == (2, 32)
+    assert torch.equal(out_full, out_pub)
+    # Row 1 has only 10 valid compressed entries (< k_topk=16): exact logical slots + 6 trailing -1s
+    expected_r1 = table[1, :20:2] // 2
+    assert torch.equal(out_full[1, :10], expected_r1)
+    assert torch.all(out_full[1, 10:] == -1)
+    assert torch.equal(out_con[1], out_full[1])
+    # Row 0: newest valid block (col 56..59 -> block 7) MUST be present in published columns!
+    assert (published.columns[0] == 59).any()
+
 
 
 

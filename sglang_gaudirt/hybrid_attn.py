@@ -904,6 +904,12 @@ class GaudiHybridLinearAttnBackend(AttentionBackend):
     def data_type(self):
         return self.full_attn_backend.data_type
 
+    def can_run_graph_batch(
+        self, forward_batch: ForwardBatch, extra: int = 0
+    ) -> bool:
+        check = getattr(self.full_attn_backend, "can_run_graph_batch", None)
+        return True if check is None else bool(check(forward_batch, extra))
+
     def _is_full_attn(
         self, layer: Optional["RadixAttention"], layer_id: Optional[int] = None
     ) -> bool:

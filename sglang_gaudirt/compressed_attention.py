@@ -4,7 +4,6 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
-import os
 from typing import Literal, Optional, Sequence, Tuple, Union
 
 import torch
@@ -12,9 +11,6 @@ import torch
 from sglang.kernels.ops.attention.dsv4.attn_metadata_kernels import (
     BuildCausalSwaPageIndices,
     BuildPageTablePositions,
-)
-from sglang.kernels.ops.attention.dsv4.candidate_blocks import (
-    select_candidate_block_ids,
 )
 from sglang.kernels.ops.attention.dsv4.kv_layout import KVLayout
 from sglang.srt.layers.attention.deepseek_v4_backend import (
@@ -40,7 +36,6 @@ from sglang.srt.mem_cache.deepseek_v4_memory_pool import (
 )
 from sglang.srt.model_executor.forward_batch_info import ForwardBatch
 from sglang.srt.model_executor.runner_utils.capture_mode import (
-    get_capture_attention_variant,
     get_is_capture_mode,
 )
 
@@ -251,6 +246,13 @@ class GaudiCompressedKVPool(DeepSeekV4TokenToKVPool):
         buf = self.get_swa_raw_buffer(layer_id)
         _gaudi_row_scatter(kv_norm, swa_loc, buf)
 
+    def get_low_ratio_index_k_pool(self, layer_id: int) -> torch.Tensor:
+        """Return the raw flat BF16 index-K pool buffer for paged device-side scoring."""
+        self.wait_layer_transfer(layer_id)
+        compress_ratio, compress_layer_id, _ = self.layer_mapping[layer_id]
+        idx_pool = self._indexer_pool(compress_ratio)
+        return idx_pool.index_k_with_scale_buffer[compress_layer_id - idx_pool.start_layer]
+
 
 @dataclass(frozen=True)
 class _IndexRows(CandidateMetadata):
@@ -262,64 +264,118 @@ class _IndexRows(CandidateMetadata):
     columns: Optional[torch.Tensor] = None
 
 
-def _index_rows(inputs: DecodeInputs, req_to_token: torch.Tensor, lens: torch.Tensor) -> _IndexRows:
-    ratio = inputs.compress_ratio
-    if ratio not in (1, 2):
-        raise ValueError("Low-ratio index rows require compression ratio 1 or 2")
-    width = min(inputs.paged_metadata.max_compressed_seq_len, req_to_token.shape[1] // ratio)
-    col = torch.arange(width, dtype=torch.int32, device=lens.device)
-    valid = col[None, :] < lens[:, None]
-    slots = torch.empty_like(valid, dtype=torch.int32)
-    torch.ops.gaudi.row_gather_out(
-        req_to_token, inputs.req_rows.contiguous(), slots, False, ratio, ratio.bit_length() - 1
+def _resolve_index_k_pool(
+    pool: DeepSeekV4TokenToKVPool, layer_id: int
+) -> torch.Tensor:
+    get_pool = getattr(pool, "get_low_ratio_index_k_pool", None)
+    if get_pool is not None:
+        buf = get_pool(layer_id)
+    else:
+        buf = pool.get_low_ratio_index_k_dequant(layer_id, None)
+    if buf.ndim > 2:
+        buf = buf.reshape(-1, buf.shape[-1])
+    if buf.dtype == torch.bfloat16 and buf.is_contiguous():
+        return buf
+    return buf.to(torch.bfloat16).contiguous()
+
+
+def _prepare_indexer_qw(
+    inputs: DecodeInputs,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    q = inputs.indexer.queries(
+        inputs.q_lora, inputs.freqs_cis, positions=inputs.positions
     )
-    return _IndexRows(slots.masked_fill(~valid, 0), valid, ratio)
+    weights = inputs.indexer.head_weights(inputs.x)
+    q_c = (
+        q
+        if (q.dtype == torch.bfloat16 and q.is_contiguous())
+        else q.to(torch.bfloat16).contiguous()
+    )
+    w_c = (
+        weights
+        if (
+            weights.dtype in (torch.bfloat16, torch.float32)
+            and weights.is_contiguous()
+        )
+        else weights.to(torch.float32).contiguous()
+    )
+    return q_c, w_c
 
 
-def _score_and_select(
+def _gather_all_short_rows(
+    req_to_token: torch.Tensor,
+    req_rows: torch.Tensor,
+    lens: torch.Tensor,
+    width: int,
+    ratio: int,
+) -> torch.Tensor:
+    batch = int(req_rows.shape[0])
+    shift = ratio.bit_length() - 1
+    cols = (
+        torch.arange(width, dtype=torch.int32, device=lens.device)
+        .unsqueeze(0)
+        .expand(batch, width)
+        .contiguous()
+    )
+    slots = torch.empty((batch, width), dtype=torch.int32, device=lens.device)
+    torch.ops.gaudi.gather_strided_2d_out(
+        req_to_token, req_rows, cols, slots, lens, ratio, shift
+    )
+    return slots
+
+
+def _paged_score_and_gather_slots(
     inputs: DecodeInputs,
     pool: DeepSeekV4TokenToKVPool,
-    rows: _IndexRows,
+    req_to_token: torch.Tensor,
+    req_rows: torch.Tensor,
+    lens: torch.Tensor,
+    max_cols: int,
+    ratio: int,
     *,
-    return_scores: bool = True,
-):
-    """Score only the supplied columns. Write slots in logical, never physical, order."""
-    inputs.reset_outputs()
-    batch, width = rows.slots.shape
-    if batch == 0 or width == 0:
-        return None
-    indexer = inputs.indexer
-    if not return_scores and width <= indexer.index_topk:
-        if rows.columns is None:
-            selected = rows.slots.masked_fill(~rows.valid, -1)
-        else:
-            order = rows.columns.sort(dim=-1).indices
-            selected = rows.slots.gather(1, order).masked_fill(
-                ~rows.valid.gather(1, order), -1
-            )
-        inputs.out_page_indices[:batch, :width] = selected
-        return None
-    q = indexer.queries(inputs.q_lora, inputs.freqs_cis, positions=inputs.positions)
-    weights = indexer.head_weights(inputs.x)
-    key = pool.get_low_ratio_index_k_dequant(inputs.layer_id, rows.slots.reshape(-1))
-    key = key.view(batch, width, indexer.index_head_dim)
-    logits = torch.bmm(q, key.transpose(1, 2))
-    scores = torch.empty((batch, width), dtype=torch.float32, device=logits.device)
-    torch.ops.gaudi.weighted_relu_reduce_out(logits, weights.contiguous(), scores)
-    scores = scores.masked_fill(~rows.valid, -torch.inf)
+    block_size: int = 0,
+) -> Optional[torch.Tensor]:
+    """Composable B2.3 paged scoring + streaming Top-K (+ optional block_max).
 
-    k = min(indexer.index_topk, width)
-    picks = scores.topk(k, dim=-1, sorted=False).indices
-    if rows.columns is None:
-        picks = picks.sort(dim=-1).values
-    else:
-        # Keep the publisher's block order for score ties. Reorder only
-        # the selected entries, placing the right-padding sentinel last.
-        order = rows.columns.gather(1, picks).sort(dim=-1).indices
-        picks = picks.gather(1, order)
-    selected = rows.slots.gather(1, picks)
-    inputs.out_page_indices[:batch, :k] = selected.masked_fill(~rows.valid.gather(1, picks), -1)
-    return scores
+    Zero `[B, max_cols]` dense score or key HBM materialization; reads `lens` on
+    device so runtime work is strictly `O(lens[b])` inside a single captured graph.
+    """
+    batch = int(req_rows.shape[0])
+    k = min(int(inputs.indexer.index_topk), max_cols)
+    shift = ratio.bit_length() - 1
+    q_c, w_c = _prepare_indexer_qw(inputs)
+    k_pool = _resolve_index_k_pool(pool, inputs.layer_id)
+
+    out_vals = torch.empty((batch, k), dtype=torch.float32, device=q_c.device)
+    out_idx = torch.empty((batch, k), dtype=torch.int32, device=q_c.device)
+    block_max: Optional[torch.Tensor] = None
+    if block_size > 0:
+        max_blocks = (max_cols + block_size - 1) // block_size
+        block_max = torch.empty(
+            (batch, max_blocks), dtype=torch.float32, device=q_c.device
+        )
+
+    torch.ops.gaudi.paged_weighted_score_topk_out(
+        q_c,
+        w_c,
+        k_pool,
+        req_to_token,
+        out_vals,
+        out_idx,
+        req_rows,
+        lens,
+        block_max,
+        max_cols,
+        ratio,
+        shift,
+        block_size,
+    )
+    out_slots = torch.empty((batch, k), dtype=torch.int32, device=q_c.device)
+    torch.ops.gaudi.gather_strided_2d_out(
+        req_to_token, req_rows, out_idx, out_slots, lens, ratio, shift
+    )
+    inputs.out_page_indices[:batch, :k] = out_slots
+    return block_max
 
 
 class _GaudiFullTopKIndexer(FullTopKIndexer):
@@ -333,10 +389,37 @@ class _GaudiFullTopKIndexer(FullTopKIndexer):
         self.use_deep_select_decode = False
 
     def topk_decode(self, inputs: DecodeInputs) -> None:
-        with torch.gaudi.profiler.scope("dsv4.indexer_decode_full", category="mme"):
-            lens = (inputs.positions.int() + 1) // inputs.compress_ratio
-            rows = _index_rows(inputs, self.req_to_token, lens)
-            _score_and_select(inputs, self.token_to_kv_pool, rows, return_scores=False)
+        with torch.gaudi.profiler.scope("dsv4.indexer_decode_full", category="tpc"):
+            inputs.reset_outputs()
+            ratio = inputs.compress_ratio
+            if ratio not in (1, 2):
+                raise ValueError("Low-ratio index rows require compression ratio 1 or 2")
+            req_rows = _to_i32_contig(inputs.req_rows)
+            batch = int(req_rows.shape[0])
+            req_to_token = _to_i32_contig(self.req_to_token)
+            max_cols = min(
+                int(inputs.paged_metadata.max_compressed_seq_len),
+                int(req_to_token.shape[1]) // ratio,
+            )
+            if batch == 0 or max_cols == 0:
+                return
+            lens = _to_i32_contig((inputs.positions.int() + 1) // ratio)
+            if max_cols <= int(inputs.indexer.index_topk):
+                slots = _gather_all_short_rows(
+                    req_to_token, req_rows, lens, max_cols, ratio
+                )
+                inputs.out_page_indices[:batch, :max_cols] = slots
+                return
+            _paged_score_and_gather_slots(
+                inputs,
+                self.token_to_kv_pool,
+                req_to_token,
+                req_rows,
+                lens,
+                max_cols,
+                ratio,
+                block_size=0,
+            )
 
 
 class _GaudiCandidateIndexer(DenseBlocksBackend):
@@ -351,113 +434,145 @@ class _GaudiCandidateIndexer(DenseBlocksBackend):
         )
 
     def publish_decode(self, inputs: DecodeInputs) -> Optional[_IndexRows]:
-        with torch.gaudi.profiler.scope("dsv4.indexer_decode_publish", category="mme"):
-            lens = (inputs.positions.int() + 1) // inputs.compress_ratio
-            rows = _index_rows(inputs, self.req_to_token, lens)
-            width = rows.slots.shape[1]
-            span = self.topk_blocks * self.block_size
-            if (
-                rows.slots.shape[0] > 0
-                and 0 < width <= inputs.indexer.index_topk
-                and (span <= 0 or width <= span)
-            ):
-                _score_and_select(
-                    inputs, self.token_to_kv_pool, rows, return_scores=False
-                )
-                return rows
-            scores = _score_and_select(
-                inputs, self.token_to_kv_pool, rows, return_scores=True
+        with torch.gaudi.profiler.scope("dsv4.indexer_decode_publish", category="tpc"):
+            inputs.reset_outputs()
+            ratio = inputs.compress_ratio
+            if ratio not in (1, 2):
+                raise ValueError("Low-ratio index rows require compression ratio 1 or 2")
+            req_rows = _to_i32_contig(inputs.req_rows)
+            batch = int(req_rows.shape[0])
+            req_to_token = _to_i32_contig(self.req_to_token)
+            max_cols = min(
+                int(inputs.paged_metadata.max_compressed_seq_len),
+                int(req_to_token.shape[1]) // ratio,
             )
-            if scores is None:
+            if batch == 0 or max_cols == 0:
                 return None
-            blocks = select_candidate_block_ids(
-                scores, lens[:, None], topk_blocks=self.topk_blocks, block_size=self.block_size
+            lens = _to_i32_contig((inputs.positions.int() + 1) // ratio)
+            span = self.topk_blocks * self.block_size
+            if max_cols <= int(inputs.indexer.index_topk) and (
+                span <= 0 or max_cols <= span
+            ):
+                slots = _gather_all_short_rows(
+                    req_to_token, req_rows, lens, max_cols, ratio
+                )
+                inputs.out_page_indices[:batch, :max_cols] = slots
+                return _IndexRows(slots, slots >= 0, ratio)
+
+            block_max = _paged_score_and_gather_slots(
+                inputs,
+                self.token_to_kv_pool,
+                req_to_token,
+                req_rows,
+                lens,
+                max_cols,
+                ratio,
+                block_size=self.block_size,
             )
-            offsets = torch.arange(self.block_size, dtype=torch.int32, device=blocks.device)
+            assert block_max is not None
+            # Model-layer candidate-block publishing policy: retain the newest valid
+            # block unconditionally (+inf), select top-K blocks in deterministic score
+            # order, and gather ONLY the candidate block slots (never full max_cols).
+            max_blocks = int(block_max.shape[1])
+            blk_ids = torch.arange(
+                max_blocks, dtype=torch.int32, device=block_max.device
+            ).unsqueeze(0)
+            last_blk = ((lens - 1) // self.block_size).unsqueeze(1)
+            block_max = block_max.masked_fill(
+                (blk_ids == last_blk) & (lens > 0).unsqueeze(1), torch.inf
+            )
+            k_blocks = min(self.topk_blocks, max_blocks)
+            top = block_max.topk(k_blocks, dim=-1, sorted=True)
+            blocks = top.indices.to(torch.int32).masked_fill_(
+                ~(top.values > -torch.inf), -1
+            )
+            offsets = torch.arange(
+                self.block_size, dtype=torch.int32, device=blocks.device
+            )
             cols = (blocks[:, :, None] * self.block_size + offsets).flatten(1)
-            valid = (cols >= 0) & (cols < lens[:, None]) & (cols < width)
-            slots = rows.slots.gather(1, cols.masked_fill(~valid, 0).long())
-            return _IndexRows(slots, valid, rows.ratio, cols.masked_fill(~valid, width))
+            valid = (
+                (blocks[:, :, None] >= 0).expand(-1, -1, self.block_size).flatten(1)
+                & (cols < lens[:, None])
+                & (cols < max_cols)
+            )
+            cand_cols = cols.masked_fill(~valid, -1).contiguous()
+            cand_slots = torch.empty_like(cand_cols)
+            torch.ops.gaudi.gather_strided_2d_out(
+                req_to_token,
+                req_rows,
+                cand_cols,
+                cand_slots,
+                lens,
+                ratio,
+                ratio.bit_length() - 1,
+            )
+            return _IndexRows(
+                cand_slots, valid, ratio, cols.masked_fill(~valid, max_cols)
+            )
 
     def consume_decode(self, inputs: DecodeInputs, published: Optional[_IndexRows]) -> None:
-        with torch.gaudi.profiler.scope("dsv4.indexer_decode_consume", category="mme"):
+        with torch.gaudi.profiler.scope("dsv4.indexer_decode_consume", category="tpc"):
+            inputs.reset_outputs()
             if inputs.req_rows.numel() == 0 or inputs.paged_metadata.max_compressed_seq_len == 0:
-                inputs.reset_outputs()
                 return
             if published is None or published.ratio != inputs.compress_ratio:
                 raise ValueError("Candidate decode needs a publication at the same compression ratio")
-            _score_and_select(inputs, self.token_to_kv_pool, published, return_scores=False)
+            batch, width = published.slots.shape
+            if batch == 0 or width == 0:
+                return
+            if width <= int(inputs.indexer.index_topk):
+                if published.columns is None:
+                    selected = published.slots.masked_fill(~published.valid, -1)
+                else:
+                    order = published.columns.sort(dim=-1).indices
+                    selected = published.slots.gather(1, order).masked_fill(
+                        ~published.valid.gather(1, order), -1
+                    )
+                inputs.out_page_indices[:batch, :width] = selected
+                return
 
-
-_DEFAULT_GRAPH_KV_BUCKETS: tuple[int, ...] = (512, 2048, 8192)
-
-
-def _parse_kv_buckets(page_size: int, max_cap: int) -> tuple[int, ...]:
-    env_buckets = os.environ.get("SGLANG_GAUDI_GRAPH_KV_BUCKETS")
-    if env_buckets is not None and env_buckets.strip():
-        raw = [int(part.strip()) for part in env_buckets.split(",") if part.strip()]
-        if not raw or any(v <= 0 for v in raw):
-            raise ValueError("SGLANG_GAUDI_GRAPH_KV_BUCKETS must contain positive integers")
-    else:
-        env_single = os.environ.get("SGLANG_GAUDI_GRAPH_KV_BUCKET_LEN")
-        if env_single is not None:
-            single = int(env_single)
-            if single <= 0:
-                raise ValueError("SGLANG_GAUDI_GRAPH_KV_BUCKET_LEN must be positive")
-            raw = [single]
-        else:
-            raw = list(_DEFAULT_GRAPH_KV_BUCKETS)
-    aligned = sorted(
-        {
-            min(((v + page_size - 1) // page_size) * page_size, max_cap)
-            for v in raw
-        }
-    )
-    return tuple(aligned)
-
-
-@dataclass(frozen=True)
-class _GaudiKvBucketVariants:
-    """Length-decoupled decode/verify KV bucket graphs (ascending `graph_limits`)."""
-
-    graph_limits: tuple[tuple[str, int], ...]
-    capture_labels: tuple[str, ...]
-    verify_extra_tokens: int = 0
-
-    def select(self, forward_batch: ForwardBatch) -> str:
-        # Idle DP ranks execute dummy seq_len=1; take the smallest/fastest bucket.
-        mode = getattr(forward_batch, "forward_mode", None)
-        if mode is not None and mode.is_idle():
-            return self.graph_limits[0][0]
-        # Read host lengths only; never drain the device queue for variant dispatch.
-        lengths = getattr(forward_batch, "seq_lens_cpu", None)
-        max_seq_len: Optional[int] = None
-        if lengths is not None and lengths.device.type == "cpu" and lengths.numel() > 0:
-            max_seq_len = int(lengths.max())
-        elif self.verify_extra_tokens:
-            max_seq_len = getattr(
-                getattr(forward_batch, "spec_info", None),
-                "candidate_max_seq_len_upper_bound",
-                None,
+            q_c, w_c = _prepare_indexer_qw(inputs)
+            k_pool = _resolve_index_k_pool(self.token_to_kv_pool, inputs.layer_id)
+            k = min(int(inputs.indexer.index_topk), width)
+            direct_slots = _to_i32_contig(
+                published.slots.masked_fill(~published.valid, -1)
             )
-        if max_seq_len is not None:
-            max_seq_len += self.verify_extra_tokens
-            for label, limit in self.graph_limits:
-                if max_seq_len <= limit:
-                    return label
-        return self.graph_limits[-1][0]
-
-
-def _active_capture_kv_bucket_len(backend) -> int:
-    label = get_capture_attention_variant()
-    by_label = getattr(backend, "_kv_bucket_by_label", None)
-    if label is not None and by_label is not None and label in by_label:
-        return by_label[label]
-    return int(backend.graph_kv_bucket_len)
+            out_vals = torch.empty((batch, k), dtype=torch.float32, device=q_c.device)
+            picks = torch.empty((batch, k), dtype=torch.int32, device=q_c.device)
+            torch.ops.gaudi.paged_weighted_score_topk_out(
+                q_c,
+                w_c,
+                k_pool,
+                direct_slots,
+                out_vals,
+                picks,
+                None,
+                None,
+                None,
+                width,
+                1,
+                0,
+                0,
+            )
+            pick_valid = picks >= 0
+            safe_picks = picks.masked_fill(~pick_valid, 0).long()
+            if published.columns is not None:
+                # Reorder ONLY the k selected entries into ascending logical token order,
+                # placing invalid (-1) sentinel slots at the tail with zero D2H sync.
+                picked_cols = published.columns.gather(1, safe_picks).masked_fill(
+                    ~pick_valid, 2147483647
+                )
+                order = picked_cols.sort(dim=-1).indices
+                safe_picks = safe_picks.gather(1, order)
+                pick_valid = pick_valid.gather(1, order)
+            selected = published.slots.gather(1, safe_picks).masked_fill(
+                ~pick_valid, -1
+            )
+            inputs.out_page_indices[:batch, :k] = selected
 
 
 class GaudiCompressedAttnBackend(DeepseekV4AttnBackend):
-    """Gaudi2 48 MiB SRAM Sparse & SWA Attention Backend for compressed MQA models."""
+    """Length-orthogonal Gaudi2 48 MiB SRAM Sparse & SWA Attention Backend (1 graph/BS)."""
 
     def __init__(
         self,
@@ -475,16 +590,9 @@ class GaudiCompressedAttnBackend(DeepseekV4AttnBackend):
             speculative_num_steps=speculative_num_steps,
         )
         self.trtllm_attn = False
-        max_cap = int(self.req_to_token.shape[1])
-        self.graph_kv_buckets = _parse_kv_buckets(self.page_size, max_cap)
-        self._kv_bucket_by_label = {f"kv_{b}": b for b in self.graph_kv_buckets}
-        self.graph_kv_bucket_len = self.graph_kv_buckets[-1]
         self._eager_max_seq_len: Optional[int] = None
         self.max_context_len = int(model_runner.model_config.context_len)
-        self.needs_cpu_seq_lens = (
-            len(self.graph_kv_buckets) > 1
-            or self.graph_kv_bucket_len < self.max_context_len
-        )
+        self.needs_cpu_seq_lens = False
         cfg = model_runner.model_config.hf_text_config
         self.full_topk_indexer = _GaudiFullTopKIndexer(
             token_to_kv_pool=self.token_to_kv_pool,
@@ -545,29 +653,6 @@ class GaudiCompressedAttnBackend(DeepseekV4AttnBackend):
             rows_per_request=rows_per_request,
         )
 
-    def get_decode_graph_variants(
-        self, forward_mode, req_width: int = 1
-    ) -> Optional[_GaudiKvBucketVariants]:
-        from sglang.srt.model_executor.forward_mode import ForwardMode
-
-        if len(self.graph_kv_buckets) <= 1 or self.is_dspark_draft:
-            return None
-        if forward_mode == ForwardMode.DECODE:
-            verify_extra = 0
-        elif forward_mode == ForwardMode.TARGET_VERIFY:
-            verify_extra = max(int(req_width), 0)
-        else:
-            return None
-        graph_limits = tuple((f"kv_{b}", b) for b in self.graph_kv_buckets)
-        # Capture largest bucket first so PyTorch's caching allocator warms
-        # peak workspace blocks once and reuses them for smaller buckets.
-        capture_labels = tuple(label for label, _ in reversed(graph_limits))
-        return _GaudiKvBucketVariants(
-            graph_limits=graph_limits,
-            capture_labels=capture_labels,
-            verify_extra_tokens=verify_extra,
-        )
-
     def init_forward_metadata(self, forward_batch: ForwardBatch) -> None:
         eager_bound: Optional[int] = None
         if not forward_batch.forward_mode.is_extend():
@@ -621,15 +706,13 @@ class GaudiCompressedAttnBackend(DeepseekV4AttnBackend):
         dspark_swa_buffers: Optional[Tuple[torch.Tensor, torch.Tensor]] = None,
         request_window_live_rows: Optional[int] = None,
     ) -> DSV4AttnMetadata:
-        # The model capture scope includes both eager warmups and recording.
-        # Eager decode/verify clamps to the live batch's page-aligned max length.
-        if not is_prefill:
-            if get_is_capture_mode():
-                max_seq_len = min(max_seq_len, _active_capture_kv_bucket_len(self))
-            else:
-                eager_bound = getattr(self, "_eager_max_seq_len", None)
-                if eager_bound is not None:
-                    max_seq_len = min(max_seq_len, eager_bound)
+        # Single captured graph per BS spans full context [1..req_to_token.shape[1]] with
+        # zero static KV buckets; eager decode clamps to the live batch's page-aligned bound.
+        max_seq_len = min(int(max_seq_len), int(req_to_token.shape[1]))
+        if not is_prefill and not get_is_capture_mode():
+            eager_bound = getattr(self, "_eager_max_seq_len", None)
+            if eager_bound is not None:
+                max_seq_len = min(max_seq_len, eager_bound)
         prep = BuildPageTablePositions.torch(
             req_to_token=req_to_token,
             req_pool_indices_repeated=req_pool_indices_repeated,
