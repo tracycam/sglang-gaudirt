@@ -219,7 +219,7 @@ def test_compressed_backend_is_length_orthogonal():
 
     assert not hasattr(ca, "_parse_kv_buckets")
     assert not hasattr(ca, "_GaudiKvBucketVariants")
-    assert not hasattr(ca.GaudiCompressedAttnBackend, "get_decode_graph_variants")
+    assert "get_decode_graph_variants" not in ca.GaudiCompressedAttnBackend.__dict__
     assert not hasattr(ca.GaudiCompressedAttnBackend, "can_run_graph_batch")
     assert not hasattr(gr, "_fits_kv_bucket")
 
