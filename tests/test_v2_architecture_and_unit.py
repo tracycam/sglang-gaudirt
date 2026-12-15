@@ -887,9 +887,9 @@ def test_b21_gaudi_communicator_and_zero_padding_parallel_state(monkeypatch):
             calls.append(("a2a_v", list(send_counts), list(recv_counts), on_comm_stream))
             return recv
 
-        def all_reduce_bf16(self, send, recv, on_comm_stream):
-            calls.append(("ar_bf16", tuple(send.shape), recv is not None, on_comm_stream))
-            return send if recv is None else recv
+        def outplace_all_reduce(self, send, recv, reduce_op):
+            calls.append(("ar_oop", tuple(send.shape), tuple(recv.shape), reduce_op))
+            return recv
 
     class _FakeGroup:
         def _get_backend(self, dev):
@@ -897,6 +897,13 @@ def test_b21_gaudi_communicator_and_zero_padding_parallel_state(monkeypatch):
 
     monkeypatch.setattr(dist, "get_world_size", lambda g: 4)
     monkeypatch.setattr(dist, "get_rank", lambda g: 0)
+    monkeypatch.setattr(
+        dist,
+        "all_reduce",
+        lambda t, op=dist.ReduceOp.SUM, group=None: calls.append(
+            ("dist_ar", tuple(t.shape), op)
+        ),
+    )
 
     plat = GaudiSRTPlatform()
     comm = plat.create_device_communicator(
@@ -914,12 +921,14 @@ def test_b21_gaudi_communicator_and_zero_padding_parallel_state(monkeypatch):
         comm.reduce_scatter(out, inp, op=dist.ReduceOp.SUM, sizes=[8192, 0, 0, 0])
         comm.all_to_all_single(out[:4], inp[:4], output_split_sizes=[2, 0, 2, 0], input_split_sizes=[2, 1, 1, 0])
         comm.all_reduce(inp[:4])
+        comm.outplace_all_reduce(inp[:4], out[:4])
     assert comm.disabled is True
 
     assert ("ag_v", (8192, 16), (8192, 16), [8192 * 16, 0, 0, 0], False, None) in calls
     assert ("rs_v", (8192, 16), (8192, 16), [8192 * 16, 0, 0, 0], "sum", False) in calls
     assert ("a2a_v", [32, 16, 16, 0], [32, 0, 32, 0], False) in calls
-    assert ("ar_bf16", (4, 16), False, False) in calls
+    assert ("dist_ar", (4, 16), dist.ReduceOp.SUM) in calls
+    assert ("ar_oop", (4, 16), (4, 16), "sum") in calls
 
 
 def test_b22_fork_join_async_overlap_seams(monkeypatch):

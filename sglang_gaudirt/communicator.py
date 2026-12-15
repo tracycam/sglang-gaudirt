@@ -126,16 +126,9 @@ class GaudiCommunicator:
             return None
         if self.world_size <= 1 or tensor.numel() == 0:
             return tensor
-        backend = self._require_backend("all_reduce")
+        self._require_backend("all_reduce")
         t = tensor if tensor.is_contiguous() else tensor.contiguous()
-        if (
-            t.dtype == torch.bfloat16
-            and op == ReduceOp.SUM
-            and hasattr(backend, "all_reduce_bf16")
-        ):
-            backend.all_reduce_bf16(t, None, False)
-        else:
-            dist.all_reduce(t, op=op, group=self.group)
+        dist.all_reduce(t, op=op, group=self.group)
         if t is not tensor:
             tensor.copy_(t)
         return tensor
@@ -156,13 +149,8 @@ class GaudiCommunicator:
             return out_tensor
         backend = self._require_backend("outplace_all_reduce")
         inp = in_tensor if in_tensor.is_contiguous() else in_tensor.contiguous()
-        if (
-            inp.dtype == torch.bfloat16
-            and op == ReduceOp.SUM
-            and out_tensor.is_contiguous()
-            and hasattr(backend, "all_reduce_bf16")
-        ):
-            backend.all_reduce_bf16(inp, out_tensor, False)
+        if out_tensor.is_contiguous() and hasattr(backend, "outplace_all_reduce"):
+            backend.outplace_all_reduce(inp, out_tensor, _reduce_op_name(op))
             return out_tensor
         out_tensor.copy_(inp)
         dist.all_reduce(out_tensor, op=op, group=self.group)
