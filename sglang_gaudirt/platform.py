@@ -159,6 +159,9 @@ class GaudiSRTPlatform(SRTPlatform):
     def support_mamba_cache_extra_buffer(self) -> bool:
         return True
 
+    def supports_kv_cache_dtype(self, kv_cache_dtype: str) -> bool:
+        return str(kv_cache_dtype).lower() in ("bfloat16", "bf16", "fp8_e4m3", "mxfp4")
+
     def support_cuda_graph(self) -> bool:
         return True
 

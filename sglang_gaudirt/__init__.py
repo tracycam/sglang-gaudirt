@@ -58,13 +58,16 @@ def register_plugins() -> None:
     if _PLUGINS_REGISTERED:
         return
 
+    from sglang.srt.mem_cache.platform_kv_cache_dtype import register_kv_cache_dtype
     from sglang.srt.server_args import (
         ATTENTION_BACKEND_CHOICES,
         add_attention_backend_choices,
     )
+    import torch
 
     if "gaudi" not in ATTENTION_BACKEND_CHOICES:
         add_attention_backend_choices(["gaudi"])
+    register_kv_cache_dtype("mxfp4", storage_dtype=torch.uint8)
 
     from sglang_gaudirt.ops import register_gaudi_ops
     from sglang_gaudirt.sampler import register_gaudi_sampler

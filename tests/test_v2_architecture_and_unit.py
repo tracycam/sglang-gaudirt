@@ -456,8 +456,10 @@ def test_ue8m0_normalization_and_mxfp4_repack_and_oot_hooks() -> None:
     pool = plat.get_kv_pool_cls(kind="dsv4")
     assert pool.__name__ == "GaudiCompressedKVPool"
     assert pool.paged_token_bytes(512, 128, torch.bfloat16) == (1024, 256)
-    with pytest.raises(ValueError, match="bfloat16"):
-        pool.paged_token_bytes(512, 128, torch.float8_e4m3fn)
+    assert pool.paged_token_bytes(512, 128, torch.float8_e4m3fn) == (528, 132)
+    assert pool.paged_token_bytes(512, 128, torch.uint8) == (272, 68)
+    with pytest.raises(ValueError, match="Unsupported Gaudi KV cache dtype"):
+        pool.paged_token_bytes(512, 128, torch.float16)
     # Operator and attention-backend hooks must live in BaseFusedOp / OOT_ATTENTION_BACKENDS,
     # never on SRTPlatform.
     removed_platform_ops = (
@@ -1139,6 +1141,7 @@ def test_b23_paged_indexer_and_no_kv_buckets(monkeypatch) -> None:
         q, weights, k_pool, slot_table, out_vals, out_idx,
         req_rows=None, row_lens=None, out_block_max=None,
         max_cols=0, slot_stride=1, slot_shift=0, block_size=0,
+        kv_format="bf16", k_scale_pool=None,
     ):
         B, H, D = q.shape
         k = out_idx.shape[1]
@@ -1243,6 +1246,165 @@ def test_b23_paged_indexer_and_no_kv_buckets(monkeypatch) -> None:
     assert torch.equal(out_con[1], out_full[1])
     # Row 0: newest valid block (col 56..59 -> block 7) MUST be present in published columns!
     assert (published.columns[0] == 59).any()
+
+
+def test_d21_lowbit_kv_storage_and_pools():
+    """Verify D2.1 storage-orthogonal BF16 / FP8_143 / MXFP4 KV cache registration,
+    exact physical byte accounting, pool shapes/scales, and fail-fast contracts."""
+    _require_sglang_oot()
+    torch = _require_torch()
+    from sglang.srt.mem_cache.platform_kv_cache_dtype import (
+        registered_kv_cache_storage_dtype,
+    )
+    from sglang_gaudirt import register_plugins
+    from sglang_gaudirt.compressed_attention import (
+        GaudiCompressedKVPool,
+        GaudiIndexerBF16Pool,
+        GaudiSingleBF16KVPool,
+    )
+    from sglang_gaudirt.kv_pool import (
+        GaudiMHATokenToKVPool,
+        gaudi_kv_bytes_per_token,
+        gaudi_kv_format_spec,
+    )
+    from sglang_gaudirt.platform import GaudiSRTPlatform
+
+    register_plugins()
+    assert registered_kv_cache_storage_dtype("mxfp4") == torch.uint8
+
+    plat = GaudiSRTPlatform()
+    assert plat.supports_kv_cache_dtype("bfloat16") is True
+    assert plat.supports_kv_cache_dtype("fp8_e4m3") is True
+    assert plat.supports_kv_cache_dtype("mxfp4") is True
+    assert plat.supports_kv_cache_dtype("int2") is False
+
+    # Exact physical byte accounting (BF16 / FP8_143+UE8M0 / MXFP4+UE8M0)
+    assert GaudiCompressedKVPool.paged_token_bytes(512, 128, torch.bfloat16) == (1024, 256)
+    assert GaudiCompressedKVPool.paged_token_bytes(512, 128, torch.float8_e4m3fn) == (528, 132)
+    assert GaudiCompressedKVPool.paged_token_bytes(512, 128, torch.uint8) == (272, 68)
+    assert gaudi_kv_bytes_per_token(128, torch.bfloat16) == 256
+    assert gaudi_kv_bytes_per_token(128, torch.float8_e4m3fn) == 132
+    assert gaudi_kv_bytes_per_token(128, torch.uint8) == 68
+
+    with pytest.raises(ValueError):
+        gaudi_kv_format_spec(torch.float16, 128)
+    with pytest.raises(ValueError):
+        gaudi_kv_format_spec(torch.float8_e4m3fn, 48)
+    with pytest.raises(ValueError):
+        gaudi_kv_format_spec(torch.uint8, 48)
+
+    # Verify MHA & Compressed single/indexer pool allocations on CPU (and Mod 4 silicon if selected)
+    for dt, expected_fmt, expected_d0, expected_sc in [
+        (torch.bfloat16, "bf16", 128, 0),
+        (torch.float8_e4m3fn, "fp8_143", 128, 4),
+        (torch.uint8, "mxfp4", 64, 4),
+    ]:
+        mha = GaudiMHATokenToKVPool(
+            size=64,
+            page_size=16,
+            dtype=dt,
+            head_num=2,
+            head_dim=128,
+            layer_num=2,
+            device="cpu",
+        )
+        assert mha.kv_format == expected_fmt
+        assert mha.k_buffer[0].shape == (5, 2, 16, expected_d0)
+        assert mha.k_buffer[0].dtype == dt
+        if expected_sc == 0:
+            assert mha.k_scale_buffer is None and mha.v_scale_buffer is None
+            assert mha.get_kv_scale_buffer(0) == (None, None)
+        else:
+            assert mha.k_scale_buffer is not None
+            assert mha.k_scale_buffer[0].shape == (5, 2, 16, expected_sc)
+            assert mha.k_scale_buffer[0].dtype == torch.uint8
+            # Verify move_kv_cache relocates both data and UE8M0 scales
+            mha.k_buffer[0].view(torch.uint8)[1, :, 3, :] = 7
+            mha.k_scale_buffer[0][1, :, 3, :] = 131
+            mha.move_kv_cache(torch.tensor([35]), torch.tensor([19]))
+            assert int(mha.k_buffer[0].view(torch.uint8)[2, 0, 3, 0].item()) == 7
+            assert int(mha.k_scale_buffer[0][2, 0, 3, 0].item()) == 131
+
+        sp = GaudiSingleBF16KVPool(
+            size=256,
+            page_size=256,
+            dtype=dt,
+            qk_nope_head_dim=64,
+            qk_rope_head_dim=64,
+            layer_num=2,
+            device="cpu",
+            enable_memory_saver=False,
+        )
+        assert sp.kv_format == expected_fmt
+        assert sp.get_key_buffer(0).shape == (512, expected_d0)
+        assert sp.get_bytes_per_token() == gaudi_kv_bytes_per_token(128, dt)
+        if expected_sc == 0:
+            assert sp.get_scale_buffer(0) is None
+        else:
+            assert sp.get_scale_buffer(0).shape == (512, expected_sc)
+
+        ip = GaudiIndexerBF16Pool(
+            size=256,
+            page_size=256,
+            dtype=dt,
+            index_head_dim=128,
+            layer_num=2,
+            device="cpu",
+            enable_memory_saver=False,
+            use_fp4_indexer=False,
+        )
+        assert ip.kv_format == expected_fmt
+        assert ip.index_k_with_scale_buffer[0].shape == (512, expected_d0)
+        if expected_sc > 0:
+            assert ip.index_k_scale_buffer[0].shape == (512, expected_sc)
+            with pytest.raises(NotImplementedError):
+                ip.get_index_k_dequant(0)
+
+    # Optional Mod 4 silicon E2E verification of GaudiMHATokenToKVPool + paged attention
+    import os
+    from types import SimpleNamespace
+
+    selected = os.environ.get("GAUDI_TEST_MODULE_ID")
+    if selected is not None:
+        import torch_gaudirt  # noqa: F401
+        import torch.nn.functional as F
+
+        mod = int(selected)
+        torch.gaudi.set_device(mod)
+        dev = f"gaudi:{mod}"
+        rng = torch.Generator().manual_seed(11)
+        B, Hq, Hkv, D, ps = 2, 8, 2, 128, 16
+        k_tok = (torch.randn((32, Hkv, D), generator=rng, dtype=torch.bfloat16) * 0.5).to(dev)
+        v_tok = (torch.randn((32, Hkv, D), generator=rng, dtype=torch.bfloat16) * 0.5).to(dev)
+        q_tok = (torch.randn((B, Hq, D), generator=rng, dtype=torch.bfloat16) * 0.5).to(dev)
+        slots = torch.arange(16, 48, dtype=torch.int32, device=dev)
+        bt = torch.tensor([[1], [2]], dtype=torch.int32, device=dev)
+        sl = torch.tensor([16, 16], dtype=torch.int32, device=dev)
+        layer = SimpleNamespace(layer_id=0)
+        ref = None
+        for dt, cos_min in [
+            (torch.bfloat16, 0.99999),
+            (torch.float8_e4m3fn, 0.998),
+            (torch.uint8, 0.985),
+        ]:
+            pool = GaudiMHATokenToKVPool(
+                size=64, page_size=ps, dtype=dt, head_num=Hkv, head_dim=D, layer_num=1, device=dev
+            )
+            pool.set_kv_buffer(layer, slots, k_tok, v_tok)
+            kb, vb = pool.get_kv_buffer(0)
+            ks, vs = pool.get_kv_scale_buffer(0)
+            out = torch.empty_like(q_tok)
+            torch.ops.gaudi.paged_attention_dynamic_out(
+                q_tok, kb, vb, bt, sl, out, 16, "hnd", True, -1, 0.0, None, 0, 0, True, 0,
+                pool.kv_format, ks, vs,
+            )
+            torch.gaudi.synchronize(mod)
+            if ref is None:
+                ref = out.cpu().float()
+            else:
+                cos = F.cosine_similarity(out.cpu().float().flatten(), ref.flatten(), dim=0).item()
+                assert cos >= cos_min, f"MHA pool {pool.kv_format} cos={cos:.6f} < {cos_min}"
+
 
 
 

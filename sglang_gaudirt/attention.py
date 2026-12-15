@@ -313,6 +313,11 @@ class GaudiAttnBackend(AttentionBackend):
             else -1
         )
         softcap = float(getattr(layer, "logit_cap", 0.0) or 0.0)
+        kv_format = getattr(self.token_to_kv_pool, "kv_format", "bf16")
+        get_scales = getattr(self.token_to_kv_pool, "get_kv_scale_buffer", None)
+        k_scale, v_scale = (
+            get_scales(layer.layer_id) if get_scales is not None else (None, None)
+        )
         torch.ops.gaudi.paged_attention_dynamic_out(
             q_3d,
             k_cache,
@@ -330,6 +335,9 @@ class GaudiAttnBackend(AttentionBackend):
             0,  # tile_k auto
             True,  # derive_q_start (q_start = seq_len - q_len = prefix_len)
             0,  # q_start_offset
+            kv_format,
+            k_scale,
+            v_scale,
         )
         return out_3d
 
@@ -362,8 +370,8 @@ class GaudiAttnBackend(AttentionBackend):
 
         k_cache, v_cache = self.token_to_kv_pool.get_kv_buffer(layer.layer_id)
         q_3d = q.contiguous().view(total_q, num_q_heads, head_dim)
-        if q_3d.dtype != k_cache.dtype:
-            q_3d = q_3d.to(k_cache.dtype)
+        if q_3d.dtype != torch.bfloat16:
+            q_3d = q_3d.to(torch.bfloat16)
 
         # Fast batched path when every request in the extend batch has equal q_len
         # (including all B=1 prefills with or without RadixAttention prefix cache hits).
@@ -441,8 +449,8 @@ class GaudiAttnBackend(AttentionBackend):
 
         k_cache, v_cache = self.token_to_kv_pool.get_kv_buffer(layer.layer_id)
         q_3d = q.contiguous().view(bs, num_q_heads, head_dim)
-        if q_3d.dtype != k_cache.dtype:
-            q_3d = q_3d.to(k_cache.dtype)
+        if q_3d.dtype != torch.bfloat16:
+            q_3d = q_3d.to(torch.bfloat16)
 
         out_3d = self._run_paged_attn(
             q_3d,

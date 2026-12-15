@@ -39,6 +39,10 @@ from sglang.srt.model_executor.runner_utils.capture_mode import (
     get_is_capture_mode,
 )
 
+from sglang_gaudirt.kv_pool import (
+    gaudi_kv_bytes_per_token,
+    gaudi_kv_format_spec,
+)
 
 
 def _to_i32_contig(t: torch.Tensor) -> torch.Tensor:
@@ -47,12 +51,38 @@ def _to_i32_contig(t: torch.Tensor) -> torch.Tensor:
     return t.to(torch.int32).contiguous()
 
 
-def _gaudi_row_scatter(src: torch.Tensor, loc: torch.Tensor, dst: torch.Tensor) -> None:
+def _gaudi_kv_store_rows(
+    src: torch.Tensor,
+    loc: torch.Tensor,
+    dst_data: torch.Tensor,
+    dst_scale: Optional[torch.Tensor] = None,
+    kv_format: str = "bf16",
+) -> None:
     if loc.numel() == 0 or src.shape[0] == 0:
         return
-    src_bf16 = src if (src.dtype == torch.bfloat16 and src.is_contiguous()) else src.to(torch.bfloat16).contiguous()
+    src_bf16 = (
+        src
+        if (src.dtype == torch.bfloat16 and src.is_contiguous())
+        else src.to(torch.bfloat16).contiguous()
+    )
+    if src_bf16.ndim > 2:
+        src_bf16 = src_bf16.reshape(src_bf16.shape[0], -1)
+    dst_2d = (
+        dst_data
+        if dst_data.ndim == 2
+        else dst_data.reshape(-1, dst_data.shape[-1])
+    )
+    sc_2d = (
+        None
+        if dst_scale is None
+        else (
+            dst_scale
+            if dst_scale.ndim == 2
+            else dst_scale.reshape(-1, dst_scale.shape[-1])
+        )
+    )
     loc_i32 = _to_i32_contig(loc.reshape(-1))
-    torch.ops.gaudi.row_scatter_(src_bf16, loc_i32, dst, False)
+    torch.ops.gaudi.kv_store_rows_(src_bf16, loc_i32, dst_2d, sc_2d, kv_format)
 
 
 def _gaudi_row_gather(src: torch.Tensor, slots: torch.Tensor) -> torch.Tensor:
@@ -67,23 +97,49 @@ def _gaudi_row_gather(src: torch.Tensor, slots: torch.Tensor) -> torch.Tensor:
 
 
 class GaudiSingleBF16KVPool(DeepSeekV4SingleKVPool):
-    """Native flat BF16 KV pool `[num_pages * page_size, head_dim]` for Gaudi2 SRAM attention."""
+    """Native flat Gaudi2 KV pool `[num_pages * page_size, D_stored]` (BF16 / FP8_143 / MXFP4)."""
+
+    def _create_buffers(self):
+        head_dim = self.qk_nope_head_dim + self.qk_rope_head_dim
+        self.kv_format, self._kv_storage_dtype, self._data_dim, self._scale_dim = (
+            gaudi_kv_format_spec(self.dtype, head_dim)
+        )
+        super()._create_buffers()
+        if self.kv_format != "bf16":
+            num_pages = _num_dsv4_physical_kv_pages(
+                self.size, self.page_size, self.global_page_size
+            )
+            self.kv_scale_buffer: Optional[list[torch.Tensor]] = [
+                torch.zeros(
+                    (num_pages * self.page_size, self._scale_dim),
+                    dtype=torch.uint8,
+                    device=self.device,
+                )
+                for _ in range(self.layer_num)
+            ]
+        else:
+            self.kv_scale_buffer = None
 
     def get_bytes_per_token(self) -> int:
-        return (self.qk_nope_head_dim + self.qk_rope_head_dim) * 2
+        head_dim = self.qk_nope_head_dim + self.qk_rope_head_dim
+        return gaudi_kv_bytes_per_token(head_dim, self.dtype)
 
     def create_buffer(self, *, num_pages: int) -> torch.Tensor:
-        head_dim = self.qk_nope_head_dim + self.qk_rope_head_dim
-        self.kv_cache_total_dim = head_dim * 2
+        self.kv_cache_total_dim = self.get_bytes_per_token()
         self.bytes_per_page_padded = self.page_size * self.kv_cache_total_dim
         return torch.zeros(
-            (num_pages * self.page_size, head_dim),
-            dtype=torch.bfloat16,
+            (num_pages * self.page_size, self._data_dim),
+            dtype=self._kv_storage_dtype,
             device=self.device,
         )
 
     def get_key_buffer(self, layer_id: int) -> torch.Tensor:
         return self.kv_buffer[layer_id]
+
+    def get_scale_buffer(self, layer_id: int) -> Optional[torch.Tensor]:
+        if self.kv_scale_buffer is None:
+            return None
+        return self.kv_scale_buffer[layer_id]
 
     def set_key_buffer_fused(
         self,
@@ -92,21 +148,33 @@ class GaudiSingleBF16KVPool(DeepSeekV4SingleKVPool):
         cache_k: torch.Tensor,
         freqs_cis: Optional[torch.Tensor] = None,
     ) -> None:
-        k = cache_k if (cache_k.dtype == torch.bfloat16 and cache_k.is_contiguous()) else cache_k.to(torch.bfloat16).contiguous()
+        k = (
+            cache_k
+            if (cache_k.dtype == torch.bfloat16 and cache_k.is_contiguous())
+            else cache_k.to(torch.bfloat16).contiguous()
+        )
         if freqs_cis is not None and k.shape[0] > 0:
             pos = torch.arange(k.shape[0], dtype=torch.int32, device=k.device)
             k_rot = torch.empty_like(k)
-            torch.ops.gaudi.rotary_pos_tail_out(k, freqs_cis.contiguous(), pos, k_rot, False)
+            torch.ops.gaudi.rotary_pos_tail_out(
+                k, freqs_cis.contiguous(), pos, k_rot, False
+            )
             k = k_rot
-        _gaudi_row_scatter(k, loc, self.kv_buffer[layer_id])
+        _gaudi_kv_store_rows(
+            k,
+            loc,
+            self.kv_buffer[layer_id],
+            self.get_scale_buffer(layer_id),
+            self.kv_format,
+        )
 
 
 class GaudiIndexerBF16Pool(DeepSeekV4IndexerPool):
-    """Native flat BF16 Index-K pool `[num_pages * page_size, index_head_dim]` for Gaudi2."""
+    """Native flat Gaudi2 Index-K pool `[num_pages * page_size, D_stored]` (BF16 / FP8_143 / MXFP4)."""
 
     @property
     def index_key_bytes_per_token(self) -> int:
-        return self.index_head_dim * torch.bfloat16.itemsize
+        return gaudi_kv_bytes_per_token(self.index_head_dim, self.dtype)
 
     def get_bytes_per_token(self) -> int:
         return self.index_key_bytes_per_token
@@ -115,32 +183,57 @@ class GaudiIndexerBF16Pool(DeepSeekV4IndexerPool):
         num_pages = _num_dsv4_physical_kv_pages(
             self.size, self.page_size, self.global_page_size
         )
+        self.kv_format, self._kv_storage_dtype, self._data_dim, self._scale_dim = (
+            gaudi_kv_format_spec(self.dtype, self.index_head_dim)
+        )
         self.uses_aiter_fp4_layout = False
         self.index_k_page8 = False
         self.index_k_with_scale_buffer = [
             torch.zeros(
-                (num_pages * self.page_size, self.index_head_dim),
-                dtype=torch.bfloat16,
+                (num_pages * self.page_size, self._data_dim),
+                dtype=self._kv_storage_dtype,
                 device=self.device,
             )
             for _ in range(self.layer_num)
         ]
+        if self.kv_format != "bf16":
+            self.index_k_scale_buffer: Optional[list[torch.Tensor]] = [
+                torch.zeros(
+                    (num_pages * self.page_size, self._scale_dim),
+                    dtype=torch.uint8,
+                    device=self.device,
+                )
+                for _ in range(self.layer_num)
+            ]
+        else:
+            self.index_k_scale_buffer = None
 
     def set_index_fused(
         self, layer_id: int, loc: torch.Tensor, cache_k: torch.Tensor
     ) -> None:
-        buf = self.index_k_with_scale_buffer[layer_id - self.start_layer]
-        _gaudi_row_scatter(cache_k, loc, buf)
+        local_idx = layer_id - self.start_layer
+        buf = self.index_k_with_scale_buffer[local_idx]
+        sc = (
+            None
+            if self.index_k_scale_buffer is None
+            else self.index_k_scale_buffer[local_idx]
+        )
+        _gaudi_kv_store_rows(cache_k, loc, buf, sc, self.kv_format)
 
     def set_index_fp4(
         self, layer_id: int, loc: torch.Tensor, cache_k: torch.Tensor
     ) -> None:
-        # The indexer has already rounded to FP4 and returned BF16 rows.
+        # The indexer passes BF16 rows; `kv_store_rows_` quantizes per `self.kv_format`.
         self.set_index_fused(layer_id, loc, cache_k)
 
     def get_index_k_dequant(
         self, layer_id: int, slots: Optional[torch.Tensor] = None
     ) -> torch.Tensor:
+        if self.kv_format != "bf16":
+            raise NotImplementedError(
+                f"GaudiIndexerPool({self.kv_format}) is consumed directly by "
+                "paged_weighted_score_topk_out; dequantized HBM gather is disabled"
+            )
         buf = self.index_k_with_scale_buffer[layer_id - self.start_layer]
         if slots is None:
             return buf[: self.size]
@@ -148,14 +241,22 @@ class GaudiIndexerBF16Pool(DeepSeekV4IndexerPool):
 
 
 class GaudiCompressedKVPool(DeepSeekV4TokenToKVPool):
-    """Gaudi2 native BF16 compressed KV pool (SWA + ratio-1/2 Extra KV + Index-K)."""
+    """Gaudi2 storage-orthogonal compressed KV pool (BF16 / FP8_143 / MXFP4)."""
+
+    @property
+    def kv_format(self) -> str:
+        head_dim = self.qk_nope_head_dim + self.qk_rope_head_dim
+        return gaudi_kv_format_spec(self.dtype, head_dim)[0]
 
     @staticmethod
-    def paged_token_bytes(head_dim: int, index_head_dim: int, dtype: torch.dtype) -> tuple[int, int]:
-        """Main and index storage both use dense BF16 rows without page padding."""
-        if dtype != torch.bfloat16:
-            raise ValueError("Gaudi compressed KV requires bfloat16")
-        return head_dim * dtype.itemsize, index_head_dim * dtype.itemsize
+    def paged_token_bytes(
+        head_dim: int, index_head_dim: int, dtype: torch.dtype
+    ) -> tuple[int, int]:
+        """Exact physical HBM bytes per token for main KV and index-K pools."""
+        return (
+            gaudi_kv_bytes_per_token(head_dim, dtype),
+            gaudi_kv_bytes_per_token(index_head_dim, dtype),
+        )
 
     def _make_kv_pool(
         self,
@@ -173,7 +274,7 @@ class GaudiCompressedKVPool(DeepSeekV4TokenToKVPool):
         return GaudiSingleBF16KVPool(
             size,
             page_size,
-            torch.bfloat16,
+            dtype,
             self.qk_nope_head_dim,
             self.qk_rope_head_dim,
             layer_num,
@@ -199,7 +300,7 @@ class GaudiCompressedKVPool(DeepSeekV4TokenToKVPool):
         pool = GaudiIndexerBF16Pool(
             size,
             page_size,
-            torch.bfloat16,
+            dtype,
             index_head_dim,
             layer_num,
             device,
@@ -211,6 +312,21 @@ class GaudiCompressedKVPool(DeepSeekV4TokenToKVPool):
         pool.index_k_page8 = False
         return pool
 
+    def get_swa_scale_buffer(self, layer_id: int) -> Optional[torch.Tensor]:
+        if self.request_window is not None:
+            if self.kv_format != "bf16":
+                raise NotImplementedError(
+                    f"GaudiCompressedKVPool({self.kv_format}) does not support request_window"
+                )
+            return None
+        return self.swa_kv_pool.get_scale_buffer(self._swa_local_layer_id(layer_id))
+
+    def get_extra_scale_buffer(self, layer_id: int) -> Optional[torch.Tensor]:
+        self.wait_layer_transfer(layer_id)
+        _, compress_layer_id, compress_kv_pool = self.layer_mapping[layer_id]
+        assert compress_kv_pool is not None
+        return compress_kv_pool.get_scale_buffer(compress_layer_id)
+
     def set_swa_key_buffer_radix_fused(
         self,
         layer_id: int,
@@ -218,7 +334,8 @@ class GaudiCompressedKVPool(DeepSeekV4TokenToKVPool):
         cache_k: torch.Tensor,
     ) -> None:
         buf = self.get_swa_raw_buffer(layer_id)
-        _gaudi_row_scatter(cache_k, swa_loc, buf)
+        sc = self.get_swa_scale_buffer(layer_id)
+        _gaudi_kv_store_rows(cache_k, swa_loc, buf, sc, self.kv_format)
 
     def set_swa_key_buffer_radix_fused_norm_rope(
         self,
@@ -244,14 +361,26 @@ class GaudiCompressedKVPool(DeepSeekV4TokenToKVPool):
             if q_c.data_ptr() != q.data_ptr():
                 q.copy_(q_c)
         buf = self.get_swa_raw_buffer(layer_id)
-        _gaudi_row_scatter(kv_norm, swa_loc, buf)
+        sc = self.get_swa_scale_buffer(layer_id)
+        _gaudi_kv_store_rows(kv_norm, swa_loc, buf, sc, self.kv_format)
 
     def get_low_ratio_index_k_pool(self, layer_id: int) -> torch.Tensor:
-        """Return the raw flat BF16 index-K pool buffer for paged device-side scoring."""
+        """Return the raw flat index-K pool buffer for paged device-side scoring."""
+        data_buf, _, _ = self.get_low_ratio_index_k_pool_with_scale(layer_id)
+        return data_buf
+
+    def get_low_ratio_index_k_pool_with_scale(
+        self, layer_id: int
+    ) -> tuple[torch.Tensor, Optional[torch.Tensor], str]:
+        """Return `(k_pool, k_scale_pool, kv_format)` for paged device-side scoring."""
         self.wait_layer_transfer(layer_id)
         compress_ratio, compress_layer_id, _ = self.layer_mapping[layer_id]
         idx_pool = self._indexer_pool(compress_ratio)
-        return idx_pool.index_k_with_scale_buffer[compress_layer_id - idx_pool.start_layer]
+        local_idx = compress_layer_id - idx_pool.start_layer
+        data_buf = idx_pool.index_k_with_scale_buffer[local_idx]
+        sc_list = getattr(idx_pool, "index_k_scale_buffer", None)
+        scale_buf = None if sc_list is None else sc_list[local_idx]
+        return data_buf, scale_buf, getattr(idx_pool, "kv_format", "bf16")
 
 
 @dataclass(frozen=True)
@@ -267,17 +396,32 @@ class _IndexRows(CandidateMetadata):
 
 def _resolve_index_k_pool(
     pool: DeepSeekV4TokenToKVPool, layer_id: int
-) -> torch.Tensor:
-    get_pool = getattr(pool, "get_low_ratio_index_k_pool", None)
-    if get_pool is not None:
-        buf = get_pool(layer_id)
+) -> tuple[torch.Tensor, Optional[torch.Tensor], str]:
+    get_pool_sc = getattr(pool, "get_low_ratio_index_k_pool_with_scale", None)
+    if get_pool_sc is not None:
+        buf, sc, kv_format = get_pool_sc(layer_id)
     else:
-        buf = pool.get_low_ratio_index_k_dequant(layer_id, None)
+        get_pool = getattr(pool, "get_low_ratio_index_k_pool", None)
+        if get_pool is not None:
+            buf = get_pool(layer_id)
+        else:
+            buf = pool.get_low_ratio_index_k_dequant(layer_id, None)
+        sc = None
+        kv_format = "bf16"
     if buf.ndim > 2:
         buf = buf.reshape(-1, buf.shape[-1])
-    if buf.dtype == torch.bfloat16 and buf.is_contiguous():
-        return buf
-    return buf.to(torch.bfloat16).contiguous()
+    if kv_format == "bf16":
+        if buf.dtype != torch.bfloat16 or not buf.is_contiguous():
+            buf = buf.to(torch.bfloat16).contiguous()
+        return buf, None, "bf16"
+    if not buf.is_contiguous():
+        buf = buf.contiguous()
+    if sc is not None:
+        if sc.ndim > 2:
+            sc = sc.reshape(-1, sc.shape[-1])
+        if not sc.is_contiguous():
+            sc = sc.contiguous()
+    return buf, sc, kv_format
 
 
 def _prepare_indexer_qw(
@@ -346,7 +490,7 @@ def _paged_score_and_gather_slots(
     k = min(int(inputs.indexer.index_topk), max_cols)
     shift = ratio.bit_length() - 1
     q_c, w_c = _prepare_indexer_qw(inputs)
-    k_pool = _resolve_index_k_pool(pool, inputs.layer_id)
+    k_pool, k_scale_pool, kv_format = _resolve_index_k_pool(pool, inputs.layer_id)
 
     out_idx = torch.empty((batch, k), dtype=torch.int32, device=q_c.device)
     block_max: Optional[torch.Tensor] = None
@@ -370,6 +514,8 @@ def _paged_score_and_gather_slots(
         ratio,
         shift,
         block_size,
+        kv_format,
+        k_scale_pool,
     )
     out_slots = torch.empty((batch, k), dtype=torch.int32, device=q_c.device)
     torch.ops.gaudi.gather_strided_2d_out(
@@ -543,7 +689,9 @@ class _GaudiCandidateIndexer(DenseBlocksBackend):
                 return
 
             q_c, w_c = _prepare_indexer_qw(inputs)
-            k_pool = _resolve_index_k_pool(self.token_to_kv_pool, inputs.layer_id)
+            k_pool, k_scale_pool, kv_format = _resolve_index_k_pool(
+                self.token_to_kv_pool, inputs.layer_id
+            )
             k = min(int(inputs.indexer.index_topk), width)
             direct_slots = _to_i32_contig(
                 published.slots.masked_fill(~published.valid, -1)
@@ -563,6 +711,8 @@ class _GaudiCandidateIndexer(DenseBlocksBackend):
                 1,
                 0,
                 0,
+                kv_format,
+                k_scale_pool,
             )
             pick_valid = picks >= 0
             safe_picks = picks.masked_fill(~pick_valid, 0).long()
@@ -879,6 +1029,14 @@ class GaudiCompressedAttnBackend(DeepseekV4AttnBackend):
                 return _to_i32_contig(x[:T])
             return _to_i32_contig(_pad_tensor_to_size(x, T, value=fill))
 
+        kv_format = getattr(pool, "kv_format", "bf16")
+        get_swa_sc = getattr(pool, "get_swa_scale_buffer", None)
+        swa_k_scale = get_swa_sc(layer_id) if get_swa_sc is not None else None
+        if swa_k_scale is not None:
+            if swa_k_scale.ndim > 2:
+                swa_k_scale = swa_k_scale.reshape(-1, swa_k_scale.shape[-1])
+            swa_k_scale = swa_k_scale.contiguous()
+
         swa_k_cache = pool.get_swa_key_buffer_radix(layer_id)
         if swa_k_cache.ndim > 2:
             swa_k_cache = swa_k_cache.reshape(-1, swa_k_cache.shape[-1])
@@ -887,6 +1045,7 @@ class GaudiCompressedAttnBackend(DeepseekV4AttnBackend):
         swa_len = _match_q(core.swa_topk_lengths, fill=0)
 
         extra_k_cache: Optional[torch.Tensor] = None
+        extra_k_scale: Optional[torch.Tensor] = None
         extra_idx: Optional[torch.Tensor] = None
         extra_len: Optional[torch.Tensor] = None
         if compress_ratio != 0:
@@ -894,6 +1053,12 @@ class GaudiCompressedAttnBackend(DeepseekV4AttnBackend):
             if extra_k_cache.ndim > 2:
                 extra_k_cache = extra_k_cache.reshape(-1, extra_k_cache.shape[-1])
             extra_k_cache = extra_k_cache.contiguous()
+            get_extra_sc = getattr(pool, "get_extra_scale_buffer", None)
+            extra_k_scale = get_extra_sc(layer_id) if get_extra_sc is not None else None
+            if extra_k_scale is not None:
+                if extra_k_scale.ndim > 2:
+                    extra_k_scale = extra_k_scale.reshape(-1, extra_k_scale.shape[-1])
+                extra_k_scale = extra_k_scale.contiguous()
             extra_idx = _match_q(core.sparse_page_indices(compress_ratio), fill=-1)
             extra_len = _match_q(core.sparse_topk_lengths(compress_ratio), fill=0)
 
@@ -964,6 +1129,8 @@ class GaudiCompressedAttnBackend(DeepseekV4AttnBackend):
                     sink_f32,
                     None,
                     scale,
+                    kv_format,
+                    swa_k_scale,
                 )
             elif swa_plan is not None and compress_ratio != 0 and extra_k_cache is not None and extra_idx is not None:
                 _, cu_q, cu_kv, kv_slots = swa_plan
@@ -981,6 +1148,8 @@ class GaudiCompressedAttnBackend(DeepseekV4AttnBackend):
                     sink_f32,
                     lse_swa,
                     scale,
+                    kv_format,
+                    swa_k_scale,
                 )
                 torch.ops.gaudi.sparse_kv_attention_sram_out(
                     q_c,
@@ -994,6 +1163,9 @@ class GaudiCompressedAttnBackend(DeepseekV4AttnBackend):
                     None,
                     scale,
                     lse_ext,
+                    kv_format,
+                    extra_k_scale,
+                    None,
                 )
                 torch.ops.gaudi.merge_attention_outputs_out(
                     out, lse_swa, out_ext, lse_ext, out
@@ -1010,5 +1182,9 @@ class GaudiCompressedAttnBackend(DeepseekV4AttnBackend):
                     extra_len,
                     sink_f32,
                     scale,
+                    None,
+                    kv_format,
+                    swa_k_scale,
+                    extra_k_scale,
                 )
         return out
