@@ -386,7 +386,7 @@ def test_draft_factory_wrapper_and_move_accept_seams(gaudi, router_context):
 
     class _FakeKV:
         def move_kv_cache(self, tgt, src):
-            moved.append((tgt.cpu().tolist(), src.cpu().tolist()))
+            moved.append((tgt.clone(), src.clone()))
 
     class _FakeAlloc:
         def get_kvcache(self):
@@ -411,12 +411,115 @@ def test_draft_factory_wrapper_and_move_accept_seams(gaudi, router_context):
     )
     assert moved == []
 
-    # General tree (topk > 1): dispatches non-contiguous slots to move_kv_cache
+    # General tree (topk > 1): fixed-shape zero-padded slot relocation under forbid_sync()
     batch.spec_info = SimpleNamespace(tree_topk=2)
-    move_accept_tokens_to_target_kvcache(
-        batch,
-        torch.tensor([[0, 2, -1]], dtype=torch.int32, device=gaudi),
-        torch.tensor([1], dtype=torch.int32, device=gaudi),
-        _FakeAlloc(),
+    with torch.gaudi.forbid_sync():
+        move_accept_tokens_to_target_kvcache(
+            batch,
+            torch.tensor([[0, 2, -1]], dtype=torch.int32, device=gaudi),
+            torch.tensor([1], dtype=torch.int32, device=gaudi),
+            _FakeAlloc(),
+        )
+    assert [(t.cpu().tolist(), s.cpu().tolist()) for t, s in moved] == [([4, 5, 0], [10, 12, 0])]
+
+    # 6. D2.3 zero-sync gate: GaudiSampler 12B scalar logprobs + all device speculative ops
+    from sglang_gaudirt.sampler import GaudiSampler
+    from sglang_gaudirt.speculative import (
+        gaudi_build_tree_kernel_efficient,
+        gaudi_speculative_sampling,
+        gaudi_top_k_renorm_prob,
+        gaudi_top_p_renorm_prob,
+        gaudi_verify_tree_greedy,
     )
-    assert moved == [([4, 5], [10, 12])]
+
+    rng = torch.Generator().manual_seed(314)
+    logits_lp = (torch.randn((2, 4099), generator=rng, dtype=torch.float32) * 2.0).to(torch.bfloat16)
+    logits_lp_d = logits_lp.to(gaudi)
+    temps_d = torch.tensor([0.8, 0.8], dtype=torch.float32, device=gaudi)
+    top_ps_d = torch.tensor([0.95, 1.0], dtype=torch.float32, device=gaudi)
+    top_ks_d = torch.tensor([16, -1], dtype=torch.int32, device=gaudi)
+    pos_s = torch.tensor([10, 20], dtype=torch.int32, device=gaudi)
+    seeds_s = torch.tensor([77, 88], dtype=torch.int32, device=gaudi)
+    with get_parallel().override(tp_group=SimpleNamespace(world_size=1, device_group=None)):
+        sampler = GaudiSampler()
+        for greedy_flag in (True, False):
+            lout = SimpleNamespace(
+                next_token_logits=logits_lp_d.clone(),
+                next_token_logprobs=None,
+            )
+            sinfo = SimpleNamespace(
+                is_all_greedy=greedy_flag,
+                temperatures=temps_d,
+                top_ps=top_ps_d,
+                top_ks=top_ks_d,
+                min_ps=None,
+                need_min_p_sampling=False,
+                sampling_seed=seeds_s,
+                has_custom_logit_processor=False,
+                custom_logit_processor=None,
+                penalizer_orchestrator=None,
+                grammar_masks=None,
+                grammars=None,
+            )
+            with torch.gaudi.forbid_sync():
+                tok_ids = sampler.forward(
+                    lout,
+                    sinfo,
+                    return_logprob=True,
+                    top_logprobs_nums=[0, 0],
+                    token_ids_logprobs=[None, None],
+                    positions=pos_s,
+                )
+            torch.gaudi.synchronize(torch.device(gaudi).index)
+            assert lout.next_token_logprobs is not None
+            got_ids = tok_ids.cpu().long()
+            got_lp = lout.next_token_logprobs.cpu().float()
+            scale = 1.0 if greedy_flag else (1.0 / 0.8)
+            ref_lsm = torch.nn.functional.log_softmax(logits_lp.float() * scale, dim=-1)
+            ref_lp = ref_lsm[torch.arange(2), got_ids]
+            torch.testing.assert_close(got_lp, ref_lp, rtol=1e-2, atol=1e-2)
+
+    # All speculative tree / renorm ops execute with 0 host syncs under forbid_sync()
+    bs_t, topk_t, steps_t, k_t = 2, 2, 3, 6
+    bonus_d = torch.tensor([10, 10], dtype=torch.int64, device=gaudi)
+    draft_d = torch.tensor([[15, 20, 30, 40, 50], [11, 22, 33, 44, 55]], dtype=torch.int64, device=gaudi)
+    sel_d = torch.tensor([[0, 1, 2, 3, 5], [0, 1, 2, 4, 6]], dtype=torch.int64, device=gaudi)
+    par_d = torch.tensor([[-1, 0, 1, 2], [-1, 0, 1, 2]], dtype=torch.int64, device=gaudi)
+    sl_t = torch.tensor([10, 25], dtype=torch.int32, device=gaudi)
+    p_ren = torch.softmax(torch.randn((2, 4099), generator=rng), dim=-1).to(gaudi)
+    tk_r = torch.tensor([5, 16], dtype=torch.int32, device=gaudi)
+    tp_r = torch.tensor([0.7, 0.9], dtype=torch.float32, device=gaudi)
+    tpred_t = torch.tensor([[20, 99, 50, 99, 99, 99], [11, 33, 88, 55, 88, 77]], dtype=torch.int64, device=gaudi)
+    op_g = torch.empty((bs_t * k_t,), dtype=torch.int32, device=gaudi)
+    ai_g = torch.empty((bs_t, 4), dtype=torch.int32, device=gaudi)
+    an_g = torch.empty((bs_t,), dtype=torch.int32, device=gaudi)
+    tp_s = torch.zeros((bs_t, k_t, 64), dtype=torch.float32, device=gaudi)
+    tp_s[0, 0, 20] = 1.0
+    tp_s[0, 2, 50] = 1.0
+    tp_s[0, 5, 63] = 1.0
+    tp_s[1, 0, 62] = 1.0
+    us_s = torch.full((bs_t, k_t), 0.5, dtype=torch.float32, device=gaudi)
+    uf_s = torch.tensor([0.5, 0.5], dtype=torch.float32, device=gaudi)
+    op_s = torch.empty((bs_t * k_t,), dtype=torch.int32, device=gaudi)
+    ai_s = torch.empty((bs_t, 4), dtype=torch.int32, device=gaudi)
+    an_s = torch.empty((bs_t,), dtype=torch.int32, device=gaudi)
+    with torch.gaudi.forbid_sync():
+        tmask, tpos, tridx, trnxt, trsib, tcands = gaudi_build_tree_kernel_efficient(
+            bonus_d, par_d, sel_d, draft_d, sl_t, 35, topk_t, steps_t, k_t
+        )
+        pk_out = gaudi_top_k_renorm_prob(p_ren, tk_r)
+        pp_out = gaudi_top_p_renorm_prob(p_ren, tp_r)
+        gaudi_verify_tree_greedy(
+            op_g, ai_g, an_g, tcands.view(bs_t, k_t), tridx, trnxt, trsib, tpred_t, topk=topk_t
+        )
+        gaudi_speculative_sampling(
+            op_s, ai_s, an_s, tcands.view(bs_t, k_t), tridx, trnxt, trsib,
+            us_s, uf_s, tp_s, None, 1.0, 1.0, True, False
+        )
+    torch.gaudi.synchronize(torch.device(gaudi).index)
+    assert tpos.cpu().tolist() == [10, 11, 11, 12, 12, 12, 25, 26, 26, 27, 27, 28]
+    assert an_g.cpu().tolist() == [2, 3]
+    assert an_s.cpu().tolist() == [2, 0]
+    assert op_s.cpu()[5].item() == 63 and op_s.cpu()[6].item() == 62
+    torch.testing.assert_close(pk_out.cpu().sum(dim=-1), torch.ones(2), rtol=1e-4, atol=1e-4)
+    torch.testing.assert_close(pp_out.cpu().sum(dim=-1), torch.ones(2), rtol=1e-4, atol=1e-4)

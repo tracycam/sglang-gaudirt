@@ -5,7 +5,6 @@ from __future__ import annotations
 import logging
 from typing import Optional
 
-import numpy as np
 import torch
 
 logger = logging.getLogger(__name__)
@@ -190,64 +189,48 @@ def gaudi_build_tree_kernel_efficient(
             draft_tokens_out,
         )
 
-    # General topk > 1 tree construction (exact match to sgl_build_tree_kernel_efficient_triton).
-    sel_cpu = top_scores_index.to("cpu").tolist()
-    par_cpu = parent_list.to("cpu").tolist() if parent_list.numel() > 0 else [[] for _ in range(bs)]
-    seq_cpu = seq_lens.to("cpu").tolist()
-
-    ret_idx_np = np.arange(bs * k, dtype=np.int64).reshape(bs, k)
-    ret_next_np = np.full((bs, k), -1, dtype=np.int64)
-    ret_sib_np = np.full((bs, k), -1, dtype=np.int64)
-    pos_np = np.zeros((bs, k), dtype=np.int64)
-    mask_np = np.zeros((bs, k, k), dtype=bool)
-
-    for b in range(bs):
-        sl = int(seq_cpu[b])
-        pos_np[b, 0] = sl
-        mask_np[b, 0, 0] = True
-        sel_b = sel_cpu[b]
-        par_b = par_cpu[b]
-        sel_to_pos = {int(sel_b[pp]): pp + 1 for pp in range(k - 1)}
-
-        parent_of = [-1] * k
-        for i in range(k - 1, 0, -1):
-            parent_tb_idx = int(sel_b[i - 1]) // int(topk)
-            if parent_tb_idx == 0:
-                p_pos = 0
-            else:
-                p_tok_idx = int(par_b[parent_tb_idx])
-                p_pos = sel_to_pos.get(p_tok_idx, 0)
-            parent_of[i] = p_pos
-            prev_child = ret_next_np[b, p_pos]
-            ret_next_np[b, p_pos] = i
-            if prev_child != -1:
-                ret_sib_np[b, i] = prev_child
-
-        for i in range(1, k):
-            cur = i
-            depth = 0
-            mask_np[b, i, 0] = True
-            while cur > 0 and depth < spec_steps:
-                mask_np[b, i, cur] = True
-                cur = parent_of[cur]
-                depth += 1
-            pos_np[b, i] = sl + depth
-
-    positions[: bs * k].copy_(torch.from_numpy(pos_np.reshape(-1)).to(dev))
-    retrieve_index = torch.from_numpy(ret_idx_np).to(dev)
-    retrieve_next_token = torch.from_numpy(ret_next_np).to(dev)
-    retrieve_next_sibling = torch.from_numpy(ret_sib_np).to(dev)
-    tree_mask = (
-        tree_mask_buf
-        if tree_mask_buf is not None
-        else torch.from_numpy(mask_np.reshape(-1)).to(dev)
+    # General topk > 1 tree construction on device (0 host sync, 0 CPU fallback).
+    sel_i32 = (
+        top_scores_index.reshape(bs, k - 1).to(torch.int32).contiguous()
+        if k > 1
+        else None
     )
+    par_i32 = (
+        parent_list.reshape(bs, -1).to(torch.int32).contiguous()
+        if parent_list is not None and parent_list.numel() > 0
+        else None
+    )
+    sl_i32 = seq_lens.reshape(bs).to(torch.int32).contiguous()
+    pos_i32 = torch.empty((bs, k), dtype=torch.int32, device=dev)
+    ridx_i32 = torch.empty((bs, k), dtype=torch.int32, device=dev)
+    rnxt_i32 = torch.empty((bs, k), dtype=torch.int32, device=dev)
+    rsib_i32 = torch.empty((bs, k), dtype=torch.int32, device=dev)
+    mask_out = (
+        None
+        if tree_mask_buf is not None
+        else torch.empty((bs * k * k,), dtype=torch.bool, device=dev)
+    )
+    torch.ops.gaudi.build_verify_tree_out(
+        sel_i32,
+        par_i32,
+        sl_i32,
+        int(topk),
+        int(spec_steps),
+        k,
+        pos_i32,
+        ridx_i32,
+        rnxt_i32,
+        rsib_i32,
+        mask_out,
+    )
+    positions[: bs * k].copy_(pos_i32.reshape(-1).to(torch.int64))
+    tree_mask = tree_mask_buf if tree_mask_buf is not None else mask_out
     return (
         tree_mask,
         positions,
-        retrieve_index,
-        retrieve_next_token,
-        retrieve_next_sibling,
+        ridx_i32.to(torch.int64),
+        rnxt_i32.to(torch.int64),
+        rsib_i32.to(torch.int64),
         draft_tokens_out,
     )
 
@@ -263,164 +246,72 @@ def gaudi_verify_tree_greedy(
     target_predict: torch.Tensor,
     topk: int = -1,
 ):
-    """Exact greedy tree/chain verification on Gaudi (zero-sync vectorized for chains)."""
+    """Unified zero-sync device greedy tree/chain verification (1 TPC launch)."""
     bs, k = candidates.shape
     max_accept = int(accept_index.shape[1])
     dev = candidates.device
-    if bs == 0 or k == 0:
+    if bs == 0 or k == 0 or max_accept == 0:
         return predicts, accept_index, accept_token_num
 
-    # Detect linear chain: explicit tree_topk == 1 (zero sync) or single-path link inspection.
-    is_chain = int(topk) == 1
-    if not is_chain:
-        nxt_chain = torch.arange(1, k + 1, dtype=retrieve_next_token.dtype, device=dev)
-        nxt_chain[-1] = -1
-        is_chain = bool(
-            (retrieve_next_token == nxt_chain.unsqueeze(0)).all().item()
-            and (retrieve_next_sibling == -1).all().item()
-        )
-
-    if is_chain:
-        # Vectorized zero-sync linear-chain greedy verify:
-        # draft token candidates[:, 1:] compared against target_predict[:, :-1].
-        if k > 1 and max_accept > 1:
-            cmp_len = min(k - 1, max_accept - 1)
-            c_cmp = candidates[:, 1 : 1 + cmp_len]
-            t_cmp = target_predict[:, :cmp_len]
-            if c_cmp.dtype != t_cmp.dtype:
-                c_cmp = c_cmp.to(torch.int64)
-                t_cmp = t_cmp.to(torch.int64)
-            matches = c_cmp == t_cmp
-            mismatch_prefix = torch.cumsum(
-                (~matches).to(torch.int32), dim=1, dtype=torch.int32
-            )
-            num_draft_ok = (mismatch_prefix == 0).to(torch.int32).sum(dim=1)
-        else:
-            num_draft_ok = torch.zeros((bs,), dtype=torch.int32, device=dev)
-
-        accept_token_num[:bs].copy_(num_draft_ok.to(accept_token_num.dtype))
-
-        cols = _cached_arange(max_accept, torch.int32, dev).unsqueeze(0)
-        valid_mask = cols <= num_draft_ok.unsqueeze(1)
-        base_idx = _cached_arange(bs, torch.int32, dev).unsqueeze(1) * k + cols
-        neg_one = torch.full_like(base_idx, -1)
-        accept_index[:bs, :max_accept].copy_(
-            torch.where(valid_mask, base_idx, neg_one).to(accept_index.dtype)
-        )
-        # Every accepted position j in [0..num_draft_ok] predicts target_predict[b, j].
-        predicts[: bs * k].copy_(target_predict.reshape(-1).to(predicts.dtype))
-        return predicts, accept_index, accept_token_num
-
-    # General tree greedy traversal (matches verify_tree_greedy_kernel_triton exactly).
-    cand_cpu = candidates.to("cpu").tolist()
-    tgt_cpu = target_predict.to("cpu").tolist()
-    ridx_cpu = retrieve_index.to("cpu").tolist()
-    rnxt_cpu = retrieve_next_token.to("cpu").tolist()
-    rsib_cpu = retrieve_next_sibling.to("cpu").tolist()
-
-    pred_np = np.zeros((bs * k,), dtype=np.int32)
-    acc_idx_np = np.full((bs, max_accept), -1, dtype=np.int32)
-    acc_num_np = np.zeros((bs,), dtype=np.int32)
-
-    for b in range(bs):
-        last_accept = int(ridx_cpu[b][0])
-        acc_idx_np[b, 0] = last_accept
-        num_acc = 0
-        cur = 0
-        for _ in range(1, max_accept):
-            cur = int(rnxt_cpu[b][cur])
-            t_row = last_accept // k
-            t_col = last_accept % k
-            t_tok = int(tgt_cpu[t_row][t_col])
-            matched = False
-            while cur != -1:
-                if int(cand_cpu[b][cur]) == t_tok:
-                    pred_np[last_accept] = t_tok
-                    num_acc += 1
-                    last_accept = int(ridx_cpu[b][cur])
-                    acc_idx_np[b, num_acc] = last_accept
-                    matched = True
-                    break
-                cur = int(rsib_cpu[b][cur])
-            if not matched:
-                break
-        acc_num_np[b] = num_acc
-        t_row = last_accept // k
-        t_col = last_accept % k
-        pred_np[last_accept] = int(tgt_cpu[t_row][t_col])
-
-    predicts[: bs * k].copy_(torch.from_numpy(pred_np).to(device=dev, dtype=predicts.dtype))
-    accept_index[:bs, :max_accept].copy_(
-        torch.from_numpy(acc_idx_np).to(device=dev, dtype=accept_index.dtype)
+    out_pred = torch.empty((bs * k,), dtype=torch.int32, device=dev)
+    out_aidx = torch.empty((bs, max_accept), dtype=torch.int32, device=dev)
+    out_anum = torch.empty((bs,), dtype=torch.int32, device=dev)
+    torch.ops.gaudi.verify_tree_greedy_out(
+        candidates.to(torch.int32).contiguous(),
+        retrieve_index.to(torch.int32).contiguous(),
+        retrieve_next_token.to(torch.int32).contiguous(),
+        retrieve_next_sibling.to(torch.int32).contiguous(),
+        target_predict.to(torch.int32).contiguous(),
+        out_pred,
+        out_aidx,
+        out_anum,
     )
-    accept_token_num[:bs].copy_(
-        torch.from_numpy(acc_num_np).to(device=dev, dtype=accept_token_num.dtype)
-    )
+    predicts[: bs * k].copy_(out_pred.to(predicts.dtype))
+    accept_index[:bs, :max_accept].copy_(out_aidx.to(accept_index.dtype))
+    accept_token_num[:bs].copy_(out_anum.to(accept_token_num.dtype))
     return predicts, accept_index, accept_token_num
 
 
 def gaudi_top_k_renorm_prob(probs: torch.Tensor, top_k: torch.Tensor) -> torch.Tensor:
-    """Exact top-k probability renormalization (avoids large-vocab TPC sort stalls)."""
-    orig_dtype = probs.dtype
-    orig_device = probs.device
-    run_on_cpu = orig_device.type == "gaudi" and int(probs.shape[-1]) > 2048
-    p = probs.to("cpu", dtype=torch.float32) if run_on_cpu else probs.float()
-    if top_k.ndim == 0:
-        k_val = int(top_k.item())
-        if k_val <= 0 or k_val >= p.shape[-1]:
-            return probs
-        vals, idx = torch.topk(p, k_val, dim=-1)
-        out = torch.zeros_like(p)
-        out.scatter_(-1, idx, vals)
-        denom = out.sum(dim=-1, keepdim=True).clamp(min=1e-12)
-        return (out / denom).to(device=orig_device, dtype=orig_dtype)
-    k_cpu = top_k.to("cpu").tolist()
-    max_k = max((int(x) for x in k_cpu if int(x) > 0), default=0)
-    if max_k <= 0:
+    """Pure-VPU device-side Top-K probability renormalization (0 sort, 0 host sync)."""
+    if probs.numel() == 0:
         return probs
-    vocab = int(p.shape[-1])
-    out = p.clone()
-    for i, kv in enumerate(k_cpu):
-        ki = int(kv)
-        if 0 < ki < vocab:
-            vals, idx = torch.topk(p[i], ki, dim=-1)
-            row = torch.zeros_like(p[i])
-            row.scatter_(0, idx, vals)
-            out[i] = row / row.sum().clamp(min=1e-12)
-    return out.to(device=orig_device, dtype=orig_dtype)
+    orig_dtype = probs.dtype
+    bs = int(probs.shape[0])
+    p_c = (
+        probs.contiguous()
+        if orig_dtype in (torch.float32, torch.bfloat16)
+        else probs.to(torch.float32).contiguous()
+    )
+    k_vec = top_k.to(device=p_c.device, dtype=torch.int32).reshape(-1)
+    if k_vec.numel() == 1 and bs > 1:
+        k_vec = k_vec.expand(bs).contiguous()
+    else:
+        k_vec = k_vec.contiguous()
+    out = torch.empty_like(p_c)
+    torch.ops.gaudi.top_k_renorm_prob_out(p_c, k_vec, out)
+    return out.to(orig_dtype) if out.dtype != orig_dtype else out
 
 
 def gaudi_top_p_renorm_prob(probs: torch.Tensor, top_p: torch.Tensor) -> torch.Tensor:
-    """Exact nucleus (top-p) probability renormalization (host-accelerated for large vocabs)."""
+    """Pure-VPU device-side nucleus (Top-P) probability renormalization (0 sort, 0 host sync)."""
+    if probs.numel() == 0:
+        return probs
     orig_dtype = probs.dtype
-    orig_device = probs.device
-    run_on_cpu = orig_device.type == "gaudi" and int(probs.shape[-1]) > 2048
-    p = probs.to("cpu", dtype=torch.float32) if run_on_cpu else probs.float()
-    sorted_p, sorted_idx = torch.sort(p, dim=-1, descending=True)
-    cum = torch.cumsum(sorted_p, dim=-1)
-    tp = top_p.to(p.device, dtype=torch.float32)
-    if tp.ndim == 1:
-        tp = tp.unsqueeze(-1)
-    # Keep first token plus all tokens where prefix cumulative prob before token < top_p.
-    keep = (cum - sorted_p) < tp
-    keep[..., 0] = True
-    filtered = torch.where(keep, sorted_p, torch.zeros_like(sorted_p))
-    denom = filtered.sum(dim=-1, keepdim=True).clamp(min=1e-12)
-    renorm_sorted = filtered / denom
-    out = torch.zeros_like(p)
-    out.scatter_(-1, sorted_idx, renorm_sorted)
-    return out.to(device=orig_device, dtype=orig_dtype)
-
-
-def _sample_from_probs_1d(probs_1d: torch.Tensor, u: float) -> int:
-    """Deterministic inverse-CDF sample from a 1D FP32 probability vector."""
-    cum = torch.cumsum(probs_1d.float(), dim=0)
-    total = float(cum[-1].item())
-    if total <= 0.0:
-        return int(torch.argmax(probs_1d).item())
-    thresh = min(max(u, 0.0), 1.0 - 1e-7) * total
-    idx = int(torch.searchsorted(cum, torch.tensor(thresh, device=cum.device)).item())
-    return min(idx, int(probs_1d.shape[0]) - 1)
+    bs = int(probs.shape[0])
+    p_c = (
+        probs.contiguous()
+        if orig_dtype in (torch.float32, torch.bfloat16)
+        else probs.to(torch.float32).contiguous()
+    )
+    tp_vec = top_p.to(device=p_c.device, dtype=torch.float32).reshape(-1)
+    if tp_vec.numel() == 1 and bs > 1:
+        tp_vec = tp_vec.expand(bs).contiguous()
+    else:
+        tp_vec = tp_vec.contiguous()
+    out = torch.empty_like(p_c)
+    torch.ops.gaudi.top_p_renorm_prob_out(p_c, tp_vec, out)
+    return out.to(orig_dtype) if out.dtype != orig_dtype else out
 
 
 def gaudi_speculative_sampling(
@@ -440,79 +331,39 @@ def gaudi_speculative_sampling(
     deterministic: bool = True,
     use_rejection_sampling: bool = False,
 ):
-    """Exact stochastic speculative verify (both target-only & Leviathan rejection sampling)."""
+    """Zero-sync device stochastic speculative verify (target-only & rejection sampling)."""
     bs, k = candidates.shape
     max_accept = int(accept_index.shape[1])
     dev = candidates.device
-    if bs == 0 or k == 0:
+    if bs == 0 or k == 0 or max_accept == 0:
         return
 
-    cand_cpu = candidates.to("cpu").tolist()
-    ridx_cpu = retrive_index.to("cpu").tolist()
-    rnxt_cpu = retrive_next_token.to("cpu").tolist()
-    rsib_cpu = retrive_next_sibling.to("cpu").tolist()
-    coins_cpu = uniform_samples.to("cpu").tolist()
-    final_coins_cpu = uniform_samples_for_final_sampling.to("cpu").tolist()
-    tp_cpu = target_probs.float().to("cpu")
-    dp_cpu = draft_probs.float().to("cpu") if use_rejection_sampling else None
-
-    pred_np = np.zeros((bs * k,), dtype=np.int32)
-    acc_idx_np = np.full((bs, max_accept), -1, dtype=np.int32)
-    acc_num_np = np.zeros((bs,), dtype=np.int32)
-
-    for b in range(bs):
-        last_accept = int(ridx_cpu[b][0])
-        acc_idx_np[b, 0] = last_accept
-        num_acc = 0
-        cur = 0
-        rejected_p = None
-        for depth in range(1, max_accept):
-            cur = int(rnxt_cpu[b][cur])
-            t_col = last_accept % k
-            p_dist = tp_cpu[b, t_col]
-            matched = False
-            while cur != -1:
-                tok = int(cand_cpu[b][cur])
-                coin = float(coins_cpu[b][cur])
-                p_tok = float(p_dist[tok].item())
-                if use_rejection_sampling and dp_cpu is not None:
-                    q_dist = dp_cpu[b, depth - 1]
-                    q_tok = float(q_dist[tok].item())
-                    accepted = coin * q_tok < p_tok
-                else:
-                    accepted = coin < p_tok * float(threshold_single)
-                if accepted:
-                    pred_np[last_accept] = tok
-                    num_acc += 1
-                    last_accept = int(ridx_cpu[b][cur])
-                    acc_idx_np[b, num_acc] = last_accept
-                    matched = True
-                    break
-                if use_rejection_sampling and dp_cpu is not None:
-                    q_dist = dp_cpu[b, depth - 1]
-                    rejected_p = torch.clamp(p_dist - q_dist, min=0.0)
-                else:
-                    p_dist = p_dist.clone()
-                    p_dist[tok] = 0.0
-                    rejected_p = p_dist
-                cur = int(rsib_cpu[b][cur])
-            if not matched:
-                break
-
-        acc_num_np[b] = num_acc
-        final_col = last_accept % k
-        dist = rejected_p if rejected_p is not None else tp_cpu[b, final_col]
-        if float(dist.sum().item()) <= 1e-12:
-            dist = tp_cpu[b, final_col]
-        pred_np[last_accept] = _sample_from_probs_1d(dist, float(final_coins_cpu[b]))
-
-    predicts[: bs * k].copy_(torch.from_numpy(pred_np).to(device=dev, dtype=predicts.dtype))
-    accept_index[:bs, :max_accept].copy_(
-        torch.from_numpy(acc_idx_np).to(device=dev, dtype=accept_index.dtype)
+    out_pred = torch.empty((bs * k,), dtype=torch.int32, device=dev)
+    out_aidx = torch.empty((bs, max_accept), dtype=torch.int32, device=dev)
+    out_anum = torch.empty((bs,), dtype=torch.int32, device=dev)
+    dp_in = (
+        draft_probs.to(torch.float32).contiguous()
+        if (use_rejection_sampling and draft_probs is not None)
+        else None
     )
-    accept_token_num[:bs].copy_(
-        torch.from_numpy(acc_num_np).to(device=dev, dtype=accept_token_num.dtype)
+    torch.ops.gaudi.verify_tree_sample_out(
+        candidates.to(torch.int32).contiguous(),
+        retrive_index.to(torch.int32).contiguous(),
+        retrive_next_token.to(torch.int32).contiguous(),
+        retrive_next_sibling.to(torch.int32).contiguous(),
+        uniform_samples.to(torch.float32).contiguous(),
+        uniform_samples_for_final_sampling.reshape(bs).to(torch.float32).contiguous(),
+        target_probs.to(torch.float32).contiguous(),
+        dp_in,
+        float(threshold_single),
+        bool(use_rejection_sampling and dp_in is not None),
+        out_pred,
+        out_aidx,
+        out_anum,
     )
+    predicts[: bs * k].copy_(out_pred.to(predicts.dtype))
+    accept_index[:bs, :max_accept].copy_(out_aidx.to(accept_index.dtype))
+    accept_token_num[:bs].copy_(out_anum.to(accept_token_num.dtype))
 
 
 def gaudi_move_accept_tokens_to_target_kvcache(
@@ -521,12 +372,11 @@ def gaudi_move_accept_tokens_to_target_kvcache(
     num_correct_drafts: torch.Tensor,
     token_to_kv_pool_allocator,
 ) -> None:
-    """Relocate accepted KV cache slots on Gaudi (0-copy no-op for contiguous linear chains)."""
+    """Zero-sync KV relocation for accepted tokens (0-copy for chains, fixed-shape 0-padded for trees)."""
     bs = int(len(batch.seq_lens))
     if bs == 0 or accept_index.numel() == 0:
         return
     width = int(accept_index.shape[1])
-    k = int(batch.out_cache_loc.shape[0]) // bs if bs > 0 else width
 
     # Fast O(1) zero-sync check: for linear chains (NGRAM max_bfs_breadth=1, EAGLE/MTP topk=1),
     # every accepted token j in [0..num_correct_drafts[b]] sits at accept_index[b, j] == b*k + j,
@@ -535,32 +385,28 @@ def gaudi_move_accept_tokens_to_target_kvcache(
     if getattr(spec_info, "tree_topk", -1) == 1:
         return
 
+    # General tree compaction path (topk > 1): fixed-shape zero-padded device indexing
+    # matching upstream MoveAcceptTokensToTargetKVCache (dummy slot 0 -> 0 for -1 entries; 0 sync).
     dev = accept_index.device
-    cols = _cached_arange(width, accept_index.dtype, dev).unsqueeze(0)
-    expected = _cached_arange(bs, accept_index.dtype, dev).unsqueeze(1) * k + cols
-    valid = accept_index != -1
-    if bool(((accept_index == expected) | (~valid)).all().item()):
-        return
-
-    # General tree compaction path (topk > 1).
-    req_cpu = batch.req_pool_indices[:bs].to("cpu").tolist()
-    seq_cpu = batch.seq_lens[:bs].to("cpu").tolist()
-    nc_cpu = num_correct_drafts[:bs].to("cpu").tolist()
+    acc_2d = accept_index[:bs, :width]
+    valid = acc_2d != -1
+    cols = _cached_arange(width, torch.int64, dev).unsqueeze(0)
+    rows = batch.req_pool_indices[:bs].to(torch.int64).unsqueeze(1)
+    seq = batch.seq_lens[:bs].to(torch.int64).unsqueeze(1)
     req_to_token = batch.req_to_token_pool.req_to_token
     pool_len = int(req_to_token.shape[1])
 
-    tgt_flat_idx = []
-    for i in range(bs):
-        row = int(req_cpu[i])
-        s = int(seq_cpu[i])
-        cnt = int(nc_cpu[i]) + 1
-        for c in range(cnt):
-            tgt_flat_idx.append(row * pool_len + s + c)
+    tgt_flat = torch.where(
+        valid, rows * pool_len + seq + cols, torch.zeros_like(cols)
+    ).reshape(-1)
+    tgt_raw = req_to_token.reshape(-1).index_select(0, tgt_flat).to(torch.int64)
+    valid_flat = valid.reshape(-1)
+    zeros_flat = torch.zeros_like(tgt_raw)
+    tgt_cache_loc = torch.where(valid_flat, tgt_raw, zeros_flat)
 
-    if not tgt_flat_idx:
-        return
-    tgt_idx_t = torch.tensor(tgt_flat_idx, dtype=torch.int64, device=dev)
-    tgt_cache_loc = req_to_token.reshape(-1).index_select(0, tgt_idx_t).to(torch.int64)
-    src_valid = accept_index.reshape(-1)[valid.reshape(-1)].to(torch.int64)
-    src_cache_loc = batch.out_cache_loc.index_select(0, src_valid).to(torch.int64)
+    src_idx = torch.where(
+        valid, acc_2d.to(torch.int64), torch.zeros_like(cols)
+    ).reshape(-1)
+    src_raw = batch.out_cache_loc.index_select(0, src_idx).to(torch.int64)
+    src_cache_loc = torch.where(valid_flat, src_raw, zeros_flat)
     token_to_kv_pool_allocator.get_kvcache().move_kv_cache(tgt_cache_loc, src_cache_loc)

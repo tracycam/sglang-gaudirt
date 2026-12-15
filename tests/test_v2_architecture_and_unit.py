@@ -70,9 +70,8 @@ def test_zero_legacy_debt_boundaries() -> None:
 
 
 def test_speculative_pure_pytorch_kernels() -> None:
-    """Verify pure-PyTorch speculative tree/sampling kernels with zero `sgl_kernel` or `sglang`."""
+    """Verify tree-mask reconstruction on CPU and zero-sync speculative ops on Gaudi."""
     torch = _require_torch()
-    pytest.importorskip("numpy")
     from sglang_gaudirt.speculative import (
         gaudi_reconstruct_indices_from_tree_mask,
         gaudi_speculative_sampling,
@@ -81,7 +80,7 @@ def test_speculative_pure_pytorch_kernels() -> None:
         gaudi_verify_tree_greedy,
     )
 
-    # 1. Tree reconstruction for a linear chain of length K=4
+    # 1. Tree reconstruction for a linear chain of length K=4 (pure PyTorch, works on CPU & Gaudi)
     bs, k = 2, 4
     tril = torch.tril(torch.ones((k, k), dtype=torch.bool)).unsqueeze(0).expand(bs, k, k).reshape(-1)
     seq_lens = torch.tensor([10, 20], dtype=torch.int64)
@@ -96,52 +95,66 @@ def test_speculative_pure_pytorch_kernels() -> None:
     assert r_nxt[0].tolist() == [1, 2, 3, -1]
     assert r_sib[0].tolist() == [-1, -1, -1, -1]
 
-    # 2. Exact greedy tree verify: req 0 matches 2 drafts, req 1 matches 0 drafts
-    candidates = torch.tensor([[5, 6, 7, 8], [1, 2, 3, 4]], dtype=torch.int64)
-    target_pred = torch.tensor([[6, 7, 99, 0], [42, 0, 0, 0]], dtype=torch.int64)
-    predicts = torch.zeros((bs * k,), dtype=torch.int32)
-    acc_idx = torch.full((bs, k), -1, dtype=torch.int32)
-    acc_num = torch.zeros((bs,), dtype=torch.int32)
-    gaudi_verify_tree_greedy(
-        predicts, acc_idx, acc_num, candidates, r_idx, r_nxt, r_sib, target_pred, topk=1
-    )
-    assert acc_num.tolist() == [2, 0]
-    assert acc_idx[0, :3].tolist() == [0, 1, 2]
-    assert predicts[acc_idx[0, :3]].tolist() == [6, 7, 99]
-    assert acc_idx[1, :1].tolist() == [4]
-    assert predicts[4].item() == 42
+    # 2. Device-native verify & renorm kernels require a Gaudi device (zero CPU fallback).
+    import os
 
-    # 3. Top-k / top-p renorm + deterministic target-only stochastic verify
-    probs = torch.tensor([[0.5, 0.3, 0.15, 0.05]], dtype=torch.float32)
-    pk = gaudi_top_k_renorm_prob(probs, torch.tensor([2]))
-    assert torch.allclose(pk, torch.tensor([[0.625, 0.375, 0.0, 0.0]]), atol=1e-5)
-    pp = gaudi_top_p_renorm_prob(probs, torch.tensor([0.75]))
-    assert torch.allclose(pp, torch.tensor([[0.625, 0.375, 0.0, 0.0]]), atol=1e-5)
+    selected = os.environ.get("GAUDI_TEST_MODULE_ID")
+    if selected is None or not hasattr(torch, "gaudi") or not torch.gaudi.is_available():
+        return
+    dev = f"gaudi:{int(selected)}"
+    r_idx_d, r_nxt_d, r_sib_d = r_idx.to(dev), r_nxt.to(dev), r_sib.to(dev)
+    candidates = torch.tensor([[5, 6, 7, 8], [1, 2, 3, 4]], dtype=torch.int64, device=dev)
+    target_pred = torch.tensor([[6, 7, 99, 0], [42, 0, 0, 0]], dtype=torch.int64, device=dev)
+    predicts = torch.zeros((bs * k,), dtype=torch.int32, device=dev)
+    acc_idx = torch.full((bs, k), -1, dtype=torch.int32, device=dev)
+    acc_num = torch.zeros((bs,), dtype=torch.int32, device=dev)
 
-    tp = torch.zeros((1, 4, 4), dtype=torch.float32)
+    probs = torch.tensor([[0.5, 0.3, 0.15, 0.05]], dtype=torch.float32, device=dev)
+    tk2 = torch.tensor([2], dtype=torch.int32, device=dev)
+    tp75 = torch.tensor([0.75], dtype=torch.float32, device=dev)
+    tp = torch.zeros((1, 4, 4), dtype=torch.float32, device=dev)
     tp[0, 0, 1] = 1.0  # accepts cand[0,1]=1
     tp[0, 1, 2] = 1.0  # accepts cand[0,2]=2
     tp[0, 2, 3] = 1.0  # rejects cand[0,3]=0 -> final samples 3
     dp = torch.zeros_like(tp)
-    s_pred = torch.zeros((4,), dtype=torch.int32)
-    s_acc = torch.full((1, 4), -1, dtype=torch.int32)
-    s_num = torch.zeros((1,), dtype=torch.int32)
-    gaudi_speculative_sampling(
-        predicts=s_pred,
-        accept_index=s_acc,
-        accept_token_num=s_num,
-        candidates=torch.tensor([[0, 1, 2, 0]], dtype=torch.int64),
-        retrive_index=r_idx[:1],
-        retrive_next_token=r_nxt[:1],
-        retrive_next_sibling=r_sib[:1],
-        uniform_samples=torch.full((1, 4), 0.5, dtype=torch.float32),
-        uniform_samples_for_final_sampling=torch.tensor([0.5], dtype=torch.float32),
-        target_probs=tp,
-        draft_probs=dp,
-        use_rejection_sampling=False,
-    )
-    assert s_num.tolist() == [2]
-    assert s_pred[s_acc[0, :3]].tolist() == [1, 2, 3]
+    s_pred = torch.zeros((4,), dtype=torch.int32, device=dev)
+    s_acc = torch.full((1, 4), -1, dtype=torch.int32, device=dev)
+    s_num = torch.zeros((1,), dtype=torch.int32, device=dev)
+    s_cands = torch.tensor([[0, 1, 2, 0]], dtype=torch.int64, device=dev)
+    s_u = torch.full((1, 4), 0.5, dtype=torch.float32, device=dev)
+    s_uf = torch.tensor([0.5], dtype=torch.float32, device=dev)
+
+    with torch.gaudi.forbid_sync():
+        gaudi_verify_tree_greedy(
+            predicts, acc_idx, acc_num, candidates, r_idx_d, r_nxt_d, r_sib_d, target_pred, topk=1
+        )
+        pk = gaudi_top_k_renorm_prob(probs, tk2)
+        pp = gaudi_top_p_renorm_prob(probs, tp75)
+        gaudi_speculative_sampling(
+            predicts=s_pred,
+            accept_index=s_acc,
+            accept_token_num=s_num,
+            candidates=s_cands,
+            retrive_index=r_idx_d[:1],
+            retrive_next_token=r_nxt_d[:1],
+            retrive_next_sibling=r_sib_d[:1],
+            uniform_samples=s_u,
+            uniform_samples_for_final_sampling=s_uf,
+            target_probs=tp,
+            draft_probs=dp,
+            use_rejection_sampling=False,
+        )
+    torch.gaudi.synchronize(int(selected))
+
+    assert acc_num.cpu().tolist() == [2, 0]
+    assert acc_idx.cpu()[0, :3].tolist() == [0, 1, 2]
+    assert predicts.cpu()[acc_idx.cpu()[0, :3].long()].tolist() == [6, 7, 99]
+    assert acc_idx.cpu()[1, :1].tolist() == [4]
+    assert predicts.cpu()[4].item() == 42
+    assert torch.allclose(pk.cpu(), torch.tensor([[0.625, 0.375, 0.0, 0.0]]), atol=1e-5)
+    assert torch.allclose(pp.cpu(), torch.tensor([[0.625, 0.375, 0.0, 0.0]]), atol=1e-5)
+    assert s_num.cpu().tolist() == [2]
+    assert s_pred.cpu()[s_acc.cpu()[0, :3].long()].tolist() == [1, 2, 3]
 
 
 def test_kv_bucket_len_alignment_and_clamping() -> None:
