@@ -229,15 +229,29 @@ class GaudiIndexerBF16Pool(DeepSeekV4IndexerPool):
     def get_index_k_dequant(
         self, layer_id: int, slots: Optional[torch.Tensor] = None
     ) -> torch.Tensor:
-        if self.kv_format != "bf16":
-            raise NotImplementedError(
-                f"GaudiIndexerPool({self.kv_format}) is consumed directly by "
-                "paged_weighted_score_topk_out; dequantized HBM gather is disabled"
-            )
-        buf = self.index_k_with_scale_buffer[layer_id - self.start_layer]
+        local_idx = layer_id - self.start_layer
+        buf = self.index_k_with_scale_buffer[local_idx]
         if slots is None:
+            if self.kv_format != "bf16":
+                raise NotImplementedError(
+                    f"GaudiIndexerPool({self.kv_format}) prohibits whole-pool HBM dequant; pass explicit slots"
+                )
             return buf[: self.size]
-        return _gaudi_row_gather(buf, slots)
+        slots_flat = _to_i32_contig(slots.reshape(-1))
+        out = torch.empty(
+            (slots_flat.numel(), self.index_head_dim),
+            dtype=torch.bfloat16,
+            device=buf.device,
+        )
+        if slots_flat.numel() == 0:
+            return out
+        sc = (
+            None
+            if self.index_k_scale_buffer is None
+            else self.index_k_scale_buffer[local_idx]
+        )
+        torch.ops.gaudi.kv_gather_rows_out(buf, sc, slots_flat, out, self.kv_format)
+        return out
 
 
 class GaudiCompressedKVPool(DeepSeekV4TokenToKVPool):
