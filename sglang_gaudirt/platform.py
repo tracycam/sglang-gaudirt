@@ -48,7 +48,10 @@ class GaudiSRTPlatform(SRTPlatform):
     device_name: str = "gaudi"
     device_type: str = "gaudi"
     device_control_env_var: str = "GAUDI_VISIBLE_DEVICES"
-    capabilities: PlatformCapabilities = PlatformCapabilities(graph_capture=True)
+    capabilities: PlatformCapabilities = PlatformCapabilities(
+        graph_capture=True,
+        decoder_swa_bounded_replay=True,
+    )
 
     _backend_initialized: bool = False
 
@@ -299,6 +302,11 @@ class GaudiSRTPlatform(SRTPlatform):
                     and server_args.cuda_graph_config.decode.bs is None
                 ):
                     server_args.cuda_graph_config.decode.max_bs = 32
+
+        # Freeze long-lived Python objects during idle windows so gen-2 GC never
+        # introduces multi-tens-of-ms pauses inside hot decode loops.
+        if float(getattr(server_args, "gc_freeze_on_idle_secs", 0.0) or 0.0) <= 0.0:
+            server_args.gc_freeze_on_idle_secs = 5.0
 
         # Ensure Gaudi attention/sampler/hooks are registered even in fresh worker procs.
         # Default paged speculative decoding to linear chain (topk=1) when unset.

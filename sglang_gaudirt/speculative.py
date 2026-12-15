@@ -54,15 +54,33 @@ def gaudi_assign_extend_cache_locs(
     draft_token_num: int,
     device,
 ) -> torch.Tensor:
-    """Vectorized zero-sync gather of `[batch_size * draft_token_num]` KV cache slots."""
-    if batch_size <= 0 or draft_token_num <= 0:
+    """Vectorized zero-sync ragged gather of `[batch_size * draft_token_num]` KV cache slots.
+
+    Packs each request `b`'s `(end_offset[b] - start_offset[b])` slots contiguously at
+    `cumsum(lens)[b]` and zero-pads trailing lanes, matching Triton
+    `assign_extend_cache_locs` for both uniform and ragged verify layouts.
+    """
+    bs = int(batch_size)
+    width = int(draft_token_num)
+    if bs <= 0 or width <= 0:
         return torch.empty((0,), dtype=torch.int64, device=device)
+    out_size = bs * width
     pool_len = int(req_to_token.shape[1])
-    offs = _cached_arange(draft_token_num, torch.int64, device)
-    rows = req_pool_indices[:batch_size].to(torch.int64).unsqueeze(1)
-    cols = start_offset[:batch_size].to(torch.int64).unsqueeze(1) + offs.unsqueeze(0)
-    flat_idx = (rows * pool_len + cols).reshape(-1)
-    return req_to_token.reshape(-1).index_select(0, flat_idx).to(torch.int64).contiguous()
+    starts = start_offset[:bs].to(torch.int64)
+    ends = end_offset[:bs].to(torch.int64)
+    lens = (ends - starts).clamp_min(0)
+    cum_ends = torch.cumsum(lens, dim=0)
+    cum_starts = cum_ends - lens
+    pos = _cached_arange(out_size, torch.int64, device)
+    req_idx = torch.searchsorted(cum_ends, pos, right=True)
+    valid = req_idx < bs
+    safe_req = req_idx.clamp(max=bs - 1)
+    within = pos - cum_starts[safe_req]
+    rows = req_pool_indices[:bs].to(torch.int64)[safe_req]
+    cols = (starts[safe_req] + within).clamp(0, pool_len - 1)
+    flat_idx = rows * pool_len + cols
+    gathered = req_to_token.reshape(-1).index_select(0, flat_idx).to(torch.int64)
+    return torch.where(valid, gathered, torch.zeros_like(gathered)).contiguous()
 
 
 # ── Tree / Chain Construction & Greedy / Stochastic Verification ──────────────

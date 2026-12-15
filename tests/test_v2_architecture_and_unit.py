@@ -703,6 +703,86 @@ def test_server_args_resolve_once_speculative_algorithms(tmp_path) -> None:
         spec_hook.current_platform = orig_sh_p
 
 
+def test_server_args_resolve_once_dsv41_yoco_and_gc_defaults(tmp_path) -> None:
+    """Verify DSV4.1 YoCo bounded replay resolution and GC freeze default on GaudiSRTPlatform."""
+    import json
+
+    _require_torch()
+    try:
+        import sglang.srt.platforms as plat_mod
+        from sglang.srt.server_args import ServerArgs
+        from sglang_gaudirt.platform import GaudiSRTPlatform
+    except Exception as exc:
+        pytest.skip(f"requires SGLang ServerArgs & GaudiSRTPlatform ({exc})")
+
+    cfg = {
+        "architectures": ["DeepseekV4ForCausalLM"],
+        "model_type": "deepseek_v41",
+        "vocab_size": 1024,
+        "hidden_size": 256,
+        "intermediate_size": 512,
+        "moe_intermediate_size": 128,
+        "num_hidden_layers": 6,
+        "num_attention_heads": 8,
+        "num_key_value_heads": 1,
+        "head_dim": 64,
+        "n_routed_experts": 8,
+        "num_experts_per_tok": 2,
+        "sliding_window": 128,
+        "compress_ratios": [0, 1, 1, 1, 1, 1],
+        "kv_source_layer_ids": [1, 3],
+        "index_source_layer_ids": [1, 3, 5],
+        "index_n_heads": 32,
+        "index_head_dim": 128,
+        "index_topk": 512,
+        "candidate_source_layer_id": 3,
+        "max_position_embeddings": 4096,
+    }
+    (tmp_path / "config.json").write_text(json.dumps(cfg))
+    plat = GaudiSRTPlatform()
+    orig_p = plat_mod.current_platform
+    plat_mod.current_platform = plat
+    try:
+        # 1. TP-only (dp=1) auto-enables YoCo bounded replay and GC freeze default
+        sa_tp = ServerArgs(model_path=str(tmp_path), device="gaudi", tp_size=4)
+        sa_tp.resolve_once()
+        res_tp = sa_tp.resolved_dict()
+        assert res_tp["enable_decoder_swa_bounded_replay"] is True
+        assert res_tp["gc_freeze_on_idle_secs"] == 5.0
+
+        # 2. DP==TP (DP8+TP1) auto-enables YoCo bounded replay
+        sa_dp8 = ServerArgs(
+            model_path=str(tmp_path),
+            device="gaudi",
+            tp_size=8,
+            attn_dp_size=8,
+        )
+        sa_dp8.resolve_once()
+        assert sa_dp8.resolved_dict()["enable_decoder_swa_bounded_replay"] is True
+
+        # 3. DP2+TP4 (attn_dp != tp) resolves cleanly to False without raising
+        sa_dp2 = ServerArgs(
+            model_path=str(tmp_path),
+            device="gaudi",
+            tp_size=8,
+            attn_dp_size=2,
+        )
+        sa_dp2.resolve_once()
+        assert sa_dp2.resolved_dict()["enable_decoder_swa_bounded_replay"] is False
+
+        # 4. Explicit opt-out is honored
+        sa_off = ServerArgs(
+            model_path=str(tmp_path),
+            device="gaudi",
+            tp_size=4,
+            enable_decoder_swa_bounded_replay=False,
+        )
+        sa_off.resolve_once()
+        assert sa_off.resolved_dict()["enable_decoder_swa_bounded_replay"] is False
+    finally:
+        plat_mod.current_platform = orig_p
+
+
 def test_base_fused_op_native_semantics_and_oot_dispatch() -> None:
     """Verify BaseFusedOp native numerics and OOT dispatch for SiluAndMulClamp and DSV4RopeTail."""
     torch = _require_torch()

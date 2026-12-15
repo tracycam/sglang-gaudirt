@@ -523,3 +523,202 @@ def test_draft_factory_wrapper_and_move_accept_seams(gaudi, router_context):
     assert op_s.cpu()[5].item() == 63 and op_s.cpu()[6].item() == 62
     torch.testing.assert_close(pk_out.cpu().sum(dim=-1), torch.ones(2), rtol=1e-4, atol=1e-4)
     torch.testing.assert_close(pp_out.cpu().sum(dim=-1), torch.ones(2), rtol=1e-4, atol=1e-4)
+
+
+def test_d3_yoco_engram_eplb_ragged_verify_and_graph_guards(gaudi, router_context, tmp_path) -> None:
+    """D3 gates: YoCo capability/defaults, hot-path forbid_sync + GC freeze,
+    async Engram lookup, ragged verify cache locs & kernels, and EPLB 2x shadow replicas."""
+    from types import SimpleNamespace
+
+    from sglang.kernels.ops.attention.dsv4.attn_metadata_kernels import (
+        ExpandPrefillCausally,
+    )
+    from sglang.kernels.ops.moe.eplb_map_record import (
+        eplb_map_and_record,
+        record_physical_counts,
+    )
+    from sglang.kernels.ops.speculative.dspark.dspark_schedule import (
+        ScheduleVerifyLensTopk,
+    )
+    from sglang.kernels.ops.speculative.dspark.dspark_verify_window import (
+        ScatterCompactToStrided,
+    )
+    from sglang.srt.eplb.expert_location_dispatch import ExpertLocationDispatchInfo
+    from sglang.srt.layers.engram import EngramEmbedding, EngramLookup, PendingEngramLookup
+    from sglang.srt.layers.moe.topk import TopK
+    from sglang.srt.runtime_context import get_parallel
+    from sglang.srt.speculative.dspark_components.dspark_planner import (
+        DSparkScheduleConfig,
+    )
+    from sglang.srt.speculative.ragged_verify import RaggedVerifyLayout
+    from sglang_gaudirt.graph_runner import GaudiFullGraphBackend
+    from sglang_gaudirt.ops import _topk_gaudi
+    from sglang_gaudirt.platform import GaudiSRTPlatform
+    from sglang_gaudirt.speculative import gaudi_assign_extend_cache_locs
+
+    # 1. Platform capabilities & GC freeze defaults
+    plat = GaudiSRTPlatform()
+    assert plat.capabilities.graph_capture is True
+    assert plat.capabilities.decoder_swa_bounded_replay is True
+
+    # 2. GaudiFullGraphBackend.replay() enforces torch.gaudi.forbid_sync()
+    backend = object.__new__(GaudiFullGraphBackend)
+    sync_forbidden_inside = []
+
+    class _FakeGraph:
+        def replay(self):
+            sync_forbidden_inside.append(torch.gaudi.is_sync_forbidden())
+            with pytest.raises(RuntimeError, match="forbid_sync"):
+                torch.gaudi.synchronize(torch.device(gaudi).index)
+
+    backend._graphs = {"k": _FakeGraph()}
+    backend._outputs = {"k": "ok"}
+    assert backend.replay("k", None) == "ok"
+    assert sync_forbidden_inside == [True]
+
+    # 3. Ragged gaudi_assign_extend_cache_locs + DSpark ragged verify ops under forbid_sync()
+    bs = 4
+    width = 6
+    pool_len = 64
+    req_to_token = torch.arange(bs * pool_len, dtype=torch.int32, device=gaudi).view(bs, pool_len)
+    req_pool_indices = torch.tensor([2, 0, 3, 1], dtype=torch.int32, device=gaudi)
+    start_off = torch.tensor([5, 10, 2, 20], dtype=torch.int32, device=gaudi)
+    verify_lens = torch.tensor([1, 6, 0, 3], dtype=torch.int32, device=gaudi)
+    end_off = start_off + verify_lens
+    with torch.gaudi.forbid_sync():
+        packed_locs = gaudi_assign_extend_cache_locs(
+            req_pool_indices, req_to_token, start_off, end_off, bs, width, gaudi
+        )
+    torch.gaudi.synchronize(torch.device(gaudi).index)
+    expected_locs = []
+    req_cpu = req_pool_indices.cpu().tolist()
+    s_cpu = start_off.cpu().tolist()
+    l_cpu = verify_lens.cpu().tolist()
+    for b in range(bs):
+        for j in range(l_cpu[b]):
+            expected_locs.append(req_cpu[b] * pool_len + s_cpu[b] + j)
+    expected_locs += [0] * (bs * width - len(expected_locs))
+    assert packed_locs.shape == (bs * width,)
+    assert packed_locs.cpu().tolist() == expected_locs
+
+    # Ragged ExpandPrefillCausally + ScheduleVerifyLensTopk + ScatterCompactToStrided (0 sync)
+    v_lens = torch.tensor([2, 5, 1, 4], dtype=torch.int32, device=gaudi)
+    layout = RaggedVerifyLayout.from_verify_lens(
+        verify_lens_cpu=[2, 5, 1, 4], device=gaudi, grid=[16]
+    )
+    seq_lens = torch.tensor([10, 20, 8, 15], dtype=torch.int32, device=gaudi) + v_lens
+    conf = torch.tensor(
+        [[0.9, 0.2, 0.1, 0.1, 0.1], [0.95, 0.9, 0.85, 0.8, 0.1], [0.1, 0.1, 0.1, 0.1, 0.1], [0.8, 0.7, 0.6, 0.1, 0.1]],
+        dtype=torch.float32,
+        device=gaudi,
+    )
+    compact_logits = torch.arange(16 * 8, dtype=torch.float32, device=gaudi).view(16, 8)
+    with torch.gaudi.forbid_sync():
+        exp = ExpandPrefillCausally.execute(
+            req_pool_indices=req_pool_indices,
+            seq_lens=seq_lens,
+            extend_seq_lens=layout.verify_lens,
+            extend_start_loc=layout.extend_start_loc,
+            seq_lens_cpu=None,
+            extend_seq_lens_cpu=None,
+            num_tokens=layout.graph_num_tokens,
+            padded_num_tokens=layout.graph_num_tokens,
+        )
+        sched_lens = ScheduleVerifyLensTopk.execute(
+            confidence=conf,
+            budget=8,
+            cfg=DSparkScheduleConfig(gamma=5),
+        )
+        strided = ScatterCompactToStrided.execute(
+            compact=compact_logits,
+            layout=layout,
+            fill_value=-1.0e4,
+            point_mass_fill=True,
+            verify_num_draft_tokens=6,
+        )
+    torch.gaudi.synchronize(torch.device(gaudi).index)
+    assert exp.seq_lens_casual.shape == (16,)
+    assert int(sched_lens.cpu().sum().item()) == 4 + 8
+    assert strided.shape == (4 * 6, 8)
+    # Row 0 (len 2) takes compact rows 0, 1; padded row 2 gets fill_value
+    torch.testing.assert_close(strided[0].cpu(), compact_logits[0].cpu())
+    torch.testing.assert_close(strided[1].cpu(), compact_logits[1].cpu())
+
+    # 4. EPLB 2x shadow replicas in _topk_gaudi + non-CUDA eplb_map_and_record (0 sync)
+    num_logical = 16
+    num_physical = 20  # 4 hot experts replicated 2x
+    all_phys = torch.full((num_logical, 2), -1, dtype=torch.int32, device=gaudi)
+    num_valid = torch.ones((num_logical,), dtype=torch.int32, device=gaudi)
+    for e in range(num_logical):
+        all_phys[e, 0] = e
+    for idx, hot in enumerate((0, 3, 7, 11)):
+        all_phys[hot, 1] = num_logical + idx
+        num_valid[hot] = 2
+    rank_dispatch = torch.arange(num_logical, dtype=torch.int32, device=gaudi)
+    rank_dispatch[0] = 16
+    dyn_info = ExpertLocationDispatchInfo(
+        ep_dispatch_algorithm="dynamic",
+        partial_logical_to_rank_dispatch_physical_map=rank_dispatch,
+        partial_logical_to_all_physical_map=all_phys,
+        partial_logical_to_all_physical_map_num_valid=num_valid,
+        num_physical_experts=num_physical,
+        rank_invariant=True,
+    )
+    router = TopK(top_k=2, layer_id=0, is_draft=False)
+    r_logits = torch.zeros((4, num_logical), dtype=torch.bfloat16, device=gaudi)
+    r_logits[:, 0] = 5.0
+    r_logits[:, 3] = 4.0
+    load_buf = torch.zeros((num_physical,), dtype=torch.int32, device=gaudi)
+    valid_tok = torch.tensor(3, dtype=torch.int32, device=gaudi)
+    with torch.gaudi.forbid_sync():
+        out_dyn = _topk_gaudi(
+            router, r_logits, r_logits, expert_location_dispatch_info=dyn_info
+        )
+        mapped = eplb_map_and_record(
+            out_dyn.topk_ids, None, load_buf, valid_tok
+        )
+        record_physical_counts(mapped[:2], load_buf)
+    torch.gaudi.synchronize(torch.device(gaudi).index)
+    # Row-parity rank_invariant dynamic dispatch splits logical expert 0 across [0, 16]
+    # and logical expert 3 across [3, 17] deterministically by row index % 2!
+    got_ids = out_dyn.topk_ids.cpu().tolist()
+    assert got_ids == [[0, 3], [16, 17], [0, 3], [16, 17]]
+    # First 3 rows counted once + first 2 rows counted again -> 0:3, 3:3, 16:2, 17:2
+    counts = load_buf.cpu().tolist()
+    assert counts[0] == 3 and counts[3] == 3 and counts[16] == 2 and counts[17] == 2
+
+    # 5. Async Engram lookup Fork/Join path (verifies PendingEngramLookup lifecycle)
+    emb_mod = object.__new__(EngramEmbedding)
+    emb_mod.tp_size = 2
+    emb_mod.peer = None
+    emb_mod.host_table = None
+    emb_mod.staged_by_scheduler = False
+    emb_mod.dim = 4
+    emb_mod.lookup = EngramLookup.ALL_REDUCE
+    emb_mod._owned_rows = lambda idx: torch.ones((*idx.shape, 4), dtype=torch.bfloat16, device=idx.device)
+    waited = []
+
+    class _FakeWork:
+        def wait(self):
+            waited.append(True)
+            return True
+
+    class _FakeComm:
+        disabled = False
+        supports_async_fork_join = True
+
+        def all_reduce_async(self, t):
+            t.mul_(2.0)
+            return _FakeWork()
+
+    fake_tp = SimpleNamespace(world_size=2, device_communicator=_FakeComm())
+    with get_parallel().override(
+        tp_group=fake_tp, tp_size=2, attn_tp_size=2, attn_dp_size=1, moe_tp_size=2
+    ):
+        pending = emb_mod.start_async_lookup(torch.zeros((3, 2), dtype=torch.int64, device=gaudi))
+        assert isinstance(pending, PendingEngramLookup)
+        assert waited == []
+        res = pending.wait()
+        assert waited == [True]
+        assert res.shape == (3, 2, 4)
+        torch.testing.assert_close(res.cpu().float(), torch.full((3, 2, 4), 2.0))

@@ -242,8 +242,8 @@ def _topk_gaudi(
         cfg.use_grouped_topk
         or cfg.custom_routing_function is not None
         or cfg.num_shared_topk_slots
-        or dispatch is not None
         or dynamic_expert_bias is not None
+        or (dispatch is not None and dispatch.ep_dispatch_algorithm == "lp")
     ):
         return self.forward_native(
             hidden_states, router_logits,
@@ -278,11 +278,22 @@ def _topk_gaudi(
     torch.ops.gaudi.moe_router_topk_out(
         logits_c, out_w, out_ids, K, cb, scoring, bool(cfg.renormalize), routed_scale
     )
+    if dispatch is not None:
+        from sglang.srt.eplb.expert_location_dispatch import (
+            topk_ids_logical_to_physical,
+        )
+
+        out_ids = topk_ids_logical_to_physical(out_ids, dispatch)
     if num_token_non_padded is not None:
         rows = torch.arange(T, device=dev, dtype=num_token_non_padded.dtype)
         padding = (rows >= num_token_non_padded).unsqueeze(1)
         out_ids.masked_fill_(padding, -1)
         out_w.masked_fill_(padding, 0.0)
+    from sglang.srt.eplb.expert_distribution import (
+        get_global_expert_distribution_recorder,
+    )
+
+    get_global_expert_distribution_recorder().on_select_experts(topk_ids=out_ids)
     out = StandardTopKOutput(
         topk_weights=out_w, topk_ids=out_ids, router_logits=router_logits
     )

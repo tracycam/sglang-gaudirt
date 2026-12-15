@@ -94,7 +94,9 @@ class GaudiFullGraphBackend(BaseGraphBackend):
         static_forward_batch: "ForwardBatch",
         **kwargs,
     ) -> Any:
-        self._graphs[shape_key].replay()
+        # Enforce zero host-blocking device syncs on every production graph replay.
+        with torch.gaudi.forbid_sync():
+            self._graphs[shape_key].replay()
         return self._outputs[shape_key]
 
     def cleanup(self) -> None:
@@ -115,6 +117,12 @@ def _backend_can_run_graph(backend, batch: "ForwardBatch", extra: int = 0) -> bo
 
 class GaudiGraphRunner(DecodeCudaGraphRunner):
     """Thin subclass of upstream `DecodeCudaGraphRunner` for single-graph Gaudi2 decode."""
+
+    def capture(self) -> None:
+        super().capture()
+        from sglang.srt.utils.gc_utils import freeze_gc
+
+        freeze_gc("GaudiGraphRunner")
 
     def can_run_graph(self, forward_batch: "ForwardBatch") -> bool:
         if not super().can_run_graph(forward_batch):
