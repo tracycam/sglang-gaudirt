@@ -307,54 +307,10 @@ class GaudiFp8MoEMethod(Fp8MoEMethod):
         )
 
 
-_REPLICATED_PACK_SEQ: dict[str, int] = {}
-
-
-def _get_replicated_broadcast_group(layer: Module):
-    """Return `(tp_group, world_size, rank_in_group)` for boot-time RDMA broadcast
-    of replicated FP8 linear weights, or `None` when the layer is TP-sharded or
-    distributed collectives are inactive.
-    """
-    import torch.distributed as dist
-
-    if not dist.is_initialized():
-        return None
-    if int(getattr(layer, "tp_size", 1)) != 1 or getattr(layer, "is_ep_sharded", False):
-        return None
-    try:
-        from sglang.srt.runtime_context import get_parallel
-
-        tp_group = get_parallel().tp_group
-    except Exception:
-        return None
-    if tp_group is None or int(getattr(tp_group, "world_size", 1)) <= 1:
-        return None
-    dev_group = getattr(tp_group, "device_group", None)
-    if dev_group is None:
-        return None
-    return tp_group, int(tp_group.world_size), int(tp_group.rank_in_group)
-
-
 class GaudiFp8LinearMethod(Fp8LinearMethod):
     """Choose the scale layout once, when the checkpoint is loaded."""
 
-    def _resolve_scale_shape(self, w: torch.Tensor, scale: torch.Tensor) -> tuple[int, ...]:
-        n, k = w.shape
-        if self.block_quant:
-            bn, bk = self.weight_block_size
-            if self.quant_config.scale_fmt == "ue8m0" or self.use_mxfp8 or scale.dtype in (
-                torch.uint8, torch.float8_e8m0fnu
-            ):
-                return (n,)
-            if bn <= 0 or bk != 128 or scale.shape != ((n + bn - 1) // bn, (k + bk - 1) // bk):
-                raise ValueError("Expected a matching FP32 block scale grid with block_k=128")
-            self._blocks = (bn, bk)
-            return tuple(scale.shape)
-        return (n,)
-
     def process_weights_after_loading(self, layer: Module) -> None:
-        import torch.distributed as dist
-
         if self.quant_config.activation_scheme != "dynamic" or getattr(layer, "input_scale", None) is not None:
             raise ValueError("Static BF16 activation quantization is not supported on Gaudi")
         w = layer.weight.detach()
@@ -363,31 +319,11 @@ class GaudiFp8LinearMethod(Fp8LinearMethod):
             raise ValueError("Gaudi FP8 Linear requires device weights and K divisible by 16")
         self._scale_name = "weight_scale_inv" if self.block_quant else "weight_scale"
         self._blocks = None
-
-        bcast = _get_replicated_broadcast_group(layer)
         if w.dtype == torch.float8_e4m3fn:
             scale = getattr(layer, self._scale_name, None)
             if scale is None:
                 raise ValueError(f"Missing FP8 scale parameter {self._scale_name}")
-            scale_shape = self._resolve_scale_shape(w, scale.detach())
-            if bcast is not None:
-                tp_group, world, rank_in_group = bcast
-                key = str(getattr(tp_group, "unique_name", id(tp_group)))
-                seq = _REPLICATED_PACK_SEQ.get(key, 0)
-                _REPLICATED_PACK_SEQ[key] = seq + 1
-                owner = seq % world
-                global_owner = dist.get_global_rank(tp_group.device_group, owner)
-                if rank_in_group == owner:
-                    packed, scales = self._prepare_checkpoint(layer, w, scale.detach())
-                    packed = packed.contiguous()
-                    scales = scales.to(dtype=torch.float32).contiguous()
-                else:
-                    packed = torch.empty((n, k), dtype=torch.float8_e4m3fn, device=w.device)
-                    scales = torch.empty(scale_shape, dtype=torch.float32, device=w.device)
-                dist.broadcast(packed, src=global_owner, group=tp_group.device_group)
-                dist.broadcast(scales, src=global_owner, group=tp_group.device_group)
-            else:
-                packed, scales = self._prepare_checkpoint(layer, w, scale.detach())
+            packed, scales = self._prepare_checkpoint(layer, w, scale.detach())
         else:
             if w.dtype != torch.bfloat16:
                 raise ValueError("Online FP8 quantization requires BF16 weights")
