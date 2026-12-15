@@ -1139,7 +1139,6 @@ def test_b23_paged_indexer_and_no_kv_buckets(monkeypatch) -> None:
         q, weights, k_pool, slot_table, out_vals, out_idx,
         req_rows=None, row_lens=None, out_block_max=None,
         max_cols=0, slot_stride=1, slot_shift=0, block_size=0,
-        bmax_skip_threshold=0,
     ):
         B, H, D = q.shape
         k = out_idx.shape[1]

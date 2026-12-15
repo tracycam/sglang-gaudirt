@@ -335,7 +335,6 @@ def _paged_score_and_gather_slots(
     ratio: int,
     *,
     block_size: int = 0,
-    bmax_skip_threshold: int = 0,
 ) -> Optional[torch.Tensor]:
     """Composable B2.3 paged scoring + streaming Top-K (+ optional block_max).
 
@@ -371,7 +370,6 @@ def _paged_score_and_gather_slots(
         ratio,
         shift,
         block_size,
-        bmax_skip_threshold,
     )
     out_slots = torch.empty((batch, k), dtype=torch.int32, device=q_c.device)
     torch.ops.gaudi.gather_strided_2d_out(
@@ -471,7 +469,6 @@ class _GaudiCandidateIndexer(DenseBlocksBackend):
                 max_cols,
                 ratio,
                 block_size=self.block_size,
-                bmax_skip_threshold=self.topk_blocks,
             )
             assert block_max is not None
             # Model-layer candidate-block publishing policy: strictly O(valid_blocks)
@@ -564,7 +561,6 @@ class _GaudiCandidateIndexer(DenseBlocksBackend):
                 None,
                 width,
                 1,
-                0,
                 0,
                 0,
             )
