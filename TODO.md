@@ -50,5 +50,15 @@
 | B2.2 单图硬件 SOB 计算-通信重叠（层内 + TBO 双微批） | 基于收敛后的 `ProcessGroupGaudi` 统一异步接口在单张捕获图内编排层内 `SharedExpert \|\| Comm` 与 TBO 双微批重叠；以 P0 校准后的独立硬件 CG 重叠账单验收 `BS=128` 与 `8×4K` Prefill 通信隐藏率并量化剩余 EP Straggler Skew | [~] | 647cf65、14294e9d、bd2a822 | 底层统一 Fork-Join 与 2/4 卡硬件重叠已通过（2 卡 `pdma_tx2` 物理交集门禁 + 4 卡 `AR 88µs ‖ GEMM 15µs` 墙钟 `0.090 ms`）；8 卡 `TP8+EP8`（`dp=1`）为串行 AR（物理重叠 `0.0%–0.02%`），`DP8+TP1+EP8` TBO 双微批 8 卡物理重叠验收待下一阶段执行 |
 | B2.3 可组合分页流式索引与长度正交 Decode 单图（删静态 KV 桶） | Decode Indexer 对接 `GaudiRT` 可组合分页打分/块规约/确定性选择原语（零 `[B, max_seq_len]` 稠密物化），删除 `kv_512/2048/8192` 静态分桶、`dp_attn.py` 桶投票补丁与 `graph_runner.py` 选桶特判；**P1 收口**：消除 128K 单图短上下文 $L \le K$ 无效打分与 `max_blocks` 全宽操作，并完成 TPC vs MME 分块打分 ABBA 对照 | [x] | c5ac51a、8e1ec7f、c4c71d28、1f926c1 | 删除全部静态 KV 桶与投票补丁；128K 单图接入设备侧 $L \le K$ 短路、`O(B)` 末块 `scatter_` 与 `O(valid_blocks)` `row_topk_dynamic_out`（消除 `[B, max_blocks]` 稠密构造）；8 卡单图捕获从 `14.9 s / 2.22 GB` 降至 **`2.79–2.86 s / 0.13 GB`** |
 | B2.3b 清零剩余 19 个运行时 Hook（提前至 B2.4 之前收口） | 将 `plugins.py`（6 个：GDN / `MambaPool` / `allocation.get_last_loc`）与 `speculative.py`（13 个：EAGLE 采样/建树/cache 分配/`DraftBackendFactory`）全部迁入 `sglang-oot-v1` 官方 `BaseFusedOp` / `SRTPlatform` 正式扩展点，实现全仓 **`HookRegistry == 0`** | [x] | f1b75649、56b2361 | **全仓 `HookRegistry == 0`**：删除 `plugins.py`、全部 19 个运行时 Hook 与 190 行重复 `gaudi_eagle_sample()`；`sglang-oot-v1` 正式暴露 `PlatformCapabilities`、wrapper/draft 注册表与 17 个 `BaseFusedOp` 扩展点（上游 `eagle_sample` 贪心/随机采样原生直跑）；静态 AST/正则门禁 + 最小主机 pytest 4 passed/17 skipped + Mod 4 40/40 + `integration_v41.py` + 8 卡 V4.1 Flash `TP8+EP8` 整模回归（非插桩 4K/8K/15K Prefill `3,358 / 3,233 / 2,949 tok/s`，并发 Decode `BS=1/4/16` `42.76 / 121.12 / 306.91 tok/s`，16/16 Engram 100% THP + PMMU 大页）全过 |
-| B2.4 存算正交 FP8 KV Loader 整模分项验收 | 接入 `--kv-cache-dtype fp8_e4m3`（Gaudi2 `FP8_143` 在线解包，计算核零改动）；分项实测验收：**KV 实际 token 容量、单注意力算子 HBM 流量、在线解包开销、长上下文（`8K–32K`）端到端并发吞吐实测增益、6 域同语料 PPL 与 NIAH 精度门禁**（**待用户审批后启动**） | [ ] | — | P0/P1 收口与 8 卡整模回归已完成，待用户审批后启动 |
 | C1 稳定版本化公共 ABI 与全模型覆盖 | 稳定跨仓版本化公共 ABI；补齐 MLA 及面向 Eager Prefill / 多机 `EP ≥ 16` 的 `GaudiEPAllToAllDispatcher` | [ ] | — | 规划中（P2） |
+
+## Phase D：根除工程债、吃透算法红利与 8 卡黄金拓扑
+
+| 步骤编号与内容 | 预期目标与判据 | 完成情况 | Commit ID | 实际效果（实测数据与代价） |
+| :--- | :--- | :---: | :---: | :--- |
+| D0.1 通信适配器再瘦身 | `communicator.py` 删手工 `all_reduce_bf16` 分支与冗余适配逻辑，全权委托收敛后的 `ProcessGroupGaudi` | [ ] | — | 待执行 |
+| D0.2 砍除过度微 `BaseFusedOp` 包装、私有属性、侧信道与 8 卡账单闭环 | 将纯张量微索引下沉为 `sglang-oot-v1` 无 Triton 零同步默认 `forward_native` 并删 `ops.py` 冗余包装；清除 `_gaudi_is_linear_chain`、`_MROPE_UNIFORM_HINT` 侧信道与未量化 MoE 逐专家 `nonzero()` 循环；排查 `test_moe_routing_padding_and_scale` 瞬态误差并补跑 8 卡 Pass 2 硬件账单闭环验证 `7ae8e04` | [ ] | — | 待执行 |
+| D0.3 Phase 0 干净基线合入 `main` | 四仓（前三仓直合 + `sglang-oot-v1` 规范收口）在全套仓内门禁与 8 卡账单闭环后合入 `main` | [ ] | — | 待执行 |
+| D1 接入 QMAN 硬件谓词统一 MME 索引与空专家跳过 | 拆除 128K 单图短/长上下文割裂与索引碎算子，验收短上下文零倒退与长上下文 MME 实测提速 | [ ] | — | 待执行 |
+| D2 接入存算正交 FP8/FP4 KV、双引擎混合 MoE 与设备侧融合采样 | 彻底清零 `speculative.py` 全部 `.to("cpu")` 全词表 D2H 与 Python 循环；分项验收 FP8/FP4 KV 容量、HBM 流量、解包开销与 6 域同语料 PPL | [ ] | — | 待执行 |
+| D3 上层算法红利与 8 卡黄金拓扑验收 | 经 `sglang-oot-v1` 正式接口落地 YoCo Prefill 压缩、Layer 0 前异步预取 Engram、热路径 `forbid_device_sync()` + 隐藏 GC、8 卡 `TP4×DP2+EP8` + 启动期 RDMA 共享权重广播 / 2× 专家影副本与 DSpark2 置信度动态长度（`MTPVarlen`），以非插桩压测 + 独立屋顶线账单验收 | [ ] | — | 待执行 |
