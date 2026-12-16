@@ -723,3 +723,22 @@ def test_d3_yoco_engram_eplb_ragged_verify_and_graph_guards(gaudi, router_contex
         assert waited == [True]
         assert res.shape == (3, 2, 4)
         torch.testing.assert_close(res.cpu().float(), torch.full((3, 2, 4), 2.0))
+
+
+def test_platform_compile_backend_and_oot_decoration():
+    """Verify GaudiPlatform advertises `gaudi` compile backend and OOT `patch_model` routes through it."""
+    import torch_gaudirt  # noqa: F401
+    from sglang.srt.compilation import torch_compile_decoration
+    from sglang.srt.platforms import current_platform
+    from sglang.srt.utils.device import get_compiler_backend
+    from sglang_gaudirt.platform import GaudiSRTPlatform
+
+    plat = GaudiSRTPlatform()
+    assert plat.get_compile_backend() == "gaudi"
+    assert plat.get_compile_backend("default") == "gaudi"
+    if current_platform.is_out_of_tree():
+        assert get_compiler_backend() == "gaudi"
+        # set_torch_compile_config() must succeed cleanly without touching Inductor config.
+        torch_compile_decoration.set_torch_compile_config()
+    assert "gaudi" in torch._dynamo.list_backends()
+

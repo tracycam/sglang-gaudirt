@@ -344,6 +344,9 @@ class GaudiSRTPlatform(SRTPlatform):
 
         register_plugins()
 
+    def get_compile_backend(self, mode: str | None = None) -> str:
+        return "gaudi"
+
     def init_backend(self) -> None:
         if self._backend_initialized:
             return
@@ -354,11 +357,6 @@ class GaudiSRTPlatform(SRTPlatform):
 
         register_plugins()
         register_gaudi_ops()
-        # GaudiRT executes native VLIW/MME ops and single-graph `torch.gaudi.graph`
-        # directly without TorchInductor; force eager compiler stance in Gaudi
-        # workers so decorated upstream helpers (e.g. vision RoPE) run natively.
-        if hasattr(torch, "compiler") and hasattr(torch.compiler, "set_stance"):
-            torch.compiler.set_stance("force_eager")
         self._backend_initialized = True
 
     def start_hardware_profile(
