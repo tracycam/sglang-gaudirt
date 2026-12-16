@@ -376,7 +376,8 @@ class GaudiSRTPlatform(SRTPlatform):
         raw_json = torch_gaudirt.profiler.export_json()
         torch_gaudirt.profiler.disable()
         os.makedirs(output_dir, exist_ok=True)
-        fname = f"{profile_id}-TP-{rank}.gaudi_hw_bill.json"
+        dev_id = int(torch_gaudirt.current_device())
+        fname = f"{profile_id}-TP-{rank}-DEV-{dev_id}.gaudi_hw_bill.json"
         out_path = os.path.join(output_dir, fname)
         with open(out_path, "w", encoding="utf-8") as f:
             f.write(raw_json)
