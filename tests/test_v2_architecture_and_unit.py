@@ -208,6 +208,50 @@ def test_speculative_pure_pytorch_kernels() -> None:
             use_rejection_sampling=True, block_verification=True,
         )
 
+    # Chain rejection with compact upstream uniform_samples=[bs, gamma=k-1] and draft_probs=[bs, gamma, V]
+    cb, ck, cv = 3, 6, 16
+    cg = ck - 1
+    c_cand = torch.tensor(
+        [[0, 1, 2, 3, 4, 5], [0, 6, 7, 8, 9, 10], [0, 2, 4, 6, 8, 10]],
+        dtype=torch.int64, device=dev,
+    )
+    c_ridx = torch.arange(cb * ck, dtype=torch.int64, device=dev).view(cb, ck)
+    c_rnxt = torch.tensor([[1, 2, 3, 4, 5, -1]] * cb, dtype=torch.int64, device=dev)
+    c_rsib = torch.full((cb, ck), -1, dtype=torch.int64, device=dev)
+    c_u = torch.tensor(
+        [
+            [0.1, 0.9, 0.1, 0.1, 0.1],  # b=0: acc step1 (1), rej step2 -> sample row1 residual
+            [0.9, 0.1, 0.1, 0.1, 0.1],  # b=1: rej step1 -> sample row0 residual
+            [0.1, 0.1, 0.1, 0.1, 0.1],  # b=2: acc all 5 -> bonus from row5 pure target
+        ],
+        dtype=torch.float32, device=dev,
+    )
+    c_uf = torch.tensor([0.5, 0.5, 0.5], dtype=torch.float32, device=dev)
+    c_tp = torch.zeros((cb, ck, cv), dtype=torch.float32)
+    c_dp = torch.zeros((cb, cg, cv), dtype=torch.float32)
+    c_tp[0, 0, 1], c_dp[0, 0, 1] = 0.8, 0.5
+    c_tp[0, 1, 2], c_dp[0, 1, 2] = 0.1, 0.5
+    c_tp[0, 1, 13], c_dp[0, 1, 13] = 0.9, 0.1
+    c_tp[1, 0, 6], c_dp[1, 0, 6] = 0.1, 0.5
+    c_tp[1, 0, 14], c_dp[1, 0, 14] = 0.9, 0.1
+    for s in range(cg):
+        tok = int(c_cand[2, s + 1].item())
+        c_tp[2, s, tok], c_dp[2, s, tok] = 0.9, 0.5
+    c_tp[2, cg, 15] = 1.0
+    c_pred = torch.zeros((cb * ck,), dtype=torch.int32, device=dev)
+    c_acc = torch.full((cb, ck), -1, dtype=torch.int32, device=dev)
+    c_num = torch.zeros((cb,), dtype=torch.int32, device=dev)
+    gaudi_speculative_sampling(
+        c_pred, c_acc, c_num, c_cand, c_ridx, c_rnxt, c_rsib,
+        c_u, c_uf, c_tp.to(dev), c_dp.to(dev),
+        threshold_single=1.0, threshold_acc=1.0, use_rejection_sampling=True,
+    )
+    torch.gaudi.synchronize(int(selected))
+    assert c_num.cpu().tolist() == [1, 0, 5]
+    assert c_pred.cpu()[0].item() == 1 and c_pred.cpu()[1].item() == 13
+    assert c_pred.cpu()[6].item() == 14
+    assert c_pred.cpu()[12:18].tolist() == [2, 4, 6, 8, 10, 15]
+
 
 def test_kv_bucket_len_alignment_and_clamping() -> None:
     _require_sglang_oot()
