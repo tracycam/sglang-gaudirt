@@ -171,6 +171,21 @@ class GaudiSRTPlatform(SRTPlatform):
     def is_current_stream_capturing(self) -> bool:
         return bool(torch.gaudi.is_capturing())
 
+    def capture_device_graph(self, fn):
+        dev = int(torch.gaudi.current_device())
+        pools = getattr(self, "_glue_graph_pools", None)
+        if pools is None:
+            pools = {}
+            self._glue_graph_pools = pools
+        pool = pools.get(dev)
+        if pool is None:
+            pool = torch.gaudi.graph_pool_handle()
+            pools[dev] = pool
+        torch.gaudi.synchronize(dev)
+        with torch.gaudi.graph(dev, pool=pool) as g:
+            fn()
+        return g
+
     def support_piecewise_cuda_graph(self) -> bool:
         return False
 
