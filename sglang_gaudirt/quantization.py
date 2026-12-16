@@ -241,10 +241,13 @@ class GaudiFp8MoEMethod(Fp8MoEMethod):
         layer.w2_weight = Parameter(w2_t, requires_grad=False)
         layer._gaudi_w13_scale = Parameter(s13_t, requires_grad=False)
         layer._gaudi_w2_scale = Parameter(s2_t, requires_grad=False)
-        # Drop duplicate pre-transpose scale tensors if separate attributes exist.
+        # Drop duplicate pre-transpose scale tensors so named_parameters() stays single-source.
         if hasattr(layer, "w13_weight_scale_inv"):
             layer.w13_weight_scale_inv = layer._gaudi_w13_scale
             layer.w2_weight_scale_inv = layer._gaudi_w2_scale
+        elif hasattr(layer, "w13_weight_scale"):
+            layer.w13_weight_scale = layer._gaudi_w13_scale
+            layer.w2_weight_scale = layer._gaudi_w2_scale
         del w13, w2
         if dev.type == "gaudi":
             torch.gaudi.empty_cache()
@@ -455,6 +458,8 @@ class GaudiMxFp4MoEMethod(Fp8MoEMethod):
             layer._gaudi_w13_scale = Parameter(s13_kn, requires_grad=False)
             if has_inv:
                 layer.w13_weight_scale_inv = layer._gaudi_w13_scale
+            elif hasattr(layer, "w13_weight_scale"):
+                layer.w13_weight_scale = layer._gaudi_w13_scale
             del w13, s13, w13_c, s13_c
             torch.gaudi.empty_cache()
 
@@ -467,6 +472,8 @@ class GaudiMxFp4MoEMethod(Fp8MoEMethod):
             layer._gaudi_w2_scale = Parameter(s2_kn, requires_grad=False)
             if has_inv:
                 layer.w2_weight_scale_inv = layer._gaudi_w2_scale
+            elif hasattr(layer, "w2_weight_scale"):
+                layer.w2_weight_scale = layer._gaudi_w2_scale
             del w2, s2, w2_c, s2_c
             torch.gaudi.empty_cache()
             return
@@ -481,6 +488,9 @@ class GaudiMxFp4MoEMethod(Fp8MoEMethod):
         if has_inv:
             layer.w13_weight_scale_inv = layer._gaudi_w13_scale
             layer.w2_weight_scale_inv = layer._gaudi_w2_scale
+        elif hasattr(layer, "w13_weight_scale"):
+            layer.w13_weight_scale = layer._gaudi_w13_scale
+            layer.w2_weight_scale = layer._gaudi_w2_scale
 
     def apply(self, layer: torch.nn.Module, dispatch_output):
         from sglang.srt.layers.moe.token_dispatcher import StandardCombineInput
