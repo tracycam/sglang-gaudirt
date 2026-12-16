@@ -1003,69 +1003,49 @@ def register_gaudi_ops() -> None:
             platform_key="gaudi",
         )
 
-    BaseFusedOp.register_oot_forward(GatedRMSNorm, _fla_rmsnorm_gated_forward, "gaudi")
-    BaseFusedOp.register_oot_forward(
-        FusedRMSNormGated, _fla_fused_rmsnorm_gated_forward, "gaudi"
-    )
-    BaseFusedOp.register_oot_forward(FusedSigmoidMul, _gaudi_fused_sigmoid_mul, "gaudi")
-    BaseFusedOp.register_oot_forward(
+    def _register_oot(op_cls, fn):
+        BaseFusedOp.register_oot_forward(op_cls, fn, "gaudi")
+        BaseFusedOp.register_oot_compile_forward(op_cls, fn, "gaudi")
+
+    _register_oot(GatedRMSNorm, _fla_rmsnorm_gated_forward)
+    _register_oot(FusedRMSNormGated, _fla_fused_rmsnorm_gated_forward)
+    _register_oot(FusedSigmoidMul, _gaudi_fused_sigmoid_mul)
+    _register_oot(
         FusedQkvzbaSplitReshapeCatContiguous,
         _gaudi_fused_qkvzba_split_contiguous,
-        "gaudi",
     )
-    BaseFusedOp.register_oot_forward(
-        AssignReqToTokenPool, _gaudi_assign_req_to_token_pool_op, "gaudi"
-    )
-    BaseFusedOp.register_oot_forward(
-        VerifyTreeGreedy, _gaudi_verify_tree_greedy_op, "gaudi"
-    )
-    BaseFusedOp.register_oot_forward(
-        BuildTreeKernelEfficient, _gaudi_build_tree_kernel_efficient_op, "gaudi"
-    )
-    BaseFusedOp.register_oot_forward(
-        MoveAcceptTokensToTargetKVCache, _gaudi_move_accept_tokens_op, "gaudi"
-    )
-    BaseFusedOp.register_oot_forward(
-        ChainSpeculativeSampling, _gaudi_chain_speculative_sampling_op, "gaudi"
-    )
-    BaseFusedOp.register_oot_forward(
+    _register_oot(AssignReqToTokenPool, _gaudi_assign_req_to_token_pool_op)
+    _register_oot(VerifyTreeGreedy, _gaudi_verify_tree_greedy_op)
+    _register_oot(BuildTreeKernelEfficient, _gaudi_build_tree_kernel_efficient_op)
+    _register_oot(MoveAcceptTokensToTargetKVCache, _gaudi_move_accept_tokens_op)
+    _register_oot(ChainSpeculativeSampling, _gaudi_chain_speculative_sampling_op)
+    _register_oot(
         TreeSpeculativeSamplingTargetOnly,
         _gaudi_tree_speculative_sampling_target_only_op,
-        "gaudi",
     )
-    BaseFusedOp.register_oot_forward(
-        TopKRenormProb, _gaudi_top_k_renorm_prob_op, "gaudi"
-    )
-    BaseFusedOp.register_oot_forward(
-        TopPRenormProb, _gaudi_top_p_renorm_prob_op, "gaudi"
-    )
+    _register_oot(TopKRenormProb, _gaudi_top_k_renorm_prob_op)
+    _register_oot(TopPRenormProb, _gaudi_top_p_renorm_prob_op)
 
-    BaseFusedOp.register_oot_forward(SiluAndMulClamp, _silu_and_mul_clamp_gaudi, "gaudi")
-    BaseFusedOp.register_oot_forward(DSV4RopeTail, _dsv4_rope_tail_gaudi, "gaudi")
-    BaseFusedOp.register_oot_forward(
-        IndexScoreReduceOp, _index_score_reduce_gaudi, "gaudi"
-    )
-    BaseFusedOp.register_oot_forward(MhcMixStats, _mhc_mix_stats_gaudi, "gaudi")
-    BaseFusedOp.register_oot_forward(MhcCombine, _mhc_combine_gaudi, "gaudi")
-    BaseFusedOp.register_oot_forward(MhcPost, _mhc_post_gaudi, "gaudi")
-    BaseFusedOp.register_oot_forward(EngramGather, _engram_gather_gaudi, "gaudi")
-    BaseFusedOp.register_oot_forward(EngramGate, _engram_gate_gaudi, "gaudi")
-    BaseFusedOp.register_oot_forward(
-        DynamicSliceCopy, _dynamic_slice_copy_gaudi, "gaudi"
-    )
+    _register_oot(SiluAndMulClamp, _silu_and_mul_clamp_gaudi)
+    _register_oot(DSV4RopeTail, _dsv4_rope_tail_gaudi)
+    _register_oot(IndexScoreReduceOp, _index_score_reduce_gaudi)
+    _register_oot(MhcMixStats, _mhc_mix_stats_gaudi)
+    _register_oot(MhcCombine, _mhc_combine_gaudi)
+    _register_oot(MhcPost, _mhc_post_gaudi)
+    _register_oot(EngramGather, _engram_gather_gaudi)
+    _register_oot(EngramGate, _engram_gate_gaudi)
+    _register_oot(DynamicSliceCopy, _dynamic_slice_copy_gaudi)
 
-    MultiPlatformOp.register_oot_forward(RMSNorm, _rms_norm_gaudi, "gaudi")
-    MultiPlatformOp.register_oot_forward(GemmaRMSNorm, _gemma_rms_norm_gaudi, "gaudi")
-    MultiPlatformOp.register_oot_forward(SiluAndMul, _silu_and_mul_gaudi, "gaudi")
-    MultiPlatformOp.register_oot_forward(
-        RotaryEmbedding, _rotary_embedding_gaudi, "gaudi"
-    )
-    MultiPlatformOp.register_oot_forward(
-        MRotaryEmbedding, _rotary_embedding_gaudi, "gaudi"
-    )
-    MultiPlatformOp.register_oot_forward(TopK, _topk_gaudi, "gaudi")
-    MultiPlatformOp.register_oot_forward(
-        UnquantizedFusedMoEMethod, _unquantized_moe_gaudi, "gaudi"
-    )
+    for op_cls, fn in (
+        (RMSNorm, _rms_norm_gaudi),
+        (GemmaRMSNorm, _gemma_rms_norm_gaudi),
+        (SiluAndMul, _silu_and_mul_gaudi),
+        (RotaryEmbedding, _rotary_embedding_gaudi),
+        (MRotaryEmbedding, _rotary_embedding_gaudi),
+        (TopK, _topk_gaudi),
+        (UnquantizedFusedMoEMethod, _unquantized_moe_gaudi),
+    ):
+        MultiPlatformOp.register_oot_forward(op_cls, fn, "gaudi")
+        BaseFusedOp.register_oot_compile_forward(op_cls, fn, "gaudi")
     _OPS_REGISTERED = True
     logger.debug("Registered Gaudi MultiPlatformOp, BaseFusedOp, and OOT attention forwards")
