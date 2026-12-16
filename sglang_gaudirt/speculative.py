@@ -348,8 +348,13 @@ def gaudi_speculative_sampling(
     threshold_acc: float = 1.0,
     deterministic: bool = True,
     use_rejection_sampling: bool = False,
+    block_verification: bool = False,
 ):
     """Zero-sync device stochastic speculative verify (target-only & rejection sampling)."""
+    if block_verification:
+        raise NotImplementedError(
+            "Gaudi speculative rejection sampling does not support block_verification=True"
+        )
     bs, k = candidates.shape
     max_accept = int(accept_index.shape[1])
     dev = candidates.device
@@ -361,7 +366,7 @@ def gaudi_speculative_sampling(
     out_anum = torch.empty((bs,), dtype=torch.int32, device=dev)
     dp_in = (
         draft_probs.to(torch.float32).contiguous()
-        if (use_rejection_sampling and draft_probs is not None)
+        if draft_probs is not None
         else None
     )
     torch.ops.gaudi.verify_tree_sample_out(
@@ -374,7 +379,8 @@ def gaudi_speculative_sampling(
         target_probs.to(torch.float32).contiguous(),
         dp_in,
         float(threshold_single),
-        bool(use_rejection_sampling and dp_in is not None),
+        float(threshold_acc),
+        bool(use_rejection_sampling),
         out_pred,
         out_aidx,
         out_anum,

@@ -156,6 +156,58 @@ def test_speculative_pure_pytorch_kernels() -> None:
     assert s_num.cpu().tolist() == [2]
     assert s_pred.cpu()[s_acc.cpu()[0, :3].long()].tolist() == [1, 2, 3]
 
+    # E2 P0-4 Gate: Verify sibling prob_acc + parent-shared coin + threshold_acc + threshold_single
+    # + block_verification fail-fast rejection!
+    t_ridx = torch.tensor([[0, 1, 2, 3]], dtype=torch.int32, device=dev)
+    t_rnxt = torch.tensor([[1, -1, -1, -1]], dtype=torch.int32, device=dev)
+    t_rsib = torch.tensor([[-1, 2, -1, -1]], dtype=torch.int32, device=dev)
+    t_cand = torch.tensor([[0, 1, 2, 0]], dtype=torch.int64, device=dev)
+    t_tp = torch.zeros((1, 4, 4), dtype=torch.float32, device=dev)
+    t_tp[0, 0, 1] = 0.2
+    t_tp[0, 0, 2] = 0.25  # cumulative prob_acc at sibling 2 = 0.45
+    t_tp[0, 0, 3] = 0.55
+    t_tp[0, 2, 0] = 1.0
+    # Parent coin=0.35 -> sibling1(0.2) rejected, sibling2(prob_acc=0.45 > 0.35) ACCEPTED!
+    t_u = torch.tensor([[0.35, 0.99, 0.99, 0.99]], dtype=torch.float32, device=dev)
+    t_uf = torch.tensor([0.0], dtype=torch.float32, device=dev)
+    t_pred = torch.zeros((4,), dtype=torch.int32, device=dev)
+    t_acc = torch.full((1, 4), -1, dtype=torch.int32, device=dev)
+    t_num = torch.zeros((1,), dtype=torch.int32, device=dev)
+    gaudi_speculative_sampling(
+        t_pred, t_acc, t_num, t_cand, t_ridx, t_rnxt, t_rsib,
+        t_u, t_uf, t_tp, None, threshold_single=1.0, threshold_acc=1.0,
+        use_rejection_sampling=False,
+    )
+    torch.gaudi.synchronize(int(selected))
+    assert t_num.cpu().tolist() == [1] and t_acc.cpu()[0, :2].tolist() == [0, 2]
+    assert t_pred.cpu()[0].item() == 2 and t_pred.cpu()[2].item() == 0
+
+    # With coin=0.6, threshold_acc=1.0 rejects both (0.45 < 0.6) -> samples 3;
+    # with threshold_acc=0.5, 0.6 * 0.5 = 0.30 < 0.45 -> accepts sibling 2!
+    t_u2 = torch.tensor([[0.60, 0.99, 0.99, 0.99]], dtype=torch.float32, device=dev)
+    gaudi_speculative_sampling(
+        t_pred, t_acc, t_num, t_cand, t_ridx, t_rnxt, t_rsib,
+        t_u2, t_uf, t_tp, None, threshold_single=1.0, threshold_acc=1.0,
+        use_rejection_sampling=False,
+    )
+    torch.gaudi.synchronize(int(selected))
+    assert t_num.cpu().tolist() == [0] and t_pred.cpu()[0].item() == 3
+
+    gaudi_speculative_sampling(
+        t_pred, t_acc, t_num, t_cand, t_ridx, t_rnxt, t_rsib,
+        t_u2, t_uf, t_tp, None, threshold_single=1.0, threshold_acc=0.5,
+        use_rejection_sampling=False,
+    )
+    torch.gaudi.synchronize(int(selected))
+    assert t_num.cpu().tolist() == [1] and t_pred.cpu()[0].item() == 2
+
+    with pytest.raises(NotImplementedError):
+        gaudi_speculative_sampling(
+            t_pred, t_acc, t_num, t_cand, t_ridx, t_rnxt, t_rsib,
+            t_u2, t_uf, t_tp, torch.zeros_like(t_tp),
+            use_rejection_sampling=True, block_verification=True,
+        )
+
 
 def test_kv_bucket_len_alignment_and_clamping() -> None:
     _require_sglang_oot()
