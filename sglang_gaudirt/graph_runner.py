@@ -62,6 +62,12 @@ class GaudiFullGraphBackend(BaseGraphBackend):
         capture_inputs: Optional[Any] = None,
         post_warmup_hook: Optional[Callable[[], None]] = None,
     ) -> None:
+        import time
+        from torch_gaudirt.compile import get_compile_stats
+
+        t0 = time.perf_counter()
+        st_before = get_compile_stats()
+
         # Two eager warmups compile all TPC/MME kernels & warm lazy caches before capture.
         for _ in range(2):
             torch.gaudi.synchronize(self._device_idx)
@@ -80,6 +86,20 @@ class GaudiFullGraphBackend(BaseGraphBackend):
         self._outputs[shape_key] = out
         if capture_inputs is not None:
             self._capture_inputs[shape_key] = capture_inputs
+
+        if getattr(self._tp_group, "rank_in_group", 0) == 0:
+            st_after = get_compile_stats()
+            delta = {k: st_after[k] - st_before.get(k, 0) for k in st_after}
+            gs = g.stats
+            logger.info(
+                "[GaudiGraphCapture] key=%s elapsed=%.3fs mme=%d tpc=%d edma=%d compile_delta=%s",
+                shape_key,
+                time.perf_counter() - t0,
+                gs.num_mme_ops,
+                gs.num_tpc_ops,
+                gs.num_edma_ops,
+                delta,
+            )
 
     def can_run(self, forward_batch: "ForwardBatch", shape_key: "ShapeKey") -> bool:
         return shape_key in self._graphs
@@ -121,7 +141,9 @@ class GaudiGraphRunner(DecodeCudaGraphRunner):
     def capture(self) -> None:
         super().capture()
         from sglang.srt.utils.gc_utils import freeze_gc
+        from torch_gaudirt.compile import get_compile_stats
 
+        logger.info("[GaudiCompileStats] total=%s", get_compile_stats())
         freeze_gc("GaudiGraphRunner")
 
     def can_run_graph(self, forward_batch: "ForwardBatch") -> bool:
