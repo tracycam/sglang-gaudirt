@@ -1436,6 +1436,110 @@ def test_b23_paged_indexer_and_no_kv_buckets(monkeypatch) -> None:
     # Row 0: newest valid block (col 56..59 -> block 7) MUST be present in published columns!
     assert (published.columns[0] == 59).any()
 
+    # Prefill indexer parity: lc <= k short-circuit, lc > k full, publish_prefill (odd lc,
+    # len=0), consume_prefill (candidate-restricted lc > candidate_width), multi-req, RowShard.
+    from sglang.srt.layers.attention.dsv4.v41_indexer.types import PrefillInputs, RowShard
+
+    def _ref_weighted_relu_reduce(s_mat, w_mat, out):
+        out.copy_((torch.relu(s_mat.float()) * w_mat.float().unsqueeze(-1)).sum(dim=1))
+        return out
+
+    fake_ops.weighted_relu_reduce_out = _ref_weighted_relu_reduce
+    pool.get_low_ratio_index_k_dequant = lambda layer_id, slots: k_pool[slots.long()]
+
+    # Request 0: seq_len=118 (ratio=2 -> lc=59, odd vs bs=8, > cand_w=32, > k=12)
+    # Request 1: seq_len=10  (ratio=2 -> lc=5, <= k=12 short-circuit)
+    rng_p = torch.Generator().manual_seed(19)
+    kp = torch.randint(-3, 4, (128, 16), generator=rng_p).to(torch.bfloat16)
+    pool.get_low_ratio_index_k_pool = lambda layer_id: kp
+    pool.get_low_ratio_index_k_dequant = lambda layer_id, slots: kp[slots.long()]
+    k_slots_p = torch.randperm(128, generator=rng_p)[: 59 + 5].to(torch.int64)
+    pos_r0 = torch.tensor([0, 1, 2, 15, 63, 117], dtype=torch.long)  # lens=[0,1,1,8,32,59]
+    pos_r1 = torch.tensor([0, 5, 9], dtype=torch.long)  # lens=[0,3,5]
+    pos_p = torch.cat([pos_r0, pos_r1])
+    req_p = torch.tensor([0] * 6 + [1] * 3, dtype=torch.int32)
+    T_p = pos_p.numel()
+    q_p = torch.randint(-2, 3, (T_p, 4, 16), generator=rng_p).to(torch.bfloat16)
+    w_p = torch.randint(0, 3, (T_p, 4), generator=rng_p).to(torch.float32)
+
+    class _FakeProj:
+        index_head_dim = 16
+        index_topk = 12
+        n_heads = 4
+        n_local_heads = 4
+
+        def queries(self, ql, freqs, positions=None):
+            return ql
+
+        def head_weights(self, x_in):
+            return x_in
+
+        def scores(self, q_in, k_in, w_in):
+            return (torch.relu(torch.einsum("bhd,nd->bhn", q_in.float(), k_in.float())) * w_in.float().unsqueeze(-1)).sum(dim=1)
+
+    proj_p = _FakeProj()
+    def _make_pi(out_r, out_pg, shard=None):
+        return PrefillInputs(
+            indexer=proj_p, layer_id=20, compress_ratio=2,
+            freqs_cis=torch.empty((128, 8)), x=w_p, q_lora=q_p, positions=pos_p,
+            req_rows=req_p, req_pool_indices=torch.tensor([0, 1], dtype=torch.int32),
+            k_slots=k_slots_p, index_plans=None, kv_page_table=torch.empty((2, 16), dtype=torch.int32),
+            seq_lens_cpu=[118, 10], rows_per_request=[6, 3], rows_per_request_device=None,
+            out_raw_indices=out_r, out_page_indices=out_pg, row_shard=shard,
+        )
+
+    full_p = ca._GaudiFullTopKIndexer(token_to_kv_pool=pool, req_to_token=table)
+    cand_p = ca._GaudiCandidateIndexer(
+        token_to_kv_pool=pool, req_to_token=table, candidate_topk_blocks=4, candidate_block_size=8
+    )
+    rf_g, pf_g = torch.full((T_p, 12), -9, dtype=torch.int32), torch.full((T_p, 12), -9, dtype=torch.int32)
+    rf_t, pf_t = torch.full((T_p, 12), -9, dtype=torch.int32), torch.full((T_p, 12), -9, dtype=torch.int32)
+    full_p.topk_prefill(_make_pi(rf_g, pf_g))
+    full_p._torch_prefill(_make_pi(rf_t, pf_t))
+    # Compare per-row valid sets & exact len=0 rows (ties handled via score equality).
+    assert torch.all(rf_g[0] == -1) and torch.all(rf_g[6] == -1)
+    assert torch.equal(rf_g[6:], rf_t[6:]) and torch.equal(pf_g[6:], pf_t[6:])
+    for i in range(T_p):
+        ln = int((pos_p[i].item() + 1) // 2)
+        ke = min(12, ln)
+        assert torch.all(rf_g[i, ke:] == -1)
+        if ke > 0:
+            ks_base = 0 if i < 6 else 59
+            assert torch.equal(pf_g[i, :ke], k_slots_p[ks_base + rf_g[i, :ke].long()].to(torch.int32))
+            sc_i = proj_p.scores(q_p[i : i + 1], kp[k_slots_p[ks_base : ks_base + (59 if i < 6 else 5)]], w_p[i : i + 1])[0]
+            assert torch.equal(sc_i[rf_g[i, :ke].long()].sort(descending=True).values,
+                               sc_i[rf_t[i, :ke].long()].sort(descending=True).values)
+
+    rp_g, pp_g = torch.full((T_p, 12), -9, dtype=torch.int32), torch.full((T_p, 12), -9, dtype=torch.int32)
+    pub_g = cand_p.publish_prefill(_make_pi(rp_g, pp_g))
+    assert pub_g is not None and pub_g.blocks.shape == (T_p, 4)
+    assert torch.all(pub_g.blocks[0] == -1) and torch.all(pub_g.blocks[6] == -1)
+    assert 7 in pub_g.blocks[5].tolist()  # last valid block of lc=59 (58//8=7) pinned
+    assert torch.equal(rp_g, rf_g)
+
+    rc_g, pc_g = torch.full((T_p, 12), -9, dtype=torch.int32), torch.full((T_p, 12), -9, dtype=torch.int32)
+    cand_p.consume_prefill(_make_pi(rc_g, pc_g), pub_g)
+    assert torch.all(rc_g[0] == -1) and torch.all(rc_g[6] == -1)
+    assert torch.equal(rc_g[6:], rf_g[6:])
+    # Row 5 (lc=59 > cand_w=32): every chosen column must belong to one of its published blocks.
+    allowed = {b * 8 + o for b in pub_g.blocks[5].tolist() if b >= 0 for o in range(8) if b * 8 + o < 59}
+    assert set(rc_g[5].tolist()).issubset(allowed) and len(set(rc_g[5].tolist())) == 12
+
+    # Simulated 2-rank RowShard must match unsharded publish_prefill identically.
+    rec = {"r": {}, "b": {}}
+    for rk in (0, 1):
+        class _CapGroup:
+            def __init__(self, r): self.r = r; self.calls = 0
+            def all_gather_into_tensor(self, dst, src):
+                key = "r" if self.calls == 0 else "b"
+                rec[key][self.r] = src.clone()
+                self.calls += 1
+                dst.fill_(-1)
+        sh = RowShard(group=_CapGroup(rk), rank=rk, world=2, row_align=4)
+        cand_p.publish_prefill(_make_pi(torch.empty((T_p, 12), dtype=torch.int32), None, shard=sh))
+    assert torch.equal(torch.cat([rec["r"][0], rec["r"][1]], dim=0)[:T_p], rp_g)
+    assert torch.equal(torch.cat([rec["b"][0], rec["b"][1]], dim=0)[:T_p], pub_g.blocks)
+
 
 def test_d21_lowbit_kv_storage_and_pools():
     """Verify D2.1 storage-orthogonal BF16 / FP8_143 / MXFP4 KV cache registration,

@@ -23,10 +23,15 @@ from sglang.srt.layers.attention.deepseek_v4_backend import (
     _pad_tensor_to_size,
 )
 from sglang.srt.layers.attention.dsv4.v41_indexer.dense_blocks import (
+    BlockIds,
     DenseBlocksBackend,
 )
 from sglang.srt.layers.attention.dsv4.v41_indexer.full_topk import FullTopKIndexer
-from sglang.srt.layers.attention.dsv4.v41_indexer.types import CandidateMetadata, DecodeInputs
+from sglang.srt.layers.attention.dsv4.v41_indexer.types import (
+    CandidateMetadata,
+    DecodeInputs,
+    PrefillInputs,
+)
 from sglang.srt.layers.radix_attention import RadixAttention
 from sglang.srt.mem_cache.deepseek_v4_memory_pool import (
     DeepSeekV4IndexerPool,
@@ -539,6 +544,265 @@ def _paged_score_and_gather_slots(
     return block_max
 
 
+_PREFILL_SCORE_BUDGET_BYTES = 512 << 20
+
+
+def _gaudi_prefill_req_slices(
+    inputs: PrefillInputs, local_start: int, local_end: int
+) -> list[tuple[int, int, int, int, Union[slice, torch.Tensor]]]:
+    """Return `(req_id, k_start, lc, num_rows, tok_local)` tuples for `[local_start, local_end)`."""
+    ratio = inputs.compress_ratio
+    seq_lens = inputs.seq_lens_cpu or []
+    n_local = local_end - local_start
+    if n_local <= 0 or not seq_lens:
+        return []
+    if len(seq_lens) == 1:
+        lc = int(seq_lens[0]) // ratio
+        if lc <= 0:
+            return []
+        return [(int(inputs.req_pool_indices[0].item()), 0, lc, n_local, slice(0, n_local))]
+    pool_ids = inputs.req_pool_indices.tolist()
+    k_starts = {}
+    k_lens = {}
+    off = 0
+    for rid, slen in zip(pool_ids, seq_lens):
+        lc = int(slen) // ratio
+        k_starts[int(rid)] = off
+        k_lens[int(rid)] = lc
+        off += lc
+    req_local = inputs.req_rows[local_start:local_end]
+    out = []
+    for rid in torch.unique_consecutive(req_local).tolist():
+        rid_i = int(rid)
+        lc = k_lens.get(rid_i, 0)
+        if lc <= 0:
+            continue
+        tok_l = (req_local == rid_i).nonzero().squeeze(1)
+        if tok_l.numel() > 0:
+            out.append((rid_i, k_starts[rid_i], lc, int(tok_l.numel()), tok_l))
+    return out
+
+
+def _gaudi_prefill_index_score(
+    pool: DeepSeekV4TokenToKVPool,
+    inputs: PrefillInputs,
+    *,
+    topk_blocks: int = 0,
+    block_size: int = 0,
+    candidate_blocks: Optional[torch.Tensor] = None,
+) -> Optional[BlockIds]:
+    """Gaudi2 native prefill indexer using `weighted_relu_reduce_out`, `row_topk_dynamic_out`,
+    `paged_weighted_score_topk_out` (for candidate consumption), and optional `RowShard` TP."""
+    ratio = inputs.compress_ratio
+    indexer = inputs.indexer
+    topk = int(indexer.index_topk)
+    T = int(inputs.positions.shape[0])
+    dev = inputs.positions.device
+    publish = topk_blocks > 0 and block_size > 0
+    inputs.reset_outputs()
+    if T == 0:
+        if publish:
+            return BlockIds(
+                blocks=torch.empty((0, 0), dtype=torch.int32, device=dev),
+                rows_per_request=inputs.rows_per_request,
+            )
+        return None
+
+    seq_lens = inputs.seq_lens_cpu or []
+    max_lc = max((int(s) // ratio for s in seq_lens), default=0)
+    max_b_width = (
+        min(topk_blocks, (max_lc + block_size - 1) // block_size) if publish and max_lc > 0 else 0
+    )
+    if max_lc == 0:
+        if publish:
+            return BlockIds(
+                blocks=torch.empty((T, 0), dtype=torch.int32, device=dev),
+                rows_per_request=inputs.rows_per_request,
+            )
+        return None
+
+    shard = inputs.row_shard
+    if shard is not None:
+        local_sl = shard.local_rows(T)
+        lo, hi = int(local_sl.start), int(local_sl.stop)
+        local_cap = int(shard.rows_per_rank(T))
+    else:
+        lo, hi = 0, T
+        local_cap = T
+
+    local_raw = torch.full((local_cap, topk), -1, dtype=torch.int32, device=dev)
+    local_blocks = (
+        torch.full((local_cap, max_b_width), -1, dtype=torch.int32, device=dev)
+        if publish and max_b_width > 0
+        else None
+    )
+
+    req_slices = _gaudi_prefill_req_slices(inputs, lo, hi)
+    if req_slices:
+        pos_l = inputs.positions[lo:hi]
+        lens_l = _to_i32_contig((pos_l.int() + 1) // ratio)
+        need_score = any(lc > topk or (publish and (lc + block_size - 1) // block_size > topk_blocks) for _, _, lc, _, _ in req_slices)
+        q_l: Optional[torch.Tensor] = None
+        w_l: Optional[torch.Tensor] = None
+        if need_score:
+            q_raw = indexer.queries(inputs.q_lora[lo:hi], inputs.freqs_cis, positions=pos_l)
+            w_raw = indexer.head_weights(inputs.x[lo:hi])
+            q_l = q_raw if (q_raw.dtype == torch.bfloat16 and q_raw.is_contiguous()) else q_raw.to(torch.bfloat16).contiguous()
+            w_l = (
+                w_raw
+                if (w_raw.dtype in (torch.bfloat16, torch.float32) and w_raw.is_contiguous())
+                else w_raw.to(torch.float32).contiguous()
+            )
+
+        use_cand_pool = (
+            candidate_blocks is not None
+            and block_size > 0
+            and candidate_blocks.shape[1] > 0
+        )
+        k_pool = k_scale_pool = None
+        kv_format = "bf16"
+        offsets_bs: Optional[torch.Tensor] = None
+        if use_cand_pool:
+            k_pool, k_scale_pool, kv_format = _resolve_index_k_pool(pool, inputs.layer_id)
+            offsets_bs = torch.arange(block_size, dtype=torch.int32, device=dev)
+
+        for _, k_start, lc, n_r, tok_l in req_slices:
+            lens_r = _to_i32_contig(lens_l[tok_l])
+            k_eff = min(topk, lc)
+            nb_req = (lc + block_size - 1) // block_size if publish else 0
+            kb_eff = min(topk_blocks, nb_req) if publish else 0
+
+            # Exact short-circuit: every visible compressed position fits in topk (and topk_blocks).
+            if lc <= topk and (not publish or nb_req <= topk_blocks):
+                ar_k = torch.arange(k_eff, dtype=torch.int32, device=dev).unsqueeze(0)
+                local_raw[tok_l, :k_eff] = torch.where(ar_k < lens_r.unsqueeze(1), ar_k, -1)
+                if local_blocks is not None and kb_eff > 0:
+                    vb = (lens_r + block_size - 1) // block_size
+                    ar_b = torch.arange(kb_eff, dtype=torch.int32, device=dev).unsqueeze(0)
+                    local_blocks[tok_l, :kb_eff] = torch.where(ar_b < vb.unsqueeze(1), ar_b, -1)
+                continue
+
+            assert q_l is not None and w_l is not None
+            q_r = q_l[tok_l]
+            w_r = w_l[tok_l]
+            slots_r = inputs.k_slots[k_start : k_start + lc]
+
+            # Candidate-restricted consumption when context exceeds candidate span.
+            if use_cand_pool and candidate_blocks is not None and lc > candidate_blocks.shape[1] * block_size:
+                assert k_pool is not None and offsets_bs is not None
+                b_local = (
+                    candidate_blocks[lo:hi][tok_l]
+                    if not isinstance(tok_l, slice)
+                    else candidate_blocks[lo + tok_l.start : lo + tok_l.stop]
+                )
+                slots_i32 = _to_i32_contig(slots_r)
+                cand_w = int(b_local.shape[1]) * block_size
+                batch_c = 64
+                out_sel = torch.full((n_r, k_eff), -1, dtype=torch.int32, device=dev)
+                for s0 in range(0, n_r, batch_c):
+                    s1 = min(n_r, s0 + batch_c)
+                    tc = s1 - s0
+                    bc = _to_i32_contig(b_local[s0:s1])
+                    lc_c = lens_r[s0:s1]
+                    cols = (bc[:, :, None] * block_size + offsets_bs).flatten(1)
+                    valid = (
+                        (bc[:, :, None] >= 0).expand(-1, -1, block_size).flatten(1)
+                        & (cols < lc_c[:, None])
+                        & (cols < lc)
+                    )
+                    cols = cols.masked_fill(~valid, -1).contiguous()
+                    cslots = slots_i32[cols.clamp_min(0).long()].masked_fill(~valid, -1).contiguous()
+                    # BlockIds contract: valid block IDs are left-packed, trailing entries are -1.
+                    clens = ((bc >= 0).sum(dim=1, dtype=torch.int32) * block_size).contiguous()
+                    picks = torch.empty((tc, k_eff), dtype=torch.int32, device=dev)
+                    torch.ops.gaudi.paged_weighted_score_topk_out(
+                        q_r[s0:s1].contiguous(),
+                        w_r[s0:s1].contiguous(),
+                        k_pool,
+                        cslots,
+                        None,
+                        picks,
+                        None,
+                        clens,
+                        None,
+                        cand_w,
+                        1,
+                        0,
+                        0,
+                        kv_format,
+                        k_scale_pool,
+                    )
+                    pv = picks >= 0
+                    safe = picks.clamp_min(0).long()
+                    chosen = cols.gather(1, safe).masked_fill(~pv, -1)
+                    out_sel[s0:s1] = chosen
+                local_raw[tok_l, :k_eff] = out_sel
+                continue
+
+            index_k = pool.get_low_ratio_index_k_dequant(inputs.layer_id, slots_r)
+            index_k = index_k if (index_k.dtype == torch.bfloat16 and index_k.is_contiguous()) else index_k.to(torch.bfloat16).contiguous()
+            H, D = int(q_r.shape[1]), int(q_r.shape[2])
+            k_t = index_k.t()
+            rows_per_chunk = max(1, _PREFILL_SCORE_BUDGET_BYTES // (H * lc * 2))
+            if lc <= 16384:
+                rows_per_chunk = min(rows_per_chunk, 256)
+            out_sel = torch.full((n_r, k_eff), -1, dtype=torch.int32, device=dev)
+            out_blk = (
+                torch.full((n_r, kb_eff), -1, dtype=torch.int32, device=dev)
+                if publish and kb_eff > 0
+                else None
+            )
+            pad_b = (-lc) % block_size if publish else 0
+            for s0 in range(0, n_r, rows_per_chunk):
+                s1 = min(n_r, s0 + rows_per_chunk)
+                tc = s1 - s0
+                lc_c = lens_r[s0:s1]
+                s_mat = torch.matmul(q_r[s0:s1].contiguous().view(tc * H, D), k_t).view(tc, H, lc)
+                scores = torch.empty((tc, lc), dtype=torch.float32, device=dev)
+                torch.ops.gaudi.weighted_relu_reduce_out(s_mat, w_r[s0:s1].contiguous(), scores)
+                if out_blk is not None:
+                    s_pad = (
+                        torch.nn.functional.pad(scores, (0, pad_b), value=float("-inf"))
+                        if pad_b
+                        else scores
+                    )
+                    bmax = s_pad.view(tc, nb_req, block_size).amax(dim=-1).contiguous()
+                    vb = ((lc_c + block_size - 1) // block_size).clamp(0, nb_req).to(torch.int32).contiguous()
+                    last_blk = ((lc_c - 1) // block_size).clamp(0, nb_req - 1).unsqueeze(1).long()
+                    bmax.scatter_(1, last_blk, float("inf"))
+                    bv = torch.empty((tc, kb_eff), dtype=torch.float32, device=dev)
+                    bi = torch.empty((tc, kb_eff), dtype=torch.int32, device=dev)
+                    torch.ops.gaudi.row_topk_dynamic_out(bmax, vb, bv, bi, False)
+                    out_blk[s0:s1] = bi
+                tv = torch.empty((tc, k_eff), dtype=torch.float32, device=dev)
+                ti = torch.empty((tc, k_eff), dtype=torch.int32, device=dev)
+                torch.ops.gaudi.row_topk_dynamic_out(scores, lc_c, tv, ti, False)
+                out_sel[s0:s1] = ti
+            local_raw[tok_l, :k_eff] = out_sel
+            if local_blocks is not None and out_blk is not None:
+                local_blocks[tok_l, :kb_eff] = out_blk
+
+    full_raw = shard.gather(local_raw, T) if shard is not None else local_raw
+    inputs.out_raw_indices[:T, :topk] = full_raw
+    if inputs.out_page_indices is not None:
+        all_reqs = _gaudi_prefill_req_slices(inputs, 0, T)
+        for _, k_start, lc, _, tok_g in all_reqs:
+            slots_i32 = _to_i32_contig(inputs.k_slots[k_start : k_start + lc])
+            sel = full_raw[tok_g]
+            valid_sel = sel >= 0
+            inputs.out_page_indices[tok_g, :topk] = torch.where(
+                valid_sel, slots_i32[sel.clamp_min(0).long()], -1
+            )
+
+    if publish:
+        if local_blocks is not None:
+            full_blocks = shard.gather(local_blocks, T) if shard is not None else local_blocks
+        else:
+            full_blocks = torch.empty((T, 0), dtype=torch.int32, device=dev)
+        return BlockIds(blocks=full_blocks, rows_per_request=inputs.rows_per_request)
+    return None
+
+
 class _GaudiFullTopKIndexer(FullTopKIndexer):
     def __init__(self, *, token_to_kv_pool, req_to_token):
         super().__init__(
@@ -548,6 +812,18 @@ class _GaudiFullTopKIndexer(FullTopKIndexer):
             use_deep_gemm_decode=False,
         )
         self.use_deep_select_decode = False
+
+    def topk_prefill(self, inputs: PrefillInputs) -> None:
+        if (
+            inputs.req_rows is not None
+            and inputs.seq_lens_cpu is not None
+            and inputs.compress_ratio in (1, 2)
+            and int(inputs.indexer.index_topk) <= 2048
+        ):
+            with torch.gaudi.profiler.scope("dsv4.indexer_prefill_full", category="mme"):
+                _gaudi_prefill_index_score(self.token_to_kv_pool, inputs)
+            return
+        self._torch_prefill(inputs)
 
     def topk_decode(self, inputs: DecodeInputs) -> None:
         with torch.gaudi.profiler.scope("dsv4.indexer_decode_full", category="tpc"):
@@ -594,6 +870,48 @@ class _GaudiCandidateIndexer(DenseBlocksBackend):
             use_deep_gemm_consume=False,
         )
 
+    def publish_prefill(self, inputs: PrefillInputs):
+        if (
+            inputs.req_rows is not None
+            and inputs.seq_lens_cpu is not None
+            and inputs.compress_ratio in (1, 2)
+            and int(inputs.indexer.index_topk) <= 2048
+            and self.topk_blocks <= 2048
+            and self.block_size > 0
+        ):
+            with torch.gaudi.profiler.scope("dsv4.indexer_prefill_publish", category="mme"):
+                return _gaudi_prefill_index_score(
+                    self.token_to_kv_pool,
+                    inputs,
+                    topk_blocks=self.topk_blocks,
+                    block_size=self.block_size,
+                )
+        return self._torch_publish_prefill(inputs)
+
+    def consume_prefill(
+        self, inputs: PrefillInputs, published: Optional[BlockIds]
+    ) -> None:
+        if published is None:
+            inputs.reset_outputs()
+            return
+        if (
+            inputs.req_rows is not None
+            and inputs.seq_lens_cpu is not None
+            and inputs.compress_ratio in (1, 2)
+            and int(inputs.indexer.index_topk) <= 2048
+            and self.block_size > 0
+            and isinstance(published, BlockIds)
+        ):
+            with torch.gaudi.profiler.scope("dsv4.indexer_prefill_consume", category="mme"):
+                _gaudi_prefill_index_score(
+                    self.token_to_kv_pool,
+                    inputs,
+                    block_size=self.block_size,
+                    candidate_blocks=published.blocks,
+                )
+            return
+        self._torch_consume_prefill(inputs, published)
+
     def publish_decode(self, inputs: DecodeInputs) -> Optional[_IndexRows]:
         with torch.gaudi.profiler.scope("dsv4.indexer_decode_publish", category="tpc"):
             inputs.reset_outputs()
@@ -634,7 +952,7 @@ class _GaudiCandidateIndexer(DenseBlocksBackend):
             # Model-layer candidate-block publishing policy: strictly O(valid_blocks)
             # with zero [B, max_blocks] dense mask/arange scans. Pin the newest valid
             # block (+inf) in O(B) via single-element scatter_, then run dynamic-length
-            # unsorted Top-K so selected blocks stay in strictly ascending logical order.
+            # descending-score Top-K so tie-breaking matches upstream `topk(..., sorted=True)`.
             max_blocks = int(block_max.shape[1])
             valid_blocks = (
                 (lens + self.block_size - 1) // self.block_size
@@ -654,22 +972,50 @@ class _GaudiCandidateIndexer(DenseBlocksBackend):
                 self.block_size, dtype=torch.int32, device=blocks.device
             )
             cols = (blocks[:, :, None] * self.block_size + offsets).flatten(1)
-            valid = (
-                (blocks[:, :, None] >= 0).expand(-1, -1, self.block_size).flatten(1)
-                & (cols < lens[:, None])
-                & (cols < max_cols)
-            )
-            cand_cols = cols.masked_fill(~valid, -1).contiguous()
-            cand_slots = torch.empty_like(cand_cols)
-            torch.ops.gaudi.gather_strided_2d_out(
-                req_to_token,
-                req_rows,
-                cand_cols,
-                cand_slots,
-                lens,
-                ratio,
-                ratio.bit_length() - 1,
-            )
+            page_size = int(getattr(inputs.paged_metadata, "page_size", 0) or 0)
+            block_stride = self.block_size * ratio
+            if page_size > 0 and page_size % block_stride == 0:
+                # Each page_size tokens is contiguous in req_to_token, so a single
+                # block-base gather per block replaces `block_size` indirect lookups.
+                blk_base = torch.empty_like(blocks)
+                torch.ops.gaudi.gather_strided_2d_out(
+                    req_to_token,
+                    req_rows,
+                    blocks,
+                    blk_base,
+                    valid_blocks,
+                    block_stride,
+                    ratio.bit_length() - 1,
+                )
+                blk_ok = (blocks >= 0) & (blk_base >= 0)
+                valid = (
+                    blk_ok[:, :, None].expand(-1, -1, self.block_size).flatten(1)
+                    & (cols < lens[:, None])
+                    & (cols < max_cols)
+                )
+                cand_slots = (
+                    (blk_base[:, :, None] + offsets)
+                    .flatten(1)
+                    .masked_fill(~valid, -1)
+                    .contiguous()
+                )
+            else:
+                valid = (
+                    (blocks[:, :, None] >= 0).expand(-1, -1, self.block_size).flatten(1)
+                    & (cols < lens[:, None])
+                    & (cols < max_cols)
+                )
+                cand_cols = cols.masked_fill(~valid, -1).contiguous()
+                cand_slots = torch.empty_like(cand_cols)
+                torch.ops.gaudi.gather_strided_2d_out(
+                    req_to_token,
+                    req_rows,
+                    cand_cols,
+                    cand_slots,
+                    lens,
+                    ratio,
+                    ratio.bit_length() - 1,
+                )
             cand_lens = (
                 valid_blocks.clamp(0, k_blocks) * self.block_size
             ).to(torch.int32).contiguous()
@@ -707,8 +1053,12 @@ class _GaudiCandidateIndexer(DenseBlocksBackend):
                 self.token_to_kv_pool, inputs.layer_id
             )
             k = min(int(inputs.indexer.index_topk), width)
-            direct_slots = _to_i32_contig(
-                published.slots.masked_fill(~published.valid, -1)
+            # publish_decode guarantees published.slots is int32 contiguous with -1
+            # on every invalid entry; skip redundant masked_fill when already contiguous.
+            direct_slots = (
+                published.slots
+                if (published.slots.dtype == torch.int32 and published.slots.is_contiguous())
+                else _to_i32_contig(published.slots.masked_fill(~published.valid, -1))
             )
             picks = torch.empty((batch, k), dtype=torch.int32, device=q_c.device)
             torch.ops.gaudi.paged_weighted_score_topk_out(
