@@ -777,6 +777,35 @@ def _gaudi_fused_sigmoid_mul(
     return out
 
 
+def _gaudi_fused_gate_sigmoid_mul(
+    self,
+    hidden_states: torch.Tensor,
+    gate_weight: torch.Tensor,
+    shared_output: torch.Tensor,
+    output: torch.Tensor,
+    *,
+    do_add: bool,
+) -> None:
+    if hidden_states.shape[0] == 0:
+        return
+    h = hidden_states if hidden_states.is_contiguous() else hidden_states.contiguous()
+    gw = gate_weight.to(h.dtype)
+    if not gw.is_contiguous():
+        gw = gw.contiguous()
+    gate = torch.matmul(h, gw.unsqueeze(-1)).squeeze(-1).contiguous()
+    x = shared_output if shared_output.is_contiguous() else shared_output.contiguous()
+    if x.dtype != output.dtype:
+        x = x.to(output.dtype).contiguous()
+    torch.ops.gaudi.gated_mul_add_out(
+        x,
+        gate,
+        output,
+        output if do_add else None,
+        True,
+        True,
+    )
+
+
 def _gaudi_fused_qkvzba_split_contiguous(
     self,
     mixed_qkvz: torch.Tensor,
@@ -802,10 +831,15 @@ def _gaudi_fused_qkvzba_split_contiguous(
 
 def _wrap_gaudi_attention_backend(runner, full_attn_backend):
     from sglang.srt.configs.hybrid_arch import hybrid_gdn_config
+    from sglang.srt.layers.attention.qsa.config import is_qwen_qsa
 
     cfg = hybrid_gdn_config(runner.model_config)
     if cfg is None:
         return None
+    if is_qwen_qsa(runner.model_config.hf_config):
+        from sglang_gaudirt.qsa_attention import GaudiQwenSparseAttnBackend
+
+        full_attn_backend = GaudiQwenSparseAttnBackend(runner)
     # MTP/EAGLE draft models for hybrid architectures use pure full attention
     # without a MambaPool; route them directly to the full attention backend.
     if (
@@ -823,8 +857,9 @@ def _wrap_gaudi_attention_backend(runner, full_attn_backend):
     )
     linear_backend = GaudiGDNBackend(runner)
     logger.info(
-        "Using GaudiHybridLinearAttnBackend (%d full-attn layers, native GaudiGDNBackend)",
+        "Using GaudiHybridLinearAttnBackend (%d full-attn layers, full=%s, native GaudiGDNBackend)",
         len(full_layers),
+        type(full_attn_backend).__name__,
     )
     return GaudiHybridLinearAttnBackend(
         full_attn_backend, linear_backend, full_layers
@@ -968,7 +1003,10 @@ def register_gaudi_ops() -> None:
     from sglang.kernels.ops.attention.triton_gdn_fused_proj import (
         FusedQkvzbaSplitReshapeCatContiguous,
     )
-    from sglang.kernels.ops.elementwise.elementwise import FusedSigmoidMul
+    from sglang.kernels.ops.elementwise.elementwise import (
+        FusedGateSigmoidMul,
+        FusedSigmoidMul,
+    )
     from sglang.kernels.ops.sampling.renorm import TopKRenormProb, TopPRenormProb
     from sglang.kernels.ops.speculative.reject_sampling import ChainSpeculativeSampling
     from sglang.kernels.ops.speculative.spec_tree import VerifyTreeGreedy
@@ -981,7 +1019,9 @@ def register_gaudi_ops() -> None:
         register_oot_attention_wrapper,
         register_oot_draft_attention_backend,
     )
+    from sglang.srt.layers.attention.qsa.qsa_indexer import QSAIndexer
     from sglang.srt.layers.dp_attention import DynamicSliceCopy
+    from sglang_gaudirt.qsa_attention import gaudi_qsa_indexer_forward
     from sglang.srt.layers.engram import EngramGather, EngramGate
     from sglang.srt.layers.layernorm import GemmaRMSNorm, RMSNorm
     from sglang.srt.layers.moe.topk import TopK
@@ -1010,6 +1050,7 @@ def register_gaudi_ops() -> None:
     _register_oot(GatedRMSNorm, _fla_rmsnorm_gated_forward)
     _register_oot(FusedRMSNormGated, _fla_fused_rmsnorm_gated_forward)
     _register_oot(FusedSigmoidMul, _gaudi_fused_sigmoid_mul)
+    _register_oot(FusedGateSigmoidMul, _gaudi_fused_gate_sigmoid_mul)
     _register_oot(
         FusedQkvzbaSplitReshapeCatContiguous,
         _gaudi_fused_qkvzba_split_contiguous,
@@ -1044,6 +1085,7 @@ def register_gaudi_ops() -> None:
         (MRotaryEmbedding, _rotary_embedding_gaudi),
         (TopK, _topk_gaudi),
         (UnquantizedFusedMoEMethod, _unquantized_moe_gaudi),
+        (QSAIndexer, gaudi_qsa_indexer_forward),
     ):
         MultiPlatformOp.register_oot_forward(op_cls, fn, "gaudi")
         BaseFusedOp.register_oot_compile_forward(op_cls, fn, "gaudi")

@@ -113,6 +113,12 @@ class GaudiGDNBackend(AttentionBackend):
         self._cg_has_init_list: List[torch.Tensor] = []
         self._cg_track_indices_buf: Optional[torch.Tensor] = None
 
+    def _state_layer_cache(self, layer_id: int):
+        from sglang.srt.mem_cache.kv.decl import STATE_PART
+
+        state = self.token_to_kv_pool.layer_router.read(layer_id, STATE_PART)
+        return state.view.mamba2_layer_cache(state.view_layer_id)
+
     def _get_conv_weight(self, layer: "RadixLinearAttention") -> torch.Tensor:
         w = layer.conv_weights
         ptr = int(w.data_ptr())
@@ -144,6 +150,31 @@ class GaudiGDNBackend(AttentionBackend):
 
     def support_triton(self) -> bool:
         return False
+
+    @property
+    def state_tracking_indices(self) -> Optional[torch.Tensor]:
+        return (
+            None
+            if self.forward_metadata is None
+            else self.forward_metadata.mamba_track_indices
+        )
+
+    def forward_state_slots(
+        self, num_requests: int, track_ids: Optional[torch.Tensor]
+    ):
+        from sglang.srt.layers.attention.mamba.mamba2_metadata import ForwardStateSlots
+
+        md = self.forward_metadata
+        assert md is not None, "GaudiGDNBackend: no forward metadata prepared"
+        track = None
+        if track_ids is not None:
+            assert md.mamba_track_indices is not None
+            track = md.mamba_track_indices[:num_requests]
+        return ForwardStateSlots(
+            md.cache_indices_i32[:num_requests],
+            track,
+            None,
+        )
 
     def get_cuda_graph_seq_len_fill_value(self) -> int:
         return 1
@@ -331,9 +362,9 @@ class GaudiGDNBackend(AttentionBackend):
             or forward_batch.batch_size
         )
         seq_cpu = getattr(forward_batch, "seq_lens_cpu", None)
-        interval = int(
-            getattr(self.model_runner.server_args, "mamba_track_interval", 0) or 0
-        )
+        from sglang.srt.runtime_context import get_exec
+
+        interval = int(getattr(get_exec().mamba, "mamba_track_interval", 0) or 0)
         if seq_cpu is not None and interval > 0 and seq_cpu.numel() >= raw_bs:
             cpu_mask = (seq_cpu[:raw_bs] % interval) == 0
             if not bool(cpu_mask.any().item()):
@@ -366,7 +397,9 @@ class GaudiGDNBackend(AttentionBackend):
         if not any(mask_cpu):
             return None
 
-        chunk_sz = int(self.model_runner.server_args.mamba_cache_chunk_size)
+        from sglang.srt.runtime_context import mamba_cache_chunk_size
+
+        chunk_sz = int(mamba_cache_chunk_size())
         ext_cpu = (
             [int(x) for x in forward_batch.extend_seq_lens_cpu]
             if getattr(forward_batch, "extend_seq_lens_cpu", None) is not None
@@ -492,7 +525,7 @@ class GaudiGDNBackend(AttentionBackend):
         meta = self.forward_metadata
         assert meta is not None
 
-        layer_cache = self.req_to_token_pool.mamba2_layer_cache(layer.layer_id)
+        layer_cache = self._state_layer_cache(layer.layer_id)
         conv_states = layer_cache.conv[0]  # [num_slots, W-1, conv_dim]
         ssm_states = layer_cache.temporal  # [num_slots, HV, V, K]
 
@@ -668,7 +701,7 @@ class GaudiGDNBackend(AttentionBackend):
         meta = self.forward_metadata
         assert meta is not None
 
-        layer_cache = self.req_to_token_pool.mamba2_layer_cache(layer.layer_id)
+        layer_cache = self._state_layer_cache(layer.layer_id)
         conv_states = layer_cache.conv[0]  # [num_slots, W-1, conv_dim]
         ssm_states = layer_cache.temporal  # [num_slots, HV, V, K]
 
@@ -942,6 +975,22 @@ class GaudiHybridLinearAttnBackend(AttentionBackend):
     def support_triton(self) -> bool:
         return False
 
+    def forward_state_slots(
+        self, num_requests: int, track_ids: Optional[torch.Tensor]
+    ):
+        return self.linear_attn_backend.forward_state_slots(num_requests, track_ids)
+
+    def get_indexer_metadata(self, layer_id: int, forward_batch: ForwardBatch):
+        get_meta = getattr(self.full_attn_backend, "get_indexer_metadata", None)
+        return None if get_meta is None else get_meta(layer_id, forward_batch)
+
+    def set_mtp_shared_sparse_indices(self, state) -> None:
+        setter = getattr(
+            self.full_attn_backend, "set_mtp_shared_sparse_indices", None
+        )
+        if setter is not None:
+            setter(state)
+
     def get_cuda_graph_seq_len_fill_value(self) -> int:
         return self.full_attn_backend.get_cuda_graph_seq_len_fill_value()
 
@@ -1092,7 +1141,11 @@ class GaudiHybridLinearAttnBackend(AttentionBackend):
             track_dst = t_idx.to(torch.int32).contiguous()
             track_steps = mamba_steps_to_track[:bs].to(torch.int32).contiguous()
 
-        mamba_caches = self.req_to_token_pool.get_speculative_mamba2_params_all_layers()
+        from sglang.srt.mem_cache.kv.decl import STATE_PART
+
+        mamba_caches = self.token_to_kv_pool.layer_router.part_view(
+            STATE_PART
+        ).mamba_cache
         torch.ops.gaudi.state_pool_spec_commit_(
             mamba_caches.conv[0],
             mamba_caches.intermediate_conv_window[0],

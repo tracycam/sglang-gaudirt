@@ -267,12 +267,15 @@ class GaudiSRTPlatform(SRTPlatform):
 
         server_args.device = "gaudi"
         # Use the same resolved text config as pool and model construction.
+        from sglang.srt.layers.attention.qsa.config import is_qwen_qsa
+
         text = model_config_of(server_args).hf_text_config
         compressed = server_args.attention_backend == "dsv4" or bool(
             getattr(text, "compress_ratios", None) or getattr(text, "kv_source_layer_ids", None)
         )
+        qsa = is_qwen_qsa(text)
         if server_args.page_size in (None, 1):
-            server_args.page_size = 256 if compressed else 16
+            server_args.page_size = 256 if compressed else (64 if qsa else 16)
         if server_args.attention_backend is None:
             server_args.attention_backend = "dsv4" if compressed else "gaudi"
         if compressed:
