@@ -335,6 +335,8 @@ class GaudiFp8LinearMethod(Fp8LinearMethod):
             torch.ops.gaudi.fp8_row_quant_out(w.contiguous(), packed, scales, GAUDI2_FP8_MAX)
         layer.weight = Parameter(packed, requires_grad=False)
         setattr(layer, self._scale_name, Parameter(scales, requires_grad=False))
+        del w
+        torch.gaudi.empty_cache()
 
     def _prepare_checkpoint(self, layer, w, scale):
         n, k = w.shape
