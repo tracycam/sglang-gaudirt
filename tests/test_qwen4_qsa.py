@@ -173,6 +173,123 @@ def test_expand_packed_qsa_block_indices_matches_reference(compress_ratio, block
     assert torch.equal(got, ref)
 
 
+def test_gaudi_qsa_prefill_select_multi_seq_mixed_parity():
+    """Verify multi-sequence mixed prefill (0-block, <=topk, >topk, chunked prefix)
+    matches upstream torch_qsa_mqa_prefill + qsa_fast_topk + expand_qsa_block_indices."""
+    from types import SimpleNamespace
+
+    from sglang.srt.layers.attention.qsa.kernel import qsa_fast_topk
+    from sglang.srt.layers.attention.qsa.metadata import build_qsa_row_ranges
+    from sglang.srt.layers.attention.qsa.mqa import torch_qsa_mqa_prefill
+    from sglang_gaudirt.qsa_attention import (
+        _gaudi_qsa_prefill_select,
+        _qsa_dense_token_limit,
+        _resolve_prefill_seq_layout,
+    )
+
+    torch.manual_seed(123)
+    ratio = 4
+    block_topk = 4
+    token_topk = block_topk * ratio
+    dense_limit = _qsa_dense_token_limit(block_topk, ratio)
+    assert dense_limit == 19
+    heads = 4
+    head_dim = 16
+
+    # 4 mixed sequences:
+    #   seq0: 60 tokens, prefix=0 (15 blocks > topk=4, starts at 0)
+    #   seq1:  3 tokens, prefix=0 ( 0 blocks, starts at 15)
+    #   seq2: 14 tokens, prefix=0 ( 3 blocks <= topk=4, starts at 15 -> old code bug case!)
+    #   seq3: 48 tokens, prefix=16, extend=32 (12 blocks > topk=4, starts at 18, crosses dense_limit=19!)
+    seq_lens_list = [60, 3, 14, 48]
+    prefix_lens_list = [0, 0, 0, 16]
+    extend_lens_list = [s - p for s, p in zip(seq_lens_list, prefix_lens_list)]
+    total_q = sum(extend_lens_list)
+    total_k = sum(s // ratio for s in seq_lens_list)
+
+    seq_lens = torch.tensor(seq_lens_list, dtype=torch.int32)
+    token_to_batch_idx = torch.repeat_interleave(
+        torch.arange(len(seq_lens_list), dtype=torch.int32),
+        torch.tensor(extend_lens_list, dtype=torch.long),
+    )
+    positions = torch.cat(
+        [
+            torch.arange(p, s, dtype=torch.int32)
+            for p, s in zip(prefix_lens_list, seq_lens_list)
+        ]
+    )
+    row_seq_lens = seq_lens.index_select(0, token_to_batch_idx.long())
+
+    q = torch.randn((total_q, heads, head_dim), dtype=torch.bfloat16)
+    compressed_keys = torch.randn((total_k, 1, head_dim), dtype=torch.bfloat16)
+
+    row_starts, row_ends, _ = build_qsa_row_ranges(
+        seq_lens, positions, token_to_batch_idx, ratio
+    )
+    # Reference using exact BF16-cast inputs to isolate algorithmic equivalence.
+    ref_logits = torch_qsa_mqa_prefill(q, compressed_keys, row_starts, row_ends)
+    ref_blocks = qsa_fast_topk(ref_logits, row_starts, row_ends, topk=block_topk)
+    ref_tokens = torch_expand_qsa_block_indices(
+        ref_blocks, positions, row_seq_lens, ratio, token_topk
+    )
+
+    indexer = SimpleNamespace(
+        compress_ratio=ratio,
+        block_topk=block_topk,
+        token_topk=token_topk,
+    )
+    for use_cpu_hints in (True, False):
+        q_lens_cpu, seq_lens_cpu = _resolve_prefill_seq_layout(
+            token_to_batch_idx,
+            seq_lens,
+            extend_seq_lens_cpu=extend_lens_list if use_cpu_hints else None,
+            prefill_seq_lens_cpu=tuple(seq_lens_list) if use_cpu_hints else None,
+        )
+        assert q_lens_cpu == extend_lens_list
+        assert seq_lens_cpu == seq_lens_list
+
+        for sequential_positions in (True, False):
+            got_tokens = _gaudi_qsa_prefill_select(
+                indexer,
+                q,
+                compressed_keys,
+                row_starts,
+                row_ends,
+                positions,
+                row_seq_lens,
+                q_lens_cpu=q_lens_cpu,
+                seq_lens_cpu=seq_lens_cpu,
+                sequential_positions=sequential_positions,
+            )
+            assert got_tokens.shape == ref_tokens.shape
+            for r in range(total_q):
+                g_row = got_tokens[r].tolist()
+                r_row = ref_tokens[r].tolist()
+                pos = int(positions[r].item())
+                # Invariant 1: all valid entries strictly precede all -1 entries.
+                seen_neg = False
+                for val in g_row:
+                    if val == -1:
+                        seen_neg = True
+                    else:
+                        assert not seen_neg, f"row {r} has valid entry after -1: {g_row}"
+                        assert 0 <= val <= pos
+                g_valid = sorted(v for v in g_row if v >= 0)
+                r_valid = sorted(v for v in r_row if v >= 0)
+                assert len(g_valid) == len(set(g_valid)), f"row {r} duplicate tokens"
+                # Dense-boundary mathematical invariant: pos < dense_limit selects every causal token 0..pos.
+                if pos < dense_limit:
+                    assert g_valid == list(range(pos + 1)), (
+                        f"row {r} (pos={pos} < dense_limit={dense_limit}) missed causal tokens: {g_valid}"
+                    )
+                else:
+                    assert len(g_valid) == token_topk + ((pos + 1) % ratio)
+                assert g_valid == r_valid, (
+                    f"row {r} (seq={int(token_to_batch_idx[r])}, pos={pos}): "
+                    f"got={g_valid} != ref={r_valid}"
+                )
+
+
 def _has_free_gaudi() -> bool:
     import os
 
@@ -265,6 +382,8 @@ def test_gaudi_qsa_sparse_hnd_attention_parity():
     )
     backend = GaudiQwenSparseAttnBackend(runner)
     backend.token_topk = token_topk
+    backend.block_topk = token_topk // ratio
+    backend.dense_token_limit = token_topk + ratio - 1
 
     q_cpu = torch.randn((q_rows, num_q_heads, head_dim), dtype=torch.bfloat16) * 0.2
     # Select 20..35 valid logical positions per row, packed before -1.

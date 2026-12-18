@@ -119,6 +119,130 @@ def expand_packed_qsa_block_indices(
     return torch.where(in_exp, expanded_padded, torch.where(in_tail, tail_val, neg_one))
 
 
+def _qsa_dense_token_limit(block_topk: int, compress_ratio: int) -> int:
+    """Largest `seq_len` (and exclusive upper bound on logical `pos`) where every
+    causal token is selected (`(pos + 1) // compress_ratio <= block_topk`)."""
+    return block_topk * compress_ratio + compress_ratio - 1
+
+
+def _resolve_prefill_seq_layout(
+    token_to_batch_idx: torch.Tensor,
+    sequence_lengths: torch.Tensor,
+    extend_seq_lens_cpu: Optional[list[int]] = None,
+    prefill_seq_lens_cpu: Optional[Tuple[int, ...]] = None,
+) -> Tuple[list[int], list[int]]:
+    """Return host `(q_lens, seq_lens)` per sequence (zero device sync when CPU lengths exist)."""
+    if prefill_seq_lens_cpu is not None:
+        seq_lens_list = [int(x) for x in prefill_seq_lens_cpu]
+    else:
+        seq_lens_list = [int(x) for x in sequence_lengths.cpu().tolist()]
+    num_seqs = len(seq_lens_list)
+
+    if extend_seq_lens_cpu is not None and len(extend_seq_lens_cpu) >= num_seqs:
+        q_lens = [int(x) for x in extend_seq_lens_cpu[:num_seqs]]
+    elif num_seqs == 0:
+        q_lens = []
+    elif num_seqs == 1:
+        q_lens = [int(token_to_batch_idx.numel())]
+    else:
+        counts = torch.bincount(
+            token_to_batch_idx.long(), minlength=num_seqs
+        ).cpu().tolist()
+        q_lens = [int(x) for x in counts]
+    return q_lens, seq_lens_list
+
+
+def _select_prefill_blocks_single_seq(
+    q_s: torch.Tensor,
+    k_s: torch.Tensor,
+    visible_blocks_s: torch.Tensor,
+    block_topk: int,
+    *,
+    skip_prefix_rows: int = 0,
+) -> torch.Tensor:
+    """Exact per-sequence QSA prefill block selection (`start == 0`, zero host sync).
+
+    - Rows `[0, split)` (where every row is guaranteed `visible_blocks <= block_topk`)
+      analytically emit `[0..vis-1, -1..]` with ZERO MME/TPC scoring work.
+    - Rows `[split, q_len)` run MME BF16 GEMM + `weighted_relu_reduce_out` +
+      `row_topk_dynamic_out` strictly over this sequence's `k_s` (`start == 0`),
+      which handles both `vis <= block_topk` and `vis > block_topk` identically
+      with all valid block indices packed before `-1`.
+    """
+    q_len = int(q_s.shape[0])
+    k_len = int(k_s.shape[0])
+    device = q_s.device
+    if q_len == 0:
+        return torch.empty((0, block_topk), dtype=torch.int32, device=device)
+
+    vis = visible_blocks_s.to(device=device, dtype=torch.int32).clamp(0, k_len)
+    col_k = torch.arange(block_topk, device=device, dtype=torch.int32).unsqueeze(0)
+    out_blocks = torch.full((q_len, block_topk), -1, dtype=torch.int32, device=device)
+
+    split = q_len if k_len <= block_topk else max(0, min(q_len, int(skip_prefix_rows)))
+    if split > 0:
+        vis_pre = vis[:split].unsqueeze(1)
+        out_blocks[:split].copy_(
+            torch.where(col_k < vis_pre, col_k.expand(split, -1), out_blocks[:split])
+        )
+    num_score = q_len - split
+    if num_score == 0:
+        return out_blocks
+
+    heads = int(q_s.shape[1])
+    head_dim = int(q_s.shape[2])
+    scale = 1.0 / math.sqrt(head_dim)
+    q_tail = q_s[split:]
+    if q_tail.dtype != torch.bfloat16 or not q_tail.is_contiguous():
+        q_tail = q_tail.to(torch.bfloat16).contiguous()
+    k_flat = k_s[:, 0, :]
+    if k_flat.dtype != torch.bfloat16 or not k_flat.is_contiguous():
+        k_flat = k_flat.to(torch.bfloat16).contiguous()
+    vis_tail = vis[split:].contiguous()
+
+    k_t = k_flat.transpose(0, 1)  # [D, k_len]
+    bytes_per_row = max(1, k_len * max(heads, 2) * 4)
+    chunk_rows = max(1, min(num_score, _QSA_PREFILL_SCORE_BUDGET_BYTES // bytes_per_row))
+    w_base = torch.full((chunk_rows, heads), scale, dtype=torch.float32, device=device)
+
+    use_gaudi_ops = device.type == "gaudi"
+    cols_k = (
+        torch.arange(k_len, device=device, dtype=torch.int32).unsqueeze(0)
+        if not use_gaudi_ops
+        else None
+    )
+    for r0 in range(0, num_score, chunk_rows):
+        r1 = min(r0 + chunk_rows, num_score)
+        c = r1 - r0
+        q_c = q_tail[r0:r1].reshape(c * heads, head_dim)
+        scores = torch.matmul(q_c, k_t).reshape(c, heads, k_len)
+        dst = out_blocks[split + r0 : split + r1]
+        if use_gaudi_ops:
+            logits = torch.empty((c, k_len), dtype=torch.float32, device=device)
+            torch.ops.gaudi.weighted_relu_reduce_out(
+                scores, w_base[:c].contiguous(), logits
+            )
+            top_vals = torch.empty((c, block_topk), dtype=torch.float32, device=device)
+            top_idx = torch.empty((c, block_topk), dtype=torch.int32, device=device)
+            torch.ops.gaudi.row_topk_dynamic_out(
+                logits, vis_tail[r0:r1].contiguous(), top_vals, top_idx, False
+            )
+            dst.copy_(top_idx)
+        else:
+            logits = F.relu(scores.float()).sum(dim=1) * scale
+            vis_c = vis_tail[r0:r1].unsqueeze(1)
+            logits = logits.masked_fill(cols_k >= vis_c, -float("inf"))
+            topk_idx = torch.topk(logits, block_topk, dim=1).indices.to(torch.int32)
+            short_c = torch.where(
+                col_k < vis_c,
+                col_k.expand(c, -1),
+                torch.full((c, block_topk), -1, dtype=torch.int32, device=device),
+            )
+            dst.copy_(torch.where(vis_c <= block_topk, short_c, topk_idx))
+
+    return out_blocks
+
+
 def _gaudi_qsa_prefill_select(
     indexer,
     q: torch.Tensor,
@@ -127,82 +251,45 @@ def _gaudi_qsa_prefill_select(
     row_ends: torch.Tensor,
     query_positions: torch.Tensor,
     row_sequence_lengths: torch.Tensor,
+    *,
+    q_lens_cpu: list[int],
+    seq_lens_cpu: list[int],
+    sequential_positions: bool = True,
 ) -> torch.Tensor:
-    """Zero-sync Gaudi2 prefill QSA scoring (MME BF16 GEMM) + dynamic TPC top-k."""
+    """Zero-waste per-sequence Gaudi2 prefill QSA block selection + expansion."""
     rows = int(q.shape[0])
     final_topk = indexer.token_topk + indexer.compress_ratio - 1
     device = q.device
     if rows == 0:
         return torch.empty((0, final_topk), dtype=torch.int32, device=device)
 
-    total_keys = int(compressed_keys.shape[0])
-    if total_keys == 0:
-        empty_blocks = torch.full(
-            (rows, indexer.block_topk), -1, dtype=torch.int32, device=device
-        )
-        return expand_packed_qsa_block_indices(
-            empty_blocks,
-            query_positions,
-            row_sequence_lengths,
-            indexer.compress_ratio,
-            indexer.token_topk,
-        )
-
-    heads = int(q.shape[1])
-    head_dim = int(q.shape[2])
-    scale = 1.0 / math.sqrt(head_dim)
-    q_bf16 = q if (q.dtype == torch.bfloat16 and q.is_contiguous()) else q.to(torch.bfloat16).contiguous()
-    k_flat = compressed_keys[:, 0, :]
-    if k_flat.dtype != torch.bfloat16 or not k_flat.is_contiguous():
-        k_flat = k_flat.to(torch.bfloat16).contiguous()
-
-    # Check if all rows share start == 0 (single-request prefill fast path, zero slice shift).
-    starts_i32 = row_starts.to(device=device, dtype=torch.int32)
-    ends_i32 = row_ends.to(device=device, dtype=torch.int32)
-    row_lens_i32 = (ends_i32 - starts_i32).clamp_min(0)
-    k_out = min(indexer.block_topk, total_keys)
-
-    # Bound per-chunk workspace `[chunk, heads, total_keys]` to <= 64 MiB.
-    bytes_per_row = max(1, total_keys * max(heads, 2) * 4)
-    chunk_rows = max(1, min(rows, _QSA_PREFILL_SCORE_BUDGET_BYTES // bytes_per_row))
     block_indices_all = torch.full(
         (rows, indexer.block_topk), -1, dtype=torch.int32, device=device
     )
+    visible_blocks_all = (row_ends - row_starts).to(device=device, dtype=torch.int32).clamp_min(0)
+    dense_limit = _qsa_dense_token_limit(indexer.block_topk, indexer.compress_ratio)
 
-    k_t = k_flat.transpose(0, 1)  # [D, total_keys]
-    w_ones = torch.full((1, heads), scale, dtype=torch.float32, device=device)
-    col_arange = torch.arange(total_keys, device=device, dtype=torch.int32).unsqueeze(0)
-    k_arange = torch.arange(k_out, device=device, dtype=torch.int32).unsqueeze(0)
-
-    for r0 in range(0, rows, chunk_rows):
-        r1 = min(r0 + chunk_rows, rows)
-        c = r1 - r0
-        q_c = q_bf16[r0:r1].reshape(c * heads, head_dim)
-        # MME BF16 GEMM: [c * H, D] @ [D, N] -> [c, H, N]
-        scores = torch.matmul(q_c, k_t).reshape(c, heads, total_keys)
-        logits = torch.empty((c, total_keys), dtype=torch.float32, device=device)
-        torch.ops.gaudi.weighted_relu_reduce_out(
-            scores, w_ones.expand(c, heads).contiguous(), logits
-        )
-
-        st_c = starts_i32[r0:r1]
-        en_c = ends_i32[r0:r1]
-        len_c = row_lens_i32[r0:r1]
-        # Mask out columns before `st_c` (other requests in multi-seq batch).
-        # `row_topk_dynamic_out` already stops at `en_c` (exclusive) in O(en_c).
-        before_start = col_arange < st_c.unsqueeze(1)
-        logits.masked_fill_(before_start, -float("inf"))
-
-        top_vals = torch.empty((c, k_out), dtype=torch.float32, device=device)
-        top_idx = torch.empty((c, k_out), dtype=torch.int32, device=device)
-        torch.ops.gaudi.row_topk_dynamic_out(
-            logits, en_c.contiguous(), top_vals, top_idx, False
-        )
-        # Convert absolute column index -> request-relative block index and mask invalid entries.
-        rel_idx = top_idx - st_c.unsqueeze(1)
-        valid = (k_arange < len_c.unsqueeze(1)) & (top_vals > -float("inf")) & (rel_idx >= 0)
-        rel_idx = torch.where(valid, rel_idx, torch.full_like(rel_idx, -1))
-        block_indices_all[r0:r1, :k_out].copy_(rel_idx)
+    q_off = 0
+    k_off = 0
+    for q_len, seq_len in zip(q_lens_cpu, seq_lens_cpu):
+        k_len = seq_len // indexer.compress_ratio
+        if q_len > 0 and k_len > 0:
+            prefix_len = max(0, seq_len - q_len)
+            skip_rows = (
+                max(0, min(q_len, dense_limit - prefix_len))
+                if sequential_positions
+                else 0
+            )
+            seq_blocks = _select_prefill_blocks_single_seq(
+                q[q_off : q_off + q_len],
+                compressed_keys[k_off : k_off + k_len],
+                visible_blocks_all[q_off : q_off + q_len],
+                indexer.block_topk,
+                skip_prefix_rows=skip_rows,
+            )
+            block_indices_all[q_off : q_off + q_len].copy_(seq_blocks)
+        q_off += q_len
+        k_off += k_len
 
     return expand_packed_qsa_block_indices(
         block_indices_all,
@@ -394,6 +481,12 @@ def gaudi_qsa_indexer_forward(
     )
     query_sequence_ids = indexer_metadata.get_token_to_batch_idx()
     row_sequence_lengths = sequence_lengths.index_select(0, query_sequence_ids.long())
+    q_lens_cpu, seq_lens_cpu = _resolve_prefill_seq_layout(
+        query_sequence_ids,
+        sequence_lengths,
+        extend_seq_lens_cpu=getattr(forward_batch, "extend_seq_lens_cpu", None),
+        prefill_seq_lens_cpu=indexer_metadata.prefill_sequence_lengths_cpu,
+    )
     return _gaudi_qsa_prefill_select(
         self,
         q,
@@ -402,6 +495,8 @@ def gaudi_qsa_indexer_forward(
         row_ends,
         logical_positions,
         row_sequence_lengths,
+        q_lens_cpu=q_lens_cpu,
+        seq_lens_cpu=seq_lens_cpu,
     )
 
 
@@ -453,6 +548,9 @@ class GaudiQwenSparseAttnBackend(AttentionBackend):
         self.compress_ratio = self.qsa_profile.compress_ratio
         self.token_topk = self.qsa_profile.budget
         self.block_topk = self.qsa_profile.block_topk
+        self.dense_token_limit = _qsa_dense_token_limit(
+            self.block_topk, self.compress_ratio
+        )
         self.max_context_len = int(
             getattr(self.req_to_token_pool, "max_context_len", 0)
             or model_config.context_len
@@ -904,6 +1002,7 @@ class GaudiQwenSparseAttnBackend(AttentionBackend):
         kv_format: str,
         slots: torch.Tensor,
         k_aligned: int,
+        scratch: Optional[Tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]] = None,
     ) -> Tuple[torch.Tensor, torch.Tensor]:
         """Gather physical HND slots `[C, K]` -> packed HND `[C * pages, H_kv, P, D]` BF16."""
         c, k_width = int(slots.shape[0]), int(slots.shape[1])
@@ -921,14 +1020,21 @@ class GaudiQwenSparseAttnBackend(AttentionBackend):
             ks_flat = k_sc.reshape(-1, k_sc.shape[3]) if k_sc is not None else None
             vs_flat = v_sc.reshape(-1, v_sc.shape[3]) if v_sc is not None else None
 
-            packed_k = torch.zeros(
-                (c, k_aligned, head_dim), dtype=torch.bfloat16, device=self.device
-            )
-            packed_v = torch.zeros(
-                (c, k_aligned, head_dim), dtype=torch.bfloat16, device=self.device
-            )
-            dst_k = torch.empty((c * k_width, head_dim), dtype=torch.bfloat16, device=self.device)
-            dst_v = torch.empty((c * k_width, head_dim), dtype=torch.bfloat16, device=self.device)
+            if scratch is not None:
+                pk_buf, pv_buf, dk_buf, dv_buf = scratch
+                packed_k = pk_buf[:c]
+                packed_v = pv_buf[:c]
+                dst_k = dk_buf[: c * k_width]
+                dst_v = dv_buf[: c * k_width]
+            else:
+                packed_k = torch.zeros(
+                    (c, k_aligned, head_dim), dtype=torch.bfloat16, device=self.device
+                )
+                packed_v = torch.zeros(
+                    (c, k_aligned, head_dim), dtype=torch.bfloat16, device=self.device
+                )
+                dst_k = torch.empty((c * k_width, head_dim), dtype=torch.bfloat16, device=self.device)
+                dst_v = torch.empty((c * k_width, head_dim), dtype=torch.bfloat16, device=self.device)
             flat_slots = safe_slots.reshape(-1)
             torch.ops.gaudi.kv_gather_rows_out(k_flat_src, ks_flat, flat_slots, dst_k, kv_format)
             torch.ops.gaudi.kv_gather_rows_out(v_flat_src, vs_flat, flat_slots, dst_v, kv_format)
@@ -974,6 +1080,8 @@ class GaudiQwenSparseAttnBackend(AttentionBackend):
         layer,
         meta: _GaudiQSAMetadata,
         topk_indices: torch.Tensor,
+        *,
+        seq_ids_override: Optional[torch.Tensor] = None,
     ) -> torch.Tensor:
         """Exact sparse GQA over HND KV pool via packed `paged_attention_dynamic_out(causal=False)`."""
         num_rows = int(topk_indices.shape[0])
@@ -995,7 +1103,11 @@ class GaudiQwenSparseAttnBackend(AttentionBackend):
         )
 
         # Map logical topk_indices [num_rows, k_width] -> physical slots [num_rows, k_width].
-        seq_ids = meta.token_to_batch_idx[:num_rows].to(torch.int32)
+        seq_ids = (
+            seq_ids_override.to(torch.int32)
+            if seq_ids_override is not None
+            else meta.token_to_batch_idx[:num_rows].to(torch.int32)
+        )
         row_lens = meta.sequence_lengths.index_select(0, seq_ids.long()).contiguous()
         logical_i32 = topk_indices.to(torch.int32).contiguous()
         slots = torch.empty((num_rows, k_width), dtype=torch.int32, device=self.device)
@@ -1021,11 +1133,19 @@ class GaudiQwenSparseAttnBackend(AttentionBackend):
         out_3d = torch.empty((num_rows, h_q, head_dim), dtype=torch.bfloat16, device=self.device)
 
         chunk = num_rows if meta.is_cuda_graph else min(num_rows, _QSA_SPARSE_ATTN_CHUNK_ROWS)
+        scratch = None
+        if int(k_buf.shape[1]) == 1:
+            scratch = (
+                torch.zeros((chunk, k_aligned, head_dim), dtype=torch.bfloat16, device=self.device),
+                torch.zeros((chunk, k_aligned, head_dim), dtype=torch.bfloat16, device=self.device),
+                torch.empty((chunk * k_width, head_dim), dtype=torch.bfloat16, device=self.device),
+                torch.empty((chunk * k_width, head_dim), dtype=torch.bfloat16, device=self.device),
+            )
         for r0 in range(0, num_rows, chunk):
             r1 = min(r0 + chunk, num_rows)
             c = r1 - r0
             pk, pv = self._gather_hnd_kv_rows(
-                k_buf, v_buf, k_sc, v_sc, kv_format, slots[r0:r1], k_aligned
+                k_buf, v_buf, k_sc, v_sc, kv_format, slots[r0:r1], k_aligned, scratch=scratch
             )
             bt = self._get_sparse_block_table(c, pages_per_row)
             torch.ops.gaudi.paged_attention_dynamic_out(
@@ -1050,17 +1170,12 @@ class GaudiQwenSparseAttnBackend(AttentionBackend):
                 None,
             )
 
-        # Zero rows that had zero valid tokens (degenerate padding safety).
-        if not meta.is_cuda_graph:
-            zero_rows = valid_counts == 0
-            if bool(zero_rows.any().item()):
-                out_3d[zero_rows] = 0
-        else:
-            out_3d = torch.where(
-                (valid_counts > 0).view(num_rows, 1, 1),
-                out_3d,
-                torch.zeros_like(out_3d),
-            )
+        # Branchless zero-sync mask for degenerate zero-valid-token rows (unified eager + graph).
+        out_3d = torch.where(
+            (valid_counts > 0).view(num_rows, 1, 1),
+            out_3d,
+            torch.zeros_like(out_3d),
+        )
         return out_3d.reshape(num_rows, h_q * head_dim).to(q.dtype)
 
     def _forward_dense_hnd(
@@ -1122,11 +1237,12 @@ class GaudiQwenSparseAttnBackend(AttentionBackend):
             if q_len <= 0:
                 continue
             seq_bucket = _bucket_kv_len(kv_len, self.page_size, self.max_context_len)
+            seq_blocks = max(1, (seq_bucket + self.page_size - 1) // self.page_size)
             torch.ops.gaudi.paged_attention_dynamic_out(
                 q_3d[q_off : q_off + q_len].contiguous(),
                 k_buf,
                 v_buf,
-                meta.block_table[i : i + 1].contiguous(),
+                meta.block_table[i : i + 1, :seq_blocks].contiguous(),
                 meta.sequence_lengths[i : i + 1].contiguous(),
                 out[q_off : q_off + q_len],
                 seq_bucket,
@@ -1167,8 +1283,100 @@ class GaudiQwenSparseAttnBackend(AttentionBackend):
         assert meta is not None
         num_output_rows = int(q.shape[0])
         num_valid_rows = int(topk_indices.shape[0])
-        if meta.max_seq_len <= self.token_topk and num_valid_rows == num_output_rows:
+        dense_limit = self.dense_token_limit
+        if meta.max_seq_len <= dense_limit and num_valid_rows == num_output_rows:
             return self._forward_dense_hnd(q, layer, meta, is_decode=False)
+
+        # Per-sequence exact split: any tokens with `pos < dense_limit`
+        # (`visible_blocks <= block_topk`) attend to every causal token and run
+        # direct zero-gather causal HND attention; only `pos >= dense_limit`
+        # requires sparse KV gather.
+        if (
+            meta.extend_seq_lens_list is not None
+            and meta.seq_lens_list is not None
+            and sum(meta.extend_seq_lens_list) == num_valid_rows
+        ):
+            has_dense = any(
+                min(q_len, max(0, dense_limit - max(0, kv_len - q_len))) > 0
+                for q_len, kv_len in zip(meta.extend_seq_lens_list, meta.seq_lens_list)
+            )
+            if has_dense:
+                full_pool = self.token_to_kv_pool.full_kv_pool
+                mapped_idx = self.token_to_kv_pool._transfer_full_attention_id(layer.layer_id)
+                k_buf = full_pool.k_buffer[mapped_idx]
+                v_buf = full_pool.v_buffer[mapped_idx]
+                kv_format = getattr(full_pool, "kv_format", "bf16")
+                k_sc, v_sc = (
+                    (full_pool.k_scale_buffer[mapped_idx], full_pool.v_scale_buffer[mapped_idx])
+                    if getattr(full_pool, "k_scale_buffer", None) is not None
+                    else (None, None)
+                )
+                h_q = int(layer.tp_q_head_num)
+                head_dim = int(layer.head_dim)
+                out = q.new_zeros((num_output_rows, h_q * head_dim))
+                q_3d = q[:num_valid_rows].reshape(num_valid_rows, h_q, head_dim)
+                if q_3d.dtype != torch.bfloat16 or not q_3d.is_contiguous():
+                    q_3d = q_3d.to(torch.bfloat16).contiguous()
+
+                q_off = 0
+                for i, (q_len, kv_len) in enumerate(
+                    zip(meta.extend_seq_lens_list, meta.seq_lens_list)
+                ):
+                    if q_len <= 0:
+                        continue
+                    prefix_len = max(0, kv_len - q_len)
+                    dense_q = max(0, min(q_len, dense_limit - prefix_len))
+                    if dense_q > 0:
+                        eff_kv = prefix_len + dense_q
+                        seq_bucket = _bucket_kv_len(eff_kv, self.page_size, self.max_context_len)
+                        seq_blocks = max(1, (seq_bucket + self.page_size - 1) // self.page_size)
+                        dense_out = torch.empty(
+                            (dense_q, h_q, head_dim), dtype=torch.bfloat16, device=self.device
+                        )
+                        eff_len_t = (
+                            meta.sequence_lengths[i : i + 1].contiguous()
+                            if eff_kv == kv_len
+                            else torch.tensor([eff_kv], dtype=torch.int32, device=self.device)
+                        )
+                        torch.ops.gaudi.paged_attention_dynamic_out(
+                            q_3d[q_off : q_off + dense_q].contiguous(),
+                            k_buf,
+                            v_buf,
+                            meta.block_table[i : i + 1, :seq_blocks].contiguous(),
+                            eff_len_t,
+                            dense_out,
+                            seq_bucket,
+                            "hnd",
+                            True,
+                            -1,
+                            0.0,
+                            float(layer.scaling),
+                            0,
+                            0,
+                            True,
+                            0,
+                            kv_format,
+                            k_sc,
+                            v_sc,
+                        )
+                        out[q_off : q_off + dense_q].copy_(
+                            dense_out.reshape(dense_q, h_q * head_dim).to(q.dtype)
+                        )
+                    sparse_q = q_len - dense_q
+                    if sparse_q > 0:
+                        s0 = q_off + dense_q
+                        s1 = q_off + q_len
+                        sparse_out = self._forward_sparse_hnd(
+                            q[s0:s1],
+                            layer,
+                            meta,
+                            topk_indices[s0:s1],
+                            seq_ids_override=meta.token_to_batch_idx[s0:s1],
+                        )
+                        out[s0:s1].copy_(sparse_out)
+                    q_off += q_len
+                return out
+
         out = self._forward_sparse_hnd(q[:num_valid_rows], layer, meta, topk_indices)
         if out.shape[0] < num_output_rows:
             padded = out.new_zeros((num_output_rows, out.shape[1]))
@@ -1195,6 +1403,6 @@ class GaudiQwenSparseAttnBackend(AttentionBackend):
             )
         meta = self.forward_metadata
         assert meta is not None
-        if meta.max_seq_len <= self.token_topk:
+        if meta.max_seq_len <= self.dense_token_limit:
             return self._forward_dense_hnd(q, layer, meta, is_decode=True)
         return self._forward_sparse_hnd(q, layer, meta, topk_indices)
